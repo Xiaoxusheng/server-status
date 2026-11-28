@@ -1,0 +1,1045 @@
+package main
+
+// ==================== Agent Vault MCP Streamable HTTP 服务端 & Stdio 桥接 ====================
+//
+// 1. 服务端暴露标准 MCP Streamable HTTP 端点 POST /mcp（JSON-RPC 2.0，零第三方依赖），
+//    刻意不走浏览器反爬 securityMiddleware，改由独立 vaultMCPMiddleware 执行：
+//    IP 封禁检查 → 失败限流 → Origin 白名单防 DNS Rebinding → Bearer Token SHA-256 认证 → 四重密钥闸门 → 全量审计。
+// 2. 同二进制内置 `server-status mcp-bridge` 子命令，可将本机 stdio JSON-RPC 透明转发至远程 /mcp，
+//    确保不支持远程自定义 Header 的任意 MCP 客户端都能零痛点接入。
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	vaultMCPMaxBodyBytes    = 256 << 10 // 256KB
+	vaultMCPFailMaxAttempts = 10
+	vaultMCPFailWindow      = 5 * time.Minute
+	vaultMCPFailLockout     = 5 * time.Minute
+	vaultMCPFailMapLimit    = 4096
+)
+
+type vaultTokenCtxKey struct{}
+
+// ==================== 独立防爆破限流器 ====================
+
+type vaultMCPFailRecord struct {
+	count       int
+	firstAt     time.Time
+	lockedUntil time.Time
+}
+
+type vaultMCPFailLimiter struct {
+	mu      sync.Mutex
+	records map[string]*vaultMCPFailRecord
+}
+
+var mcpFailLimiter = &vaultMCPFailLimiter{
+	records: make(map[string]*vaultMCPFailRecord),
+}
+
+func (l *vaultMCPFailLimiter) isLocked(ip string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	rec, ok := l.records[ip]
+	if !ok {
+		return false
+	}
+	if !rec.lockedUntil.IsZero() && now.Before(rec.lockedUntil) {
+		return true
+	}
+	if !rec.lockedUntil.IsZero() && now.After(rec.lockedUntil) {
+		delete(l.records, ip)
+	}
+	return false
+}
+
+func (l *vaultMCPFailLimiter) recordFailure(ip string, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.records) >= vaultMCPFailMapLimit {
+		for k, v := range l.records {
+			if now.Sub(v.firstAt) > vaultMCPFailWindow && (v.lockedUntil.IsZero() || now.After(v.lockedUntil)) {
+				delete(l.records, k)
+			}
+		}
+		if len(l.records) >= vaultMCPFailMapLimit {
+			l.records = make(map[string]*vaultMCPFailRecord)
+		}
+	}
+	rec, ok := l.records[ip]
+	if !ok || now.Sub(rec.firstAt) > vaultMCPFailWindow {
+		rec = &vaultMCPFailRecord{firstAt: now}
+		l.records[ip] = rec
+	}
+	rec.count++
+	if rec.count >= vaultMCPFailMaxAttempts {
+		rec.lockedUntil = now.Add(vaultMCPFailLockout)
+	}
+}
+
+func (l *vaultMCPFailLimiter) clear(ip string) {
+	l.mu.Lock()
+	delete(l.records, ip)
+	l.mu.Unlock()
+}
+
+// ==================== MCP 中间件 ====================
+
+func setVaultMCPSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Cache-Control", "no-store")
+}
+
+func vaultMCPOptionsHandler(w http.ResponseWriter, r *http.Request) {
+	setVaultMCPSecurityHeaders(w)
+	origin := r.Header.Get("Origin")
+	if origin != "" {
+		if !isAllowedOrigin(origin) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Vary", "Origin")
+		w.Header().Set("Access-Control-Allow-Methods", "POST, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept, MCP-Protocol-Version, Mcp-Session-Id")
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func vaultMCPMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		setVaultMCPSecurityHeaders(w)
+		ip := getClientIP(r)
+		now := time.Now()
+
+		// 1. 复查全站 IP 封禁
+		if isIPBlocked(ip) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "ip_blocked"})
+			return
+		}
+
+		// 2. 独立防爆破限流
+		if mcpFailLimiter.isLocked(ip, now) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "too_many_auth_failures"})
+			return
+		}
+
+		// 3. Origin 防 DNS Rebinding：普通非浏览器 MCP 客户端不发 Origin；若携带则必须命中白名单
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if !isAllowedOrigin(origin) {
+				if vaultStore != nil {
+					vaultStore.RecordAccessLog("agent_token", "unknown", ip, "mcp.origin_block", "mcp", origin, "deny", "origin_not_allowed", true)
+				}
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "origin_not_allowed"})
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
+
+		if vaultStore == nil {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "vault_unavailable"})
+			return
+		}
+
+		// 4. Bearer Token 校验
+		authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+		rawToken := ""
+		if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+			rawToken = strings.TrimSpace(authHeader[7:])
+		}
+		tok, reason, err := vaultStore.AuthenticateToken(rawToken, ip)
+		if err != nil {
+			mcpFailLimiter.recordFailure(ip, now)
+			actor := "unknown"
+			if tok != nil && tok.Name != "" {
+				actor = tok.Name
+			}
+			vaultStore.RecordAccessLog("agent_token", actor, ip, "mcp.auth", "mcp", "/mcp", "deny", reason, true)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("WWW-Authenticate", `Bearer realm="home-vault-mcp"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized", "reason": reason})
+			return
+		}
+		mcpFailLimiter.clear(ip)
+
+		ctx := context.WithValue(r.Context(), vaultTokenCtxKey{}, tok)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	}
+}
+
+func vaultTokenFromContext(ctx context.Context) *VaultToken {
+	tok, _ := ctx.Value(vaultTokenCtxKey{}).(*VaultToken)
+	return tok
+}
+
+// ==================== JSON-RPC 2.0 & MCP 结构 ====================
+
+type mcpRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type mcpResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  interface{}     `json:"result,omitempty"`
+	Error   *mcpRPCError    `json:"error,omitempty"`
+}
+
+type mcpRPCError struct {
+	Code    int         `json:"code"`
+	Message string      `json:"message"`
+	Data    interface{} `json:"data,omitempty"`
+}
+
+type mcpToolDef struct {
+	Name        string                 `json:"name"`
+	Description string                 `json:"description"`
+	InputSchema map[string]interface{} `json:"inputSchema"`
+}
+
+type mcpToolContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type mcpToolResult struct {
+	Content []mcpToolContent `json:"content"`
+	IsError bool             `json:"isError,omitempty"`
+}
+
+func mcpIsNotification(req *mcpRequest) bool {
+	return len(req.ID) == 0 || string(req.ID) == "null"
+}
+
+func mcpToolJSON(payload interface{}, isErr bool) mcpToolResult {
+	b, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return mcpToolResult{
+			Content: []mcpToolContent{{Type: "text", Text: fmt.Sprintf(`{"error": %q}`, err.Error())}},
+			IsError: true,
+		}
+	}
+	return mcpToolResult{
+		Content: []mcpToolContent{{Type: "text", Text: string(b)}},
+		IsError: isErr,
+	}
+}
+
+// ==================== MCP HTTP Handlers ====================
+
+func vaultMCPMethodNotAllowedHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Allow", "POST, DELETE, OPTIONS")
+	http.Error(w, "Method Not Allowed: use POST /mcp for JSON-RPC requests", http.StatusMethodNotAllowed)
+}
+
+func vaultMCPDeleteHandler(w http.ResponseWriter, r *http.Request) {
+	// 无状态 Streamable HTTP 服务端直接确认会话结束
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func vaultMCPPostHandler(w http.ResponseWriter, r *http.Request) {
+	tok := vaultTokenFromContext(r.Context())
+	ip := getClientIP(r)
+
+	r.Body = http.MaxBytesReader(w, r.Body, vaultMCPMaxBodyBytes)
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_ = json.NewEncoder(w).Encode(mcpResponse{
+				JSONRPC: "2.0", ID: json.RawMessage("null"),
+				Error: &mcpRPCError{Code: -32600, Message: "request body too large"},
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(mcpResponse{
+			JSONRPC: "2.0", ID: json.RawMessage("null"),
+			Error: &mcpRPCError{Code: -32700, Message: "failed to read request body"},
+		})
+		return
+	}
+
+	trimmed := bytes.TrimSpace(rawBody)
+	if len(trimmed) == 0 {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(mcpResponse{
+			JSONRPC: "2.0", ID: json.RawMessage("null"),
+			Error: &mcpRPCError{Code: -32700, Message: "empty JSON-RPC payload"},
+		})
+		return
+	}
+
+	// 支持单条对象或 JSON-RPC Batch 数组
+	if trimmed[0] == '[' {
+		var batch []mcpRequest
+		if err := json.Unmarshal(trimmed, &batch); err != nil || len(batch) == 0 {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(mcpResponse{
+				JSONRPC: "2.0", ID: json.RawMessage("null"),
+				Error: &mcpRPCError{Code: -32700, Message: "invalid JSON-RPC batch"},
+			})
+			return
+		}
+		if len(batch) > 20 {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(mcpResponse{
+				JSONRPC: "2.0", ID: json.RawMessage("null"),
+				Error: &mcpRPCError{Code: -32600, Message: "batch size exceeds limit (20)"},
+			})
+			return
+		}
+		responses := make([]mcpResponse, 0, len(batch))
+		for i := range batch {
+			if resp := handleSingleMCPRequest(&batch[i], tok, ip); resp != nil {
+				responses = append(responses, *resp)
+			}
+		}
+		if len(responses) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(responses)
+		return
+	}
+
+	var req mcpRequest
+	if err := json.Unmarshal(trimmed, &req); err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(mcpResponse{
+			JSONRPC: "2.0", ID: json.RawMessage("null"),
+			Error: &mcpRPCError{Code: -32700, Message: "parse error"},
+		})
+		return
+	}
+	resp := handleSingleMCPRequest(&req, tok, ip)
+	if resp == nil {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func handleSingleMCPRequest(req *mcpRequest, tok *VaultToken, clientIP string) *mcpResponse {
+	if req.JSONRPC != "" && req.JSONRPC != "2.0" {
+		if mcpIsNotification(req) {
+			return nil
+		}
+		return &mcpResponse{
+			JSONRPC: "2.0", ID: req.ID,
+			Error: &mcpRPCError{Code: -32600, Message: "unsupported jsonrpc version"},
+		}
+	}
+
+	// 通知消息不需要响应体（如 notifications/initialized, notifications/cancelled）
+	if strings.HasPrefix(req.Method, "notifications/") || mcpIsNotification(req) {
+		return nil
+	}
+
+	switch req.Method {
+	case "initialize":
+		return handleMCPInitialize(req, tok, clientIP)
+	case "ping":
+		return &mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{}}
+	case "tools/list":
+		return &mcpResponse{
+			JSONRPC: "2.0", ID: req.ID,
+			Result: map[string]interface{}{"tools": buildMCPToolsForToken(tok)},
+		}
+	case "tools/call":
+		return handleMCPToolCall(req, tok, clientIP)
+	case "resources/list":
+		return &mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{"resources": []interface{}{}}}
+	case "prompts/list":
+		return &mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{"prompts": []interface{}{}}}
+	default:
+		return &mcpResponse{
+			JSONRPC: "2.0", ID: req.ID,
+			Error: &mcpRPCError{Code: -32601, Message: "method not found: " + req.Method},
+		}
+	}
+}
+
+func handleMCPInitialize(req *mcpRequest, tok *VaultToken, clientIP string) *mcpResponse {
+	var params struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	_ = json.Unmarshal(req.Params, &params)
+
+	negotiated := "2025-03-26"
+	switch params.ProtocolVersion {
+	case "2025-06-18", "2025-03-26", "2024-11-05":
+		negotiated = params.ProtocolVersion
+	}
+
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.initialize", "mcp", negotiated, "allow", "", false)
+	return &mcpResponse{
+		JSONRPC: "2.0",
+		ID:      req.ID,
+		Result: map[string]interface{}{
+			"protocolVersion": negotiated,
+			"capabilities": map[string]interface{}{
+				"tools": map[string]interface{}{"listChanged": false},
+			},
+			"serverInfo": map[string]interface{}{
+				"name":    "home-vault",
+				"version": version,
+			},
+			"instructions": "这是用户的家庭服务器共享知识与密钥库（home-vault）。请优先使用 vault_search / list_servers / list_memories / list_secrets 检索元数据；仅在确实需要某条密钥值时再按名称调用 get_secret，且切勿将明文密钥写入代码仓库、提交记录或公开日志。",
+		},
+	}
+}
+
+// ==================== 工具定义（按 Token Scope 动态暴露）====================
+
+func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
+	tools := make([]mcpToolDef, 0, 7)
+
+	if tok.HasScope("server:read") || tok.HasScope("memory:read") || tok.HasScope("secret:read") {
+		tools = append(tools, mcpToolDef{
+			Name:        "vault_search",
+			Description: "跨服务器资产、共享记忆与授权密钥元数据联合检索。密钥条目仅返回名称、环境、说明与脱敏预览，不返回明文。",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"query": map[string]interface{}{"type": "string", "description": "搜索关键词（支持别名、标题、标签、摘要、服务名等）"},
+					"type":  map[string]interface{}{"type": "string", "enum": []string{"all", "server", "memory", "secret"}, "description": "限定检索类型，默认 all"},
+					"tag":   map[string]interface{}{"type": "string", "description": "按标签精确过滤"},
+					"limit": map[string]interface{}{"type": "integer", "description": "返回条数上限（1~30，默认 10）"},
+				},
+				"required": []string{"query"},
+			},
+		})
+	}
+
+	if tok.HasScope("server:read") {
+		tools = append(tools,
+			mcpToolDef{
+				Name:        "list_servers",
+				Description: "列出用户登记的服务器资产摘要（别名、地址、端口、SSH 用户、跳板机、区域、标签）。",
+				InputSchema: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"region": map[string]interface{}{"type": "string", "description": "按区域过滤（如 家里 / 新加坡 / 东京）"},
+						"tag":    map[string]interface{}{"type": "string", "description": "按角色标签过滤（如 prod / jump / docker）"},
+					},
+				},
+			},
+			mcpToolDef{
+				Name:        "get_server",
+				Description: "按别名（alias）或 ID 获取单台服务器的完整档案，包含 SSH 连接信息、运行服务/端口/目录及运维备注。",
+				InputSchema: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"alias": map[string]interface{}{"type": "string", "description": "服务器别名或 ID（如 home-server / jump-box）"},
+					},
+					"required": []string{"alias"},
+				},
+			},
+		)
+	}
+
+	if tok.HasScope("memory:read") {
+		tools = append(tools,
+			mcpToolDef{
+				Name:        "list_memories",
+				Description: "列出跨 Agent 共享记忆条目摘要（不含长正文，节省上下文）。",
+				InputSchema: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"category": map[string]interface{}{"type": "string", "enum": []string{"server", "project", "network", "account", "command", "preference", "note"}, "description": "按分类过滤"},
+						"tag":      map[string]interface{}{"type": "string", "description": "按标签过滤"},
+						"query":    map[string]interface{}{"type": "string", "description": "关键词过滤"},
+						"limit":    map[string]interface{}{"type": "integer", "description": "返回上限（默认 20，最大 50）"},
+					},
+				},
+			},
+			mcpToolDef{
+				Name:        "get_memory",
+				Description: "按标识（slug）或 ID 读取单条共享记忆的完整 Markdown 正文。",
+				InputSchema: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"slug": map[string]interface{}{"type": "string", "description": "记忆唯一标识 slug 或 ID"},
+					},
+					"required": []string{"slug"},
+				},
+			},
+		)
+	}
+
+	if tok.HasScope("secret:read") {
+		tools = append(tools,
+			mcpToolDef{
+				Name:        "list_secrets",
+				Description: "列出当前令牌有权访问且允许 Agent 读取的密钥清单（仅元数据与脱敏预览，绝不返回明文）。",
+				InputSchema: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"env":         map[string]interface{}{"type": "string", "enum": []string{"dev", "test", "staging", "prod", "personal"}, "description": "按环境过滤"},
+						"secret_type": map[string]interface{}{"type": "string", "enum": []string{"api_key", "token", "db_dsn", "password", "env_bundle", "cert", "other"}, "description": "按类型过滤"},
+						"tag":         map[string]interface{}{"type": "string", "description": "按标签过滤"},
+						"query":       map[string]interface{}{"type": "string", "description": "按名称/标题/用途搜索"},
+					},
+				},
+			},
+			mcpToolDef{
+				Name:        "get_secret",
+				Description: "按唯一名称读取单条已授权密钥的明文值。仅在确需使用该凭证时调用，且调用会写入全量审计日志。",
+				InputSchema: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"name":   map[string]interface{}{"type": "string", "description": "密钥唯一名称（可通过 list_secrets 或 vault_search 获取）"},
+						"reason": map[string]interface{}{"type": "string", "description": "简短说明调用用途（写入审计日志）"},
+					},
+					"required": []string{"name"},
+				},
+			},
+		)
+	}
+
+	return tools
+}
+
+// ==================== MCP 工具执行分发 ====================
+
+func handleMCPToolCall(req *mcpRequest, tok *VaultToken, clientIP string) *mcpResponse {
+	var params struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.Name) == "" {
+		return &mcpResponse{
+			JSONRPC: "2.0", ID: req.ID,
+			Error: &mcpRPCError{Code: -32602, Message: "invalid tools/call params"},
+		}
+	}
+
+	var result mcpToolResult
+	switch params.Name {
+	case "vault_search":
+		result = execMCPVaultSearch(params.Arguments, tok, clientIP)
+	case "list_servers":
+		result = execMCPListServers(params.Arguments, tok, clientIP)
+	case "get_server":
+		result = execMCPGetServer(params.Arguments, tok, clientIP)
+	case "list_memories":
+		result = execMCPListMemories(params.Arguments, tok, clientIP)
+	case "get_memory":
+		result = execMCPGetMemory(params.Arguments, tok, clientIP)
+	case "list_secrets":
+		result = execMCPListSecrets(params.Arguments, tok, clientIP)
+	case "get_secret":
+		result = execMCPGetSecret(params.Arguments, tok, clientIP)
+	default:
+		return &mcpResponse{
+			JSONRPC: "2.0", ID: req.ID,
+			Error: &mcpRPCError{Code: -32602, Message: "unknown tool: " + params.Name},
+		}
+	}
+
+	return &mcpResponse{
+		JSONRPC: "2.0",
+		ID:      req.ID,
+		Result:  result,
+	}
+}
+
+func execMCPVaultSearch(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	var args struct {
+		Query string `json:"query"`
+		Type  string `json:"type"`
+		Tag   string `json:"tag"`
+		Limit int    `json:"limit"`
+	}
+	_ = json.Unmarshal(raw, &args)
+	hits, err := vaultStore.Search(tok, args.Query, args.Type, args.Tag, args.Limit)
+	if err != nil {
+		return mcpToolJSON(map[string]string{"error": "检索失败"}, true)
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.search", "vault", strings.TrimSpace(args.Query), "allow", fmt.Sprintf("type=%s hits=%d", args.Type, len(hits)), false)
+	return mcpToolJSON(map[string]interface{}{
+		"count": len(hits),
+		"items": hits,
+	}, false)
+}
+
+func execMCPListServers(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("server:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_servers", "server", "*", "deny", "missing_scope_server_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 server:read 权限"}, true)
+	}
+	var args struct {
+		Region string `json:"region"`
+		Tag    string `json:"tag"`
+	}
+	_ = json.Unmarshal(raw, &args)
+	items, err := vaultStore.ListServers(args.Region, args.Tag, "")
+	if err != nil {
+		return mcpToolJSON(map[string]string{"error": "查询服务器列表失败"}, true)
+	}
+	type serverBrief struct {
+		Alias        string   `json:"alias"`
+		Name         string   `json:"name"`
+		Host         string   `json:"host"`
+		Port         int      `json:"port"`
+		SSHUser      string   `json:"ssh_user"`
+		ProxyJump    string   `json:"proxy_jump,omitempty"`
+		Region       string   `json:"region,omitempty"`
+		RoleTags     []string `json:"role_tags"`
+		ServiceCount int      `json:"service_count"`
+	}
+	briefs := make([]serverBrief, 0, len(items))
+	for _, sv := range items {
+		briefs = append(briefs, serverBrief{
+			Alias: sv.Alias, Name: sv.Name, Host: sv.Host, Port: sv.Port,
+			SSHUser: sv.SSHUser, ProxyJump: sv.ProxyJump, Region: sv.Region,
+			RoleTags: sv.RoleTags, ServiceCount: len(sv.Services),
+		})
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_servers", "server", "*", "allow", fmt.Sprintf("count=%d", len(briefs)), false)
+	return mcpToolJSON(map[string]interface{}{"count": len(briefs), "servers": briefs}, false)
+}
+
+func execMCPGetServer(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("server:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_server", "server", "", "deny", "missing_scope_server_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 server:read 权限"}, true)
+	}
+	var args struct {
+		Alias string `json:"alias"`
+	}
+	_ = json.Unmarshal(raw, &args)
+	if strings.TrimSpace(args.Alias) == "" {
+		return mcpToolJSON(map[string]string{"error": "alias 参数不能为空"}, true)
+	}
+	sv, err := vaultStore.GetServerByAliasOrID(args.Alias)
+	if err != nil {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_server", "server", args.Alias, "deny", "not_found", false)
+		return mcpToolJSON(map[string]string{"error": "未找到对应服务器资产: " + args.Alias}, true)
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_server", "server", sv.Alias, "allow", "", false)
+	return mcpToolJSON(sv, false)
+}
+
+func execMCPListMemories(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("memory:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_memories", "memory", "*", "deny", "missing_scope_memory_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
+	}
+	var args struct {
+		Category string `json:"category"`
+		Tag      string `json:"tag"`
+		Query    string `json:"query"`
+		Limit    int    `json:"limit"`
+	}
+	_ = json.Unmarshal(raw, &args)
+	if args.Limit <= 0 {
+		args.Limit = 20
+	}
+	if args.Limit > 50 {
+		args.Limit = 50
+	}
+	items, err := vaultStore.ListMemories(args.Category, args.Tag, args.Query, args.Limit)
+	if err != nil {
+		return mcpToolJSON(map[string]string{"error": "查询记忆列表失败"}, true)
+	}
+	type memoryBrief struct {
+		Slug      string   `json:"slug"`
+		Title     string   `json:"title"`
+		Category  string   `json:"category"`
+		Tags      []string `json:"tags"`
+		Summary   string   `json:"summary,omitempty"`
+		Pinned    bool     `json:"pinned"`
+		UpdatedAt string   `json:"updated_at"`
+	}
+	briefs := make([]memoryBrief, 0, len(items))
+	for _, m := range items {
+		briefs = append(briefs, memoryBrief{
+			Slug: m.Slug, Title: m.Title, Category: m.Category,
+			Tags: m.Tags, Summary: m.Summary, Pinned: m.Pinned, UpdatedAt: m.UpdatedAt,
+		})
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_memories", "memory", "*", "allow", fmt.Sprintf("count=%d", len(briefs)), false)
+	return mcpToolJSON(map[string]interface{}{"count": len(briefs), "memories": briefs}, false)
+}
+
+func execMCPGetMemory(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("memory:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", "", "deny", "missing_scope_memory_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
+	}
+	var args struct {
+		Slug string `json:"slug"`
+	}
+	_ = json.Unmarshal(raw, &args)
+	if strings.TrimSpace(args.Slug) == "" {
+		return mcpToolJSON(map[string]string{"error": "slug 参数不能为空"}, true)
+	}
+	m, err := vaultStore.GetMemoryBySlugOrID(args.Slug)
+	if err != nil {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", args.Slug, "deny", "not_found", false)
+		return mcpToolJSON(map[string]string{"error": "未找到对应记忆条目: " + args.Slug}, true)
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", m.Slug, "allow", "", false)
+	return mcpToolJSON(m, false)
+}
+
+func execMCPListSecrets(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("secret:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_secrets", "secret", "*", "deny", "missing_scope_secret_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 secret:read 权限"}, true)
+	}
+	var args struct {
+		Env        string `json:"env"`
+		SecretType string `json:"secret_type"`
+		Tag        string `json:"tag"`
+		Query      string `json:"query"`
+	}
+	_ = json.Unmarshal(raw, &args)
+	all, err := vaultStore.ListSecrets(args.Env, args.SecretType, args.Tag, args.Query, true)
+	if err != nil {
+		return mcpToolJSON(map[string]string{"error": "查询密钥列表失败"}, true)
+	}
+	filtered := make([]VaultSecret, 0, len(all))
+	for i := range all {
+		if ok, _ := tok.CheckSecretAccess(&all[i]); ok {
+			filtered = append(filtered, all[i])
+		}
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_secrets", "secret", "*", "allow", fmt.Sprintf("count=%d", len(filtered)), false)
+	return mcpToolJSON(map[string]interface{}{
+		"count":   len(filtered),
+		"secrets": filtered,
+	}, false)
+}
+
+func execMCPGetSecret(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	var args struct {
+		Name   string `json:"name"`
+		Reason string `json:"reason"`
+	}
+	_ = json.Unmarshal(raw, &args)
+	name := strings.TrimSpace(args.Name)
+	reasonNote := strings.TrimSpace(args.Reason)
+	if len([]rune(reasonNote)) > 120 {
+		reasonNote = string([]rune(reasonNote)[:120])
+	}
+	if name == "" {
+		return mcpToolJSON(map[string]string{"error": "name 参数不能为空"}, true)
+	}
+	if !tok.HasScope("secret:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_secret", "secret", name, "deny", "missing_scope_secret_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌未授予 secret:read 权限，禁止读取密钥"}, true)
+	}
+
+	meta, err := vaultStore.GetSecretMetaByNameOrID(name)
+	if err != nil {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_secret", "secret", name, "deny", "not_found", true)
+		return mcpToolJSON(map[string]string{"error": "未找到名为 " + name + " 的密钥"}, true)
+	}
+
+	// 四重闸门校验
+	allowed, denyReason := tok.CheckSecretAccess(meta)
+	if !allowed {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_secret", "secret", meta.Name, "deny", denyReason, true)
+		msg := "无权读取该密钥"
+		switch denyReason {
+		case "agent_readable_disabled":
+			msg = "该密钥未开启「允许 Agent 读取」开关，请提示用户在 server-status 的 /vault.html 页面中查看或手动临时放行"
+		case "env_not_allowed":
+			msg = fmt.Sprintf("当前令牌未被授权读取 %s 环境的密钥", meta.Env)
+		case "tag_not_allowed":
+			msg = "该密钥标签不在当前令牌的允许白名单内"
+		}
+		return mcpToolJSON(map[string]string{
+			"error":  msg,
+			"reason": denyReason,
+			"name":   meta.Name,
+			"env":    meta.Env,
+		}, true)
+	}
+
+	rev, err := vaultStore.RevealSecret(meta.ID)
+	if err != nil {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_secret", "secret", meta.Name, "deny", "decrypt_failed", true)
+		return mcpToolJSON(map[string]string{"error": "密钥解密失败，请联系管理员检查服务端加密密钥"}, true)
+	}
+
+	auditNote := "env=" + rev.Env
+	if reasonNote != "" {
+		auditNote += " purpose=" + reasonNote
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_secret", "secret", rev.Name, "allow", auditNote, true)
+
+	return mcpToolJSON(map[string]interface{}{
+		"name":            rev.Name,
+		"title":           rev.Title,
+		"secret_type":     rev.SecretType,
+		"env":             rev.Env,
+		"tags":            rev.Tags,
+		"description":     rev.Description,
+		"meta":            rev.Meta,
+		"value":           rev.Value,
+		"expires_at":      rev.ExpiresAt,
+		"expired":         rev.Expired,
+		"security_notice": "此为解密后的敏感凭证，仅用于当前任务执行，严禁写入 Git 仓库、代码注释、日志或无关输出。",
+	}, false)
+}
+
+// ==================== 内置 Stdio Bridge 子命令（server-status mcp-bridge）====================
+
+// runVaultMCPBridge 将本机 stdin/stdout 的行分隔 JSON-RPC 转发至远程 Streamable HTTP /mcp 端点。
+// 配置环境变量：
+//   - VAULT_MCP_URL（默认 https://localhost:9000/mcp）
+//   - VAULT_MCP_TOKEN（必填，svt_ 开头的专属令牌）
+//   - VAULT_MCP_INSECURE（可选，设为 1 时跳过 TLS 证书校验，仅建议内网自签调试）
+func runVaultMCPBridge() int {
+	log.SetOutput(os.Stderr)
+	targetURL := strings.TrimSpace(os.Getenv("VAULT_MCP_URL"))
+	if targetURL == "" {
+		targetURL = "https://localhost:9000/mcp"
+	}
+	token := strings.TrimSpace(os.Getenv("VAULT_MCP_TOKEN"))
+	if token == "" {
+		log.Println("mcp-bridge error: 缺少环境变量 VAULT_MCP_TOKEN")
+		return 1
+	}
+
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: os.Getenv("VAULT_MCP_INSECURE") == "1",
+		},
+	}
+	client := &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: transport,
+	}
+
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
+	writer := bufio.NewWriter(os.Stdout)
+
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+
+		// 提取请求 ID 以便网络错误时返回合法 JSON-RPC 错误而不是让客户端挂死
+		var meta struct {
+			ID json.RawMessage `json:"id,omitempty"`
+		}
+		_ = json.Unmarshal(line, &meta)
+
+		req, err := http.NewRequest(http.MethodPost, targetURL, bytes.NewReader(line))
+		if err != nil {
+			writeBridgeError(writer, meta.ID, -32603, "构造请求失败: "+err.Error())
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Authorization", "Bearer "+token)
+
+		resp, err := client.Do(req)
+		if err != nil {
+			writeBridgeError(writer, meta.ID, -32000, "连接家庭服务器失败: "+err.Error())
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		resp.Body.Close()
+		if readErr != nil {
+			writeBridgeError(writer, meta.ID, -32000, "读取响应失败: "+readErr.Error())
+			continue
+		}
+		if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent {
+			continue
+		}
+		if resp.StatusCode >= 400 {
+			writeBridgeError(writer, meta.ID, -32001, fmt.Sprintf("服务端返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
+			continue
+		}
+
+		// 压缩成单行 JSON 写入 stdout（MCP stdio 规范要求每条消息占一行，不能含裸换行）
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, bytes.TrimSpace(body)); err != nil {
+			trimmed := bytes.TrimSpace(body)
+			if len(trimmed) == 0 {
+				continue
+			}
+			_, _ = writer.Write(trimmed)
+		} else {
+			_, _ = writer.Write(compact.Bytes())
+		}
+		_ = writer.WriteByte('\n')
+		_ = writer.Flush()
+	}
+	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
+		log.Printf("mcp-bridge stdin read error: %v", err)
+		return 1
+	}
+	return 0
+}
+
+func writeBridgeError(w *bufio.Writer, id json.RawMessage, code int, msg string) {
+	if len(id) == 0 || string(id) == "null" {
+		log.Printf("mcp-bridge notification error (%d): %s", code, msg)
+		return
+	}
+	b, _ := json.Marshal(mcpResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Error:   &mcpRPCError{Code: code, Message: msg},
+	})
+	_, _ = w.Write(b)
+	_ = w.WriteByte('\n')
+	_ = w.Flush()
+}
+
+// ==================== 本机运维 CLI（server-status vault-cli）====================
+//
+// 仅限本机具有数据库目录权限（root）的管理员使用，用于无头环境签发 Agent Token 或批量导入服务器资产。
+// 所有操作同样写入 VaultStore 与审计日志，不暴露任何 Web 密码。
+
+func runVaultCLI(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "用法: server-status vault-cli <token-create|server-upsert|memory-upsert> ...")
+		return 2
+	}
+	st, err := NewVaultStore(dataRoot() + string(os.PathSeparator) + "agent_vault.db")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "打开 agent_vault.db 失败: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	switch args[0] {
+	case "token-create":
+		// 从 stdin 读取 JSON VaultTokenInput，输出包含 plain_token 的 JSON
+		raw, err := io.ReadAll(io.LimitReader(os.Stdin, vaultMaxWebBodyBytes))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "读取 stdin 失败: %v\n", err)
+			return 1
+		}
+		var in VaultTokenInput
+		if err := json.Unmarshal(raw, &in); err != nil {
+			fmt.Fprintf(os.Stderr, "解析 JSON 失败: %v\n", err)
+			return 1
+		}
+		tok, plain, err := st.CreateToken(in, "cli_root")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "签发令牌失败: %v\n", err)
+			return 1
+		}
+		st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "token.create", "token", tok.Name, "allow", fmt.Sprintf("scopes=%v envs=%v", tok.Scopes, tok.AllowedEnvs), true)
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]interface{}{"token": tok, "plain_token": plain})
+		return 0
+
+	case "server-upsert":
+		raw, err := io.ReadAll(io.LimitReader(os.Stdin, vaultMaxWebBodyBytes))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "读取 stdin 失败: %v\n", err)
+			return 1
+		}
+		var in VaultServer
+		if err := json.Unmarshal(raw, &in); err != nil {
+			fmt.Fprintf(os.Stderr, "解析 JSON 失败: %v\n", err)
+			return 1
+		}
+		if existing, err := st.GetServerByAliasOrID(in.Alias); err == nil {
+			updated, uerr := st.UpdateServer(existing.ID, in)
+			if uerr != nil {
+				fmt.Fprintf(os.Stderr, "更新服务器资产失败: %v\n", uerr)
+				return 1
+			}
+			st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "server.update", "server", updated.Alias, "allow", "cli_upsert", true)
+			_ = json.NewEncoder(os.Stdout).Encode(updated)
+			return 0
+		}
+		created, err := st.CreateServer(in)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "创建服务器资产失败: %v\n", err)
+			return 1
+		}
+		st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "server.create", "server", created.Alias, "allow", "cli_upsert", true)
+		_ = json.NewEncoder(os.Stdout).Encode(created)
+		return 0
+
+	case "memory-upsert":
+		raw, err := io.ReadAll(io.LimitReader(os.Stdin, vaultMaxWebBodyBytes))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "读取 stdin 失败: %v\n", err)
+			return 1
+		}
+		var in VaultMemory
+		if err := json.Unmarshal(raw, &in); err != nil {
+			fmt.Fprintf(os.Stderr, "解析 JSON 失败: %v\n", err)
+			return 1
+		}
+		if existing, err := st.GetMemoryBySlugOrID(in.Slug); err == nil {
+			updated, uerr := st.UpdateMemory(existing.ID, in)
+			if uerr != nil {
+				fmt.Fprintf(os.Stderr, "更新记忆失败: %v\n", uerr)
+				return 1
+			}
+			st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "memory.update", "memory", updated.Slug, "allow", "cli_upsert", true)
+			_ = json.NewEncoder(os.Stdout).Encode(updated)
+			return 0
+		}
+		created, err := st.CreateMemory(in)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "创建记忆失败: %v\n", err)
+			return 1
+		}
+		st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "memory.create", "memory", created.Slug, "allow", "cli_upsert", true)
+		_ = json.NewEncoder(os.Stdout).Encode(created)
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "未知子命令: %s\n", args[0])
+		return 2
+	}
+}

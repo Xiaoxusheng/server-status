@@ -1,0 +1,1966 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>Agent 知识密钥库 - Server Status</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
+    <link rel="alternate icon" href="/favicon.ico?v=2" sizes="16x16 32x32 48x48">
+    <link rel="stylesheet" href="/ui.css">
+    <style>
+        html,
+        body,
+        #root {
+            margin: 0;
+            min-height: 100%;
+            background: var(--color-bg);
+            color: var(--color-text);
+            font-size: 14px;
+            -webkit-tap-highlight-color: transparent;
+            touch-action: manipulation;
+        }
+
+        #root {
+            min-height: 100vh;
+        }
+
+        .topbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0 24px;
+            height: 52px;
+            background: var(--color-surface);
+            border-bottom: 1px solid var(--color-border);
+            position: sticky;
+            top: 0;
+            z-index: 20;
+        }
+
+        .topbar .brand {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            min-width: 0;
+        }
+
+        .topbar .brand .logo {
+            width: 28px;
+            height: 28px;
+            border-radius: 7px;
+            background: var(--color-primary);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: #fff;
+            font-size: 15px;
+            flex-shrink: 0;
+        }
+
+        .tb-page {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 15px;
+            font-weight: 600;
+            color: var(--color-text);
+            white-space: nowrap;
+        }
+
+        .tb-sub {
+            font-size: 13px;
+            color: var(--color-text-tertiary);
+            white-space: nowrap;
+        }
+
+        .page-wrap {
+            padding: 16px 24px 32px;
+            max-width: 1440px;
+            margin: 0 auto;
+        }
+
+        .summary-strip {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 12px;
+            margin-bottom: 14px;
+        }
+
+        .stat-box {
+            background: var(--color-surface);
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius);
+            padding: 12px 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            min-width: 0;
+        }
+
+        .stat-label {
+            font-size: 12px;
+            color: var(--color-text-tertiary);
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .stat-value {
+            font-size: 22px;
+            font-weight: 600;
+            line-height: 1.2;
+            color: var(--color-text);
+        }
+
+        .stat-sub {
+            font-size: 12px;
+            color: var(--color-text-secondary);
+        }
+
+        .mcp-bar {
+            background: var(--color-surface);
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius);
+            padding: 10px 14px;
+            margin-bottom: 14px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+
+        .mcp-bar-left {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            min-width: 0;
+            flex-wrap: wrap;
+        }
+
+        .mono {
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 12px;
+        }
+
+        .code-pill {
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 12px;
+            padding: 2px 8px;
+            border-radius: var(--radius-sm);
+            background: var(--color-bg);
+            border: 1px solid var(--color-border);
+            color: var(--color-text);
+            word-break: break-all;
+        }
+
+        .panel-card {
+            background: var(--color-surface);
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius);
+            padding: 16px;
+        }
+
+        .toolbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 14px;
+            flex-wrap: wrap;
+        }
+
+        .toolbar-filters {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+            flex: 1;
+            min-width: 0;
+        }
+
+        .mem-content-box {
+            background: var(--color-bg);
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-sm);
+            padding: 12px 14px;
+            white-space: pre-wrap;
+            word-break: break-word;
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 13px;
+            line-height: 1.6;
+            max-height: 55vh;
+            overflow: auto;
+        }
+
+        .secret-plain-box {
+            background: var(--color-bg);
+            border: 1px solid var(--color-border-strong);
+            border-radius: var(--radius-sm);
+            padding: 12px;
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 13px;
+            word-break: break-all;
+            white-space: pre-wrap;
+            user-select: all;
+        }
+
+        .svc-row {
+            display: grid;
+            grid-template-columns: 1.2fr 0.7fr 1.4fr 1.2fr auto;
+            gap: 6px;
+            margin-bottom: 8px;
+            align-items: center;
+        }
+
+        .snippet-pre {
+            background: var(--color-bg);
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-sm);
+            padding: 10px 12px;
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 12px;
+            line-height: 1.5;
+            overflow-x: auto;
+            margin: 6px 0 0;
+            white-space: pre;
+        }
+
+        @media (max-width: 960px) {
+            .summary-strip {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+        }
+
+        @media (max-width: 768px) {
+            .topbar {
+                padding: 6px 12px;
+            }
+            .tb-sub,
+            .tb-text {
+                display: none;
+            }
+            .page-wrap {
+                padding: 12px 10px calc(20px + env(safe-area-inset-bottom));
+            }
+            .panel-card {
+                padding: 12px;
+            }
+            .svc-row {
+                grid-template-columns: 1fr;
+            }
+        }
+    </style>
+    <script>
+        (function () {
+            try {
+                var dark = localStorage.getItem('theme') === 'dark';
+                document.documentElement.classList.toggle('dark', dark);
+            } catch (e) { }
+        })();
+    </script>
+    <script crossorigin src="/react.min.js"></script>
+    <script crossorigin src="/react-dom.min.js"></script>
+    <script src="/dayjs.min.js"></script>
+    <script src="/antd.min.js"></script>
+    <script src="/ant-design-icons.min.js"></script>
+    <script src="/babel.min.js"></script>
+</head>
+
+<body>
+    <div id="root"></div>
+    <script type="text/babel">
+        const {
+            Button, Input, Select, Tag, Space, message, Modal, Drawer, Form, Switch, Tabs, Popconfirm,
+            ConfigProvider, theme, Typography, Badge, Alert, Tooltip, Checkbox, Descriptions, Empty,
+            Table, Divider, Spin, InputNumber
+        } = window.antd;
+        const { useState, useEffect, useCallback, useMemo, useRef } = React;
+        const { darkAlgorithm } = theme;
+        const IconSet = window.icons || {};
+        const baseUrl = window.location.origin;
+
+        const UIIcon = ({ name, ...props }) => {
+            const C = IconSet[name];
+            return C ? <C {...props} /> : null;
+        };
+
+        function useIsMobile() {
+            const [m, setM] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches);
+            useEffect(() => {
+                const q = window.matchMedia('(max-width: 768px)');
+                const h = e => setM(e.matches);
+                if (q.addEventListener) q.addEventListener('change', h);
+                else q.addListener(h);
+                return () => {
+                    if (q.removeEventListener) q.removeEventListener('change', h);
+                    else q.removeListener(h);
+                };
+            }, []);
+            return m;
+        }
+
+        function getCsrfToken() {
+            const m = document.cookie.match(/(?:^|; )csrf_token=([^;]*)/);
+            return m ? decodeURIComponent(m[1]) : '';
+        }
+
+        function secureFetch(url, options = {}) {
+            const method = options.method || 'GET';
+            const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+            if (/^(POST|PUT|PATCH|DELETE)$/i.test(method)) {
+                const tok = getCsrfToken();
+                if (tok) headers['X-CSRF-Token'] = tok;
+            }
+            return fetch(url, { method, headers, credentials: 'include', body: options.body });
+        }
+
+        async function api(path, method, body) {
+            const r = await secureFetch(baseUrl + path, {
+                method: method || 'GET',
+                body: body !== undefined ? JSON.stringify(body) : undefined
+            });
+            let d = null;
+            try { d = await r.json(); } catch (e) { }
+            if (!r.ok || !d || d.code !== 200) {
+                throw new Error((d && d.message) || ('请求失败 (' + r.status + ')'));
+            }
+            return d.data;
+        }
+
+        async function copyText(text, label) {
+            try {
+                if (navigator.clipboard && window.isSecureContext) {
+                    await navigator.clipboard.writeText(text);
+                } else {
+                    const ta = document.createElement('textarea');
+                    ta.value = text;
+                    ta.style.position = 'fixed';
+                    ta.style.opacity = '0';
+                    document.body.appendChild(ta);
+                    ta.select();
+                    document.execCommand('copy');
+                    document.body.removeChild(ta);
+                }
+                message.success((label || '内容') + '已复制');
+            } catch (e) {
+                message.error('复制失败，请手动选中复制');
+            }
+        }
+
+        const fmtTime = (s) => s ? new Date(s).toLocaleString('zh-CN', { hour12: false }) : '-';
+
+        const CATEGORY_OPTIONS = [
+            { value: 'server', label: '服务器运维', color: 'blue' },
+            { value: 'project', label: '项目架构', color: 'geekblue' },
+            { value: 'network', label: '域名与网络', color: 'cyan' },
+            { value: 'account', label: '账号说明', color: 'purple' },
+            { value: 'command', label: '常用命令', color: 'green' },
+            { value: 'preference', label: '个人偏好', color: 'gold' },
+            { value: 'note', label: '通用备忘', color: 'default' }
+        ];
+
+        const SECRET_TYPE_OPTIONS = [
+            { value: 'api_key', label: 'API Key' },
+            { value: 'token', label: 'Token' },
+            { value: 'db_dsn', label: '数据库连接串' },
+            { value: 'password', label: '密码' },
+            { value: 'env_bundle', label: '.env 配置段' },
+            { value: 'cert', label: '证书 / 私钥' },
+            { value: 'other', label: '其他' }
+        ];
+
+        const ENV_OPTIONS = [
+            { value: 'dev', label: 'dev (开发)', color: 'blue' },
+            { value: 'test', label: 'test (测试)', color: 'cyan' },
+            { value: 'staging', label: 'staging (预发)', color: 'orange' },
+            { value: 'prod', label: 'prod (生产)', color: 'red' },
+            { value: 'personal', label: 'personal (个人)', color: 'purple' }
+        ];
+
+        const SCOPE_OPTIONS = [
+            { value: 'server:read', label: '读取服务器资产 (server:read)' },
+            { value: 'memory:read', label: '读取共享记忆 (memory:read)' },
+            { value: 'secret:read', label: '按需读取授权密钥 (secret:read)' }
+        ];
+
+        const envMeta = (env) => ENV_OPTIONS.find(x => x.value === env) || { label: env, color: 'default' };
+        const catMeta = (cat) => CATEGORY_OPTIONS.find(x => x.value === cat) || { label: cat, color: 'default' };
+        const secTypeLabel = (t) => (SECRET_TYPE_OPTIONS.find(x => x.value === t) || { label: t }).label;
+
+        const buildSSHCommand = (sv) => {
+            if (!sv) return '';
+            if (sv.alias && !sv.proxy_jump && sv.port === 22) return `ssh ${sv.alias}`;
+            let cmd = `ssh`;
+            if (sv.proxy_jump) cmd += ` -J ${sv.proxy_jump}`;
+            if (sv.port && sv.port !== 22) cmd += ` -p ${sv.port}`;
+            cmd += ` ${sv.ssh_user || 'root'}@${sv.host}`;
+            return cmd;
+        };
+
+        const parseMetaLines = (text) => {
+            const out = {};
+            (text || '').split('\n').forEach(line => {
+                const idx = line.indexOf('=');
+                if (idx > 0) {
+                    const k = line.slice(0, idx).trim();
+                    const v = line.slice(idx + 1).trim();
+                    if (k) out[k] = v;
+                }
+            });
+            return out;
+        };
+
+        const formatMetaLines = (meta) => {
+            if (!meta || typeof meta !== 'object') return '';
+            return Object.entries(meta).map(([k, v]) => `${k}=${v}`).join('\n');
+        };
+
+        const buildClientSnippets = (mcpUrl, plainToken) => {
+            const tok = plainToken || 'svt_你的专属令牌';
+            const url = mcpUrl || (window.location.origin + '/mcp');
+            return {
+                antigravity: JSON.stringify({
+                    mcpServers: {
+                        'home-vault': {
+                            command: '/path/to/server-status',
+                            args: ['mcp-bridge'],
+                            env: {
+                                VAULT_MCP_URL: url,
+                                VAULT_MCP_TOKEN: tok
+                            }
+                        }
+                    }
+                }, null, 2),
+                codex: `[mcp_servers.home_vault]\nurl = "${url}"\nhttp_headers = { Authorization = "Bearer ${tok}" }`,
+                http: JSON.stringify({
+                    mcpServers: {
+                        'home-vault': {
+                            url: url,
+                            headers: {
+                                Authorization: 'Bearer ' + tok
+                            }
+                        }
+                    }
+                }, null, 2)
+            };
+        };
+
+        function App() {
+            const [auth, setAuth] = useState({ loading: true, ok: false, user: null });
+            const [isDark, setIsDark] = useState(() => localStorage.getItem('theme') === 'dark');
+            const [tab, setTab] = useState('servers');
+            const isMobile = useIsMobile();
+
+            // 公共概览
+            const [summary, setSummary] = useState(null);
+            const [mcpUrl, setMcpUrl] = useState(window.location.origin + '/mcp');
+            const [loadError, setLoadError] = useState('');
+
+            // 四个 Tab 数据状态
+            const [servers, setServers] = useState([]);
+            const [serversLoading, setServersLoading] = useState(false);
+            const [serverQuery, setServerQuery] = useState('');
+
+            const [memories, setMemories] = useState([]);
+            const [memoriesLoading, setMemoriesLoading] = useState(false);
+            const [memoryQuery, setMemoryQuery] = useState('');
+            const [memoryCategory, setMemoryCategory] = useState(undefined);
+
+            const [secrets, setSecrets] = useState([]);
+            const [secretsLoading, setSecretsLoading] = useState(false);
+            const [secretQuery, setSecretQuery] = useState('');
+            const [secretEnv, setSecretEnv] = useState(undefined);
+
+            const [tokens, setTokens] = useState([]);
+            const [tokensLoading, setTokensLoading] = useState(false);
+            const [auditLogs, setAuditLogs] = useState([]);
+            const [auditLoading, setAuditLoading] = useState(false);
+            const [auditDecision, setAuditDecision] = useState(undefined);
+
+            // 弹窗与抽屉状态
+            const [serverModal, setServerModal] = useState(null); // {mode:'create'|'edit', record}
+            const [serverDetail, setServerDetail] = useState(null);
+            const [serverServices, setServerServices] = useState([]);
+            const [serverForm] = Form.useForm();
+
+            const [memoryModal, setMemoryModal] = useState(null);
+            const [memoryDetail, setMemoryDetail] = useState(null);
+            const [memoryForm] = Form.useForm();
+
+            const [secretModal, setSecretModal] = useState(null);
+            const [secretForm] = Form.useForm();
+            const [revealState, setRevealState] = useState(null); // {record, value, secondsLeft}
+            const revealTimerRef = useRef(null);
+
+            const [tokenModal, setTokenModal] = useState(null);
+            const [tokenForm] = Form.useForm();
+            const [issuedWizard, setIssuedWizard] = useState(null); // {token, plain_token, mcp_url}
+            const [guideOpen, setGuideOpen] = useState(false);
+
+            const [saving, setSaving] = useState(false);
+
+            const hasPerm = useCallback((p) => {
+                return auth.user && (auth.user.permissions || []).some(x => x === '*' || x === p);
+            }, [auth.user]);
+
+            const canView = hasPerm('vault:view') || hasPerm('vault:manage');
+            const canManage = hasPerm('vault:manage');
+
+            const toggleTheme = () => {
+                const next = !isDark;
+                setIsDark(next);
+                localStorage.setItem('theme', next ? 'dark' : 'light');
+                document.documentElement.classList.toggle('dark', next);
+            };
+
+            // 登录检查
+            useEffect(() => {
+                secureFetch(baseUrl + '/check-auth')
+                    .then(r => r.json())
+                    .then(d => {
+                        if (d.code === 200) {
+                            setAuth({ loading: false, ok: true, user: d.user });
+                        } else {
+                            window.location.href = '/index.html?next=' + encodeURIComponent('/vault.html');
+                        }
+                    })
+                    .catch(() => {
+                        window.location.href = '/index.html?next=' + encodeURIComponent('/vault.html');
+                    });
+            }, []);
+
+            // 明文查看 30 秒自动销毁定时器
+            const closeReveal = useCallback(() => {
+                if (revealTimerRef.current) {
+                    clearInterval(revealTimerRef.current);
+                    revealTimerRef.current = null;
+                }
+                setRevealState(null);
+            }, []);
+
+            useEffect(() => () => {
+                if (revealTimerRef.current) clearInterval(revealTimerRef.current);
+            }, []);
+
+            const loadSummary = useCallback(async () => {
+                try {
+                    const data = await api('/api/vault/summary');
+                    setSummary(data.summary);
+                    if (data.mcp_url) setMcpUrl(data.mcp_url);
+                    setLoadError('');
+                } catch (e) {
+                    setLoadError(e.message);
+                }
+            }, []);
+
+            const loadServers = useCallback(async () => {
+                setServersLoading(true);
+                try {
+                    const qs = new URLSearchParams();
+                    if (serverQuery.trim()) qs.set('q', serverQuery.trim());
+                    const data = await api('/api/vault/servers' + (qs.toString() ? '?' + qs.toString() : ''));
+                    setServers(Array.isArray(data) ? data : []);
+                } catch (e) {
+                    message.error(e.message);
+                } finally {
+                    setServersLoading(false);
+                }
+            }, [serverQuery]);
+
+            const loadMemories = useCallback(async () => {
+                setMemoriesLoading(true);
+                try {
+                    const qs = new URLSearchParams();
+                    if (memoryQuery.trim()) qs.set('q', memoryQuery.trim());
+                    if (memoryCategory) qs.set('category', memoryCategory);
+                    const data = await api('/api/vault/memories' + (qs.toString() ? '?' + qs.toString() : ''));
+                    setMemories(Array.isArray(data) ? data : []);
+                } catch (e) {
+                    message.error(e.message);
+                } finally {
+                    setMemoriesLoading(false);
+                }
+            }, [memoryQuery, memoryCategory]);
+
+            const loadSecrets = useCallback(async () => {
+                setSecretsLoading(true);
+                try {
+                    const qs = new URLSearchParams();
+                    if (secretQuery.trim()) qs.set('q', secretQuery.trim());
+                    if (secretEnv) qs.set('env', secretEnv);
+                    const data = await api('/api/vault/secrets' + (qs.toString() ? '?' + qs.toString() : ''));
+                    setSecrets(Array.isArray(data) ? data : []);
+                } catch (e) {
+                    message.error(e.message);
+                } finally {
+                    setSecretsLoading(false);
+                }
+            }, [secretQuery, secretEnv]);
+
+            const loadTokensAndAudit = useCallback(async () => {
+                setTokensLoading(true);
+                setAuditLoading(true);
+                try {
+                    const qs = new URLSearchParams({ limit: '80' });
+                    if (auditDecision) qs.set('decision', auditDecision);
+                    const [toks, logs] = await Promise.all([
+                        api('/api/vault/tokens'),
+                        api('/api/vault/audit?' + qs.toString())
+                    ]);
+                    setTokens(Array.isArray(toks) ? toks : []);
+                    setAuditLogs(Array.isArray(logs) ? logs : []);
+                } catch (e) {
+                    message.error(e.message);
+                } finally {
+                    setTokensLoading(false);
+                    setAuditLoading(false);
+                }
+            }, [auditDecision]);
+
+            const reloadAll = useCallback(() => {
+                loadSummary();
+                loadServers();
+                loadMemories();
+                loadSecrets();
+                loadTokensAndAudit();
+            }, [loadSummary, loadServers, loadMemories, loadSecrets, loadTokensAndAudit]);
+
+            useEffect(() => {
+                if (auth.ok && canView) {
+                    loadSummary();
+                    loadServers();
+                    loadMemories();
+                    loadSecrets();
+                    loadTokensAndAudit();
+                }
+            }, [auth.ok, canView]);
+
+            useEffect(() => { if (auth.ok && canView) loadServers(); }, [serverQuery]);
+            useEffect(() => { if (auth.ok && canView) loadMemories(); }, [memoryQuery, memoryCategory]);
+            useEffect(() => { if (auth.ok && canView) loadSecrets(); }, [secretQuery, secretEnv]);
+            useEffect(() => { if (auth.ok && canView) loadTokensAndAudit(); }, [auditDecision]);
+
+            // ==================== 服务器操作 ====================
+
+            const openServerModal = (mode, record) => {
+                setServerModal({ mode, record });
+                if (mode === 'edit' && record) {
+                    serverForm.setFieldsValue({
+                        alias: record.alias,
+                        name: record.name,
+                        host: record.host,
+                        port: record.port || 22,
+                        ssh_user: record.ssh_user || 'root',
+                        proxy_jump: record.proxy_jump || '',
+                        auth_method: record.auth_method || 'key',
+                        region: record.region || '',
+                        role_tags: record.role_tags || [],
+                        notes: record.notes || ''
+                    });
+                    setServerServices((record.services || []).map(x => ({ ...x })));
+                } else {
+                    serverForm.resetFields();
+                    serverForm.setFieldsValue({ port: 22, ssh_user: 'root', auth_method: 'key', role_tags: [] });
+                    setServerServices([]);
+                }
+            };
+
+            const saveServer = async () => {
+                try {
+                    const vals = await serverForm.validateFields();
+                    setSaving(true);
+                    const payload = {
+                        ...vals,
+                        services: serverServices.filter(s => (s.name || '').trim() !== '')
+                    };
+                    if (serverModal.mode === 'edit') {
+                        await api('/api/vault/servers/' + serverModal.record.id, 'PUT', payload);
+                        message.success('服务器资产已更新');
+                    } else {
+                        await api('/api/vault/servers', 'POST', payload);
+                        message.success('服务器资产已创建');
+                    }
+                    setServerModal(null);
+                    loadSummary();
+                    loadServers();
+                } catch (e) {
+                    if (e && e.message) message.error(e.message);
+                } finally {
+                    setSaving(false);
+                }
+            };
+
+            const deleteServer = async (id) => {
+                try {
+                    await api('/api/vault/servers/' + id, 'DELETE');
+                    message.success('服务器资产已删除');
+                    loadSummary();
+                    loadServers();
+                } catch (e) {
+                    message.error(e.message);
+                }
+            };
+
+            // ==================== 记忆操作 ====================
+
+            const openMemoryModal = (mode, record) => {
+                setMemoryModal({ mode, record });
+                if (mode === 'edit' && record) {
+                    memoryForm.setFieldsValue({
+                        slug: record.slug,
+                        title: record.title,
+                        category: record.category || 'note',
+                        tags: record.tags || [],
+                        summary: record.summary || '',
+                        content: record.content || '',
+                        pinned: !!record.pinned
+                    });
+                } else {
+                    memoryForm.resetFields();
+                    memoryForm.setFieldsValue({ category: 'project', tags: [], pinned: false });
+                }
+            };
+
+            const saveMemory = async () => {
+                try {
+                    const vals = await memoryForm.validateFields();
+                    setSaving(true);
+                    if (memoryModal.mode === 'edit') {
+                        await api('/api/vault/memories/' + memoryModal.record.id, 'PUT', vals);
+                        message.success('记忆条目已更新');
+                    } else {
+                        await api('/api/vault/memories', 'POST', vals);
+                        message.success('记忆条目已创建');
+                    }
+                    setMemoryModal(null);
+                    loadSummary();
+                    loadMemories();
+                } catch (e) {
+                    if (e && e.message) message.error(e.message);
+                } finally {
+                    setSaving(false);
+                }
+            };
+
+            const deleteMemory = async (id) => {
+                try {
+                    await api('/api/vault/memories/' + id, 'DELETE');
+                    message.success('记忆条目已删除');
+                    loadSummary();
+                    loadMemories();
+                } catch (e) {
+                    message.error(e.message);
+                }
+            };
+
+            // ==================== 密钥操作 ====================
+
+            const openSecretModal = (mode, record) => {
+                setSecretModal({ mode, record });
+                if (mode === 'edit' && record) {
+                    secretForm.setFieldsValue({
+                        name: record.name,
+                        title: record.title,
+                        secret_type: record.secret_type || 'api_key',
+                        env: record.env || 'dev',
+                        tags: record.tags || [],
+                        description: record.description || '',
+                        meta_text: formatMetaLines(record.meta),
+                        value: '',
+                        agent_readable: !!record.agent_readable,
+                        expires_at: record.expires_at ? record.expires_at.slice(0, 10) : ''
+                    });
+                } else {
+                    secretForm.resetFields();
+                    secretForm.setFieldsValue({
+                        secret_type: 'api_key',
+                        env: 'dev',
+                        tags: [],
+                        agent_readable: false
+                    });
+                }
+            };
+
+            const saveSecret = async () => {
+                try {
+                    const vals = await secretForm.validateFields();
+                    setSaving(true);
+                    const payload = {
+                        name: vals.name,
+                        title: vals.title,
+                        secret_type: vals.secret_type,
+                        env: vals.env,
+                        tags: vals.tags || [],
+                        description: vals.description || '',
+                        meta: parseMetaLines(vals.meta_text),
+                        value: vals.value || '',
+                        agent_readable: !!vals.agent_readable,
+                        expires_at: vals.expires_at || ''
+                    };
+                    if (secretModal.mode === 'edit') {
+                        await api('/api/vault/secrets/' + secretModal.record.id, 'PUT', payload);
+                        message.success('加密密钥已更新');
+                    } else {
+                        await api('/api/vault/secrets', 'POST', payload);
+                        message.success('加密密钥已创建');
+                    }
+                    setSecretModal(null);
+                    loadSummary();
+                    loadSecrets();
+                } catch (e) {
+                    if (e && e.message) message.error(e.message);
+                } finally {
+                    setSaving(false);
+                }
+            };
+
+            const toggleSecretAgent = async (record, checked) => {
+                try {
+                    await api('/api/vault/secrets/' + record.id + '/toggle-agent', 'POST', { agent_readable: checked });
+                    message.success(checked ? `已开放 Agent 读取：${record.name}` : `已关闭 Agent 读取：${record.name}`);
+                    loadSummary();
+                    loadSecrets();
+                } catch (e) {
+                    message.error(e.message);
+                }
+            };
+
+            const revealSecret = async (record) => {
+                try {
+                    const data = await api('/api/vault/secrets/' + record.id + '/reveal', 'POST');
+                    closeReveal();
+                    setRevealState({ record: data, value: data.value, secondsLeft: 30 });
+                    revealTimerRef.current = setInterval(() => {
+                        setRevealState(prev => {
+                            if (!prev || prev.secondsLeft <= 1) {
+                                if (revealTimerRef.current) {
+                                    clearInterval(revealTimerRef.current);
+                                    revealTimerRef.current = null;
+                                }
+                                return null;
+                            }
+                            return { ...prev, secondsLeft: prev.secondsLeft - 1 };
+                        });
+                    }, 1000);
+                    loadTokensAndAudit();
+                } catch (e) {
+                    message.error(e.message);
+                }
+            };
+
+            const deleteSecret = async (id) => {
+                try {
+                    await api('/api/vault/secrets/' + id, 'DELETE');
+                    message.success('密钥已删除');
+                    loadSummary();
+                    loadSecrets();
+                } catch (e) {
+                    message.error(e.message);
+                }
+            };
+
+            // ==================== Agent 令牌操作 ====================
+
+            const openTokenModal = (mode, record) => {
+                setTokenModal({ mode, record });
+                if (mode === 'edit' && record) {
+                    tokenForm.setFieldsValue({
+                        name: record.name,
+                        scopes: record.scopes || [],
+                        allowed_envs: record.allowed_envs || [],
+                        allowed_tags: record.allowed_tags || [],
+                        enabled: !!record.enabled,
+                        expires_at: record.expires_at ? record.expires_at.slice(0, 10) : ''
+                    });
+                } else {
+                    tokenForm.resetFields();
+                    tokenForm.setFieldsValue({
+                        scopes: ['server:read', 'memory:read', 'secret:read'],
+                        allowed_envs: ['dev', 'test'],
+                        allowed_tags: [],
+                        enabled: true
+                    });
+                }
+            };
+
+            const saveToken = async () => {
+                try {
+                    const vals = await tokenForm.validateFields();
+                    setSaving(true);
+                    if (tokenModal.mode === 'edit') {
+                        await api('/api/vault/tokens/' + tokenModal.record.id, 'PUT', vals);
+                        message.success('令牌配置已更新');
+                        setTokenModal(null);
+                    } else {
+                        const res = await api('/api/vault/tokens', 'POST', vals);
+                        setTokenModal(null);
+                        setIssuedWizard(res);
+                    }
+                    loadSummary();
+                    loadTokensAndAudit();
+                } catch (e) {
+                    if (e && e.message) message.error(e.message);
+                } finally {
+                    setSaving(false);
+                }
+            };
+
+            const revokeToken = async (id) => {
+                try {
+                    await api('/api/vault/tokens/' + id + '/revoke', 'POST');
+                    message.success('令牌已吊销');
+                    loadSummary();
+                    loadTokensAndAudit();
+                } catch (e) {
+                    message.error(e.message);
+                }
+            };
+
+            const deleteToken = async (id) => {
+                try {
+                    await api('/api/vault/tokens/' + id, 'DELETE');
+                    message.success('令牌记录已删除');
+                    loadSummary();
+                    loadTokensAndAudit();
+                } catch (e) {
+                    message.error(e.message);
+                }
+            };
+
+            // ==================== 表格列定义 ====================
+
+            const serverColumns = [
+                {
+                    title: '别名 / 名称',
+                    key: 'alias',
+                    render: (_, r) => (
+                        <div>
+                            <Space size={6}>
+                                <span className="code-pill">{r.alias}</span>
+                                <strong>{r.name}</strong>
+                            </Space>
+                            {r.region && <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginTop: 3 }}>{r.region}</div>}
+                        </div>
+                    )
+                },
+                {
+                    title: '连接信息',
+                    key: 'conn',
+                    render: (_, r) => (
+                        <div className="mono">
+                            <div>{r.ssh_user}@{r.host}:{r.port}</div>
+                            {r.proxy_jump && <div style={{ color: 'var(--color-text-tertiary)' }}>ProxyJump: {r.proxy_jump}</div>}
+                        </div>
+                    )
+                },
+                {
+                    title: '标签 / 服务',
+                    key: 'tags',
+                    render: (_, r) => (
+                        <Space size={[4, 4]} wrap>
+                            {(r.role_tags || []).map(t => <Tag key={t}>{t}</Tag>)}
+                            {(r.services || []).length > 0 && <Tag color="blue">{r.services.length} 个服务</Tag>}
+                        </Space>
+                    )
+                },
+                {
+                    title: '操作',
+                    key: 'act',
+                    width: 240,
+                    render: (_, r) => (
+                        <Space size={4} wrap>
+                            <Tooltip title="复制 SSH 命令">
+                                <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(buildSSHCommand(r), 'SSH 命令')}>SSH</Button>
+                            </Tooltip>
+                            <Button size="small" onClick={() => setServerDetail(r)}>详情</Button>
+                            {canManage && <Button size="small" icon={<UIIcon name="EditOutlined" />} onClick={() => openServerModal('edit', r)} />}
+                            {canManage && (
+                                <Popconfirm title="确认删除该服务器资产？" description="删除后所有 Agent 将无法再查到该台服务器档案。" onConfirm={() => deleteServer(r.id)}>
+                                    <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} />
+                                </Popconfirm>
+                            )}
+                        </Space>
+                    )
+                }
+            ];
+
+            const memoryColumns = [
+                {
+                    title: '标题 / 标识',
+                    key: 'title',
+                    render: (_, r) => (
+                        <div>
+                            <Space size={6} wrap>
+                                {r.pinned && <Tag color="gold">置顶</Tag>}
+                                <Tag color={catMeta(r.category).color}>{catMeta(r.category).label}</Tag>
+                                <a onClick={() => setMemoryDetail(r)} style={{ fontWeight: 600 }}>{r.title}</a>
+                            </Space>
+                            <div style={{ marginTop: 4 }}>
+                                <span className="code-pill">{r.slug}</span>
+                                {r.summary && <span style={{ marginLeft: 8, fontSize: 12, color: 'var(--color-text-secondary)' }}>{r.summary}</span>}
+                            </div>
+                        </div>
+                    )
+                },
+                {
+                    title: '标签',
+                    key: 'tags',
+                    width: 200,
+                    render: (_, r) => <Space size={[4, 4]} wrap>{(r.tags || []).map(t => <Tag key={t}>{t}</Tag>)}</Space>
+                },
+                {
+                    title: '更新时间',
+                    dataIndex: 'updated_at',
+                    width: 170,
+                    render: v => <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>{fmtTime(v)}</span>
+                },
+                {
+                    title: '操作',
+                    key: 'act',
+                    width: 160,
+                    render: (_, r) => (
+                        <Space size={4}>
+                            <Button size="small" onClick={() => setMemoryDetail(r)}>查看</Button>
+                            {canManage && <Button size="small" icon={<UIIcon name="EditOutlined" />} onClick={() => openMemoryModal('edit', r)} />}
+                            {canManage && (
+                                <Popconfirm title="确认删除该条共享记忆？" onConfirm={() => deleteMemory(r.id)}>
+                                    <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} />
+                                </Popconfirm>
+                            )}
+                        </Space>
+                    )
+                }
+            ];
+
+            const secretColumns = [
+                {
+                    title: '密钥名称 / 说明',
+                    key: 'name',
+                    render: (_, r) => (
+                        <div>
+                            <Space size={6} wrap>
+                                <span className="code-pill">{r.name}</span>
+                                <strong>{r.title}</strong>
+                                <Tag color={envMeta(r.env).color}>{r.env}</Tag>
+                                <Tag>{secTypeLabel(r.secret_type)}</Tag>
+                                {r.expired && <Tag color="error">已过期</Tag>}
+                            </Space>
+                            {r.description && <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 3 }}>{r.description}</div>}
+                        </div>
+                    )
+                },
+                {
+                    title: '脱敏预览 / 标签',
+                    key: 'preview',
+                    render: (_, r) => (
+                        <div>
+                            <span className="mono">{r.masked_preview}</span>
+                            <div style={{ marginTop: 4 }}>
+                                <Space size={[4, 4]} wrap>{(r.tags || []).map(t => <Tag key={t}>{t}</Tag>)}</Space>
+                            </div>
+                        </div>
+                    )
+                },
+                {
+                    title: 'Agent 可读',
+                    key: 'readable',
+                    width: 120,
+                    render: (_, r) => (
+                        <Tooltip title={r.agent_readable ? '已放行（仍受 Token Scope 与环境/标签白名单限制）' : '已关闭：仅可在 Web 面板人工查看，任何 Agent 无法读取'}>
+                            <Switch
+                                size="small"
+                                checked={!!r.agent_readable}
+                                disabled={!canManage}
+                                onChange={(checked) => toggleSecretAgent(r, checked)}
+                            />
+                        </Tooltip>
+                    )
+                },
+                {
+                    title: '最近访问',
+                    dataIndex: 'last_accessed_at',
+                    width: 165,
+                    render: v => <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>{fmtTime(v)}</span>
+                },
+                {
+                    title: '操作',
+                    key: 'act',
+                    width: 200,
+                    render: (_, r) => (
+                        <Space size={4}>
+                            {canManage && (
+                                <Button size="small" icon={<UIIcon name="EyeOutlined" />} onClick={() => revealSecret(r)}>查看明文</Button>
+                            )}
+                            {canManage && <Button size="small" icon={<UIIcon name="EditOutlined" />} onClick={() => openSecretModal('edit', r)} />}
+                            {canManage && (
+                                <Popconfirm title="确认永久删除该密钥？" description="删除后密文将不可恢复，且关联 Agent 立即无法读取。" onConfirm={() => deleteSecret(r.id)}>
+                                    <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} />
+                                </Popconfirm>
+                            )}
+                        </Space>
+                    )
+                }
+            ];
+
+            const tokenColumns = [
+                {
+                    title: '令牌名称 / 前缀',
+                    key: 'name',
+                    render: (_, r) => (
+                        <div>
+                            <Space size={6}>
+                                <strong>{r.name}</strong>
+                                <span className="code-pill">{r.token_prefix}***</span>
+                            </Space>
+                            <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginTop: 2 }}>
+                                创建于 {fmtTime(r.created_at)}{r.expires_at ? ` · 过期 ${r.expires_at.slice(0, 10)}` : ' · 长期有效'}
+                            </div>
+                        </div>
+                    )
+                },
+                {
+                    title: '状态',
+                    key: 'status',
+                    width: 90,
+                    render: (_, r) => {
+                        if (r.revoked_at) return <Badge status="error" text="已吊销" />;
+                        if (r.expired) return <Badge status="warning" text="已过期" />;
+                        if (!r.enabled) return <Badge status="default" text="已停用" />;
+                        return <Badge status="success" text="生效" />;
+                    }
+                },
+                {
+                    title: '权限范围 & 密钥白名单',
+                    key: 'scopes',
+                    render: (_, r) => (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                            <Space size={[4, 4]} wrap>
+                                {(r.scopes || []).map(sc => <Tag color="blue" key={sc}>{sc}</Tag>)}
+                            </Space>
+                            <Space size={[4, 4]} wrap>
+                                <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>环境:</span>
+                                {(r.allowed_envs || []).length > 0
+                                    ? r.allowed_envs.map(e => <Tag color={e === 'prod' || e === '*' ? 'red' : 'green'} key={e}>{e}</Tag>)
+                                    : <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>禁读全部密钥</span>}
+                                {(r.allowed_tags || []).length > 0 && (
+                                    <React.Fragment>
+                                        <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>标签:</span>
+                                        {r.allowed_tags.map(t => <Tag key={t}>{t}</Tag>)}
+                                    </React.Fragment>
+                                )}
+                            </Space>
+                        </div>
+                    )
+                },
+                {
+                    title: '最近使用',
+                    key: 'used',
+                    width: 175,
+                    render: (_, r) => (
+                        <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>
+                            <div>{fmtTime(r.last_used_at)}</div>
+                            {r.last_used_ip && <div className="mono">{r.last_used_ip}</div>}
+                        </div>
+                    )
+                },
+                {
+                    title: '操作',
+                    key: 'act',
+                    width: 180,
+                    render: (_, r) => canManage ? (
+                        <Space size={4}>
+                            {!r.revoked_at && <Button size="small" icon={<UIIcon name="EditOutlined" />} onClick={() => openTokenModal('edit', r)}>编辑</Button>}
+                            {!r.revoked_at && (
+                                <Popconfirm title="确认吊销该 Agent 令牌？" description="吊销后立即生效且不可恢复，该 Agent 将无法再连接 /mcp。" onConfirm={() => revokeToken(r.id)}>
+                                    <Button size="small" danger icon={<UIIcon name="StopOutlined" />}>吊销</Button>
+                                </Popconfirm>
+                            )}
+                            <Popconfirm title="确认删除该令牌记录？" onConfirm={() => deleteToken(r.id)}>
+                                <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} />
+                            </Popconfirm>
+                        </Space>
+                    ) : '-'
+                }
+            ];
+
+            const auditColumns = [
+                {
+                    title: '时间',
+                    dataIndex: 'created_at',
+                    width: 165,
+                    render: v => <span style={{ fontSize: 12 }}>{fmtTime(v)}</span>
+                },
+                {
+                    title: '调用方',
+                    key: 'actor',
+                    width: 170,
+                    render: (_, r) => (
+                        <Space size={4}>
+                            <Tag color={r.actor_type === 'agent_token' ? 'purple' : 'blue'}>{r.actor_type === 'agent_token' ? 'Agent' : 'Web'}</Tag>
+                            <span className="mono">{r.actor_name}</span>
+                        </Space>
+                    )
+                },
+                {
+                    title: '操作 / 目标',
+                    key: 'action',
+                    render: (_, r) => (
+                        <Space size={6} wrap>
+                            <span className="code-pill">{r.action}</span>
+                            <span>{r.target_type}:{r.target_name}</span>
+                        </Space>
+                    )
+                },
+                {
+                    title: '结果',
+                    key: 'decision',
+                    width: 90,
+                    render: (_, r) => r.decision === 'deny' ? <Tag color="error">拒绝</Tag> : <Tag color="success">放行</Tag>
+                },
+                {
+                    title: '来源 IP / 备注',
+                    key: 'detail',
+                    render: (_, r) => (
+                        <span style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>
+                            <span className="mono">{r.client_ip || '-'}</span>
+                            {r.reason ? ` · ${r.reason}` : ''}
+                        </span>
+                    )
+                }
+            ];
+
+            const wizardSnippets = useMemo(
+                () => buildClientSnippets(issuedWizard?.mcp_url || mcpUrl, issuedWizard?.plain_token),
+                [issuedWizard, mcpUrl]
+            );
+            const guideSnippets = useMemo(() => buildClientSnippets(mcpUrl, 'svt_你的专属令牌'), [mcpUrl]);
+
+            if (auth.loading) {
+                return (
+                    <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh' }}>
+                        <Spin size="large" tip="校验会话中..." />
+                    </div>
+                );
+            }
+
+            return (
+                <ConfigProvider
+                    theme={{
+                        algorithm: isDark ? darkAlgorithm : undefined,
+                        token: {
+                            colorBgLayout: isDark ? '#141414' : '#f5f5f5',
+                            colorBgContainer: isDark ? '#1f1f1f' : '#ffffff'
+                        }
+                    }}
+                >
+                    <div className="topbar">
+                        <div className="brand">
+                            <div className="logo"><UIIcon name="KeyOutlined" /></div>
+                            <span className="tb-page">Agent 知识密钥库</span>
+                            <span className="tb-sub">跨 Agent 共享服务器资产 · 记忆 · 分级加密密钥</span>
+                        </div>
+                        <Space size={8}>
+                            <Button icon={<UIIcon name="ApiOutlined" />} onClick={() => setGuideOpen(true)}>
+                                <span className="tb-text">接入指南</span>
+                            </Button>
+                            <Button icon={<UIIcon name="ReloadOutlined" />} onClick={reloadAll}>
+                                <span className="tb-text">刷新</span>
+                            </Button>
+                            <Button icon={<UIIcon name={isDark ? 'SunOutlined' : 'MoonOutlined'} />} onClick={toggleTheme} title="切换浅色/暗色主题" />
+                            <Button icon={<UIIcon name="ArrowLeftOutlined" />} onClick={() => window.location.href = '/index.html'}>
+                                <span className="tb-text">返回首页</span>
+                            </Button>
+                        </Space>
+                    </div>
+
+                    <div className="page-wrap">
+                        {!canView ? (
+                            <Alert type="error" showIcon message="无权访问" description="当前账号缺少 vault:view 权限，请联系超级管理员在权限管理中分配。" />
+                        ) : (
+                            <React.Fragment>
+                                {summary && !summary.encrypt_key_configured && (
+                                    <Alert
+                                        type="error"
+                                        showIcon
+                                        style={{ marginBottom: 14 }}
+                                        message="未检测到自定义加密密钥 SERVER_STATUS_ENCRYPT_KEY"
+                                        description="当前服务正回退使用内置默认加密密钥，请立即在 /etc/server-status/server-status.env 中设置强随机 SERVER_STATUS_ENCRYPT_KEY 后再录入真实生产凭证。"
+                                    />
+                                )}
+                                {loadError && (
+                                    <Alert
+                                        type="warning"
+                                        showIcon
+                                        style={{ marginBottom: 14 }}
+                                        message="概览加载失败"
+                                        description={loadError}
+                                        action={<Button size="small" onClick={reloadAll}>重试</Button>}
+                                    />
+                                )}
+
+                                <div className="summary-strip">
+                                    <div className="stat-box">
+                                        <div className="stat-label"><UIIcon name="CloudServerOutlined" />服务器资产</div>
+                                        <div className="stat-value">{summary ? summary.servers_count : '-'}</div>
+                                        <div className="stat-sub">SSH 拓扑、端口与服务清单</div>
+                                    </div>
+                                    <div className="stat-box">
+                                        <div className="stat-label"><UIIcon name="BookOutlined" />跨 Agent 共享记忆</div>
+                                        <div className="stat-value">{summary ? summary.memories_count : '-'}</div>
+                                        <div className="stat-sub">项目架构、域名、常用命令</div>
+                                    </div>
+                                    <div className="stat-box">
+                                        <div className="stat-label"><UIIcon name="LockOutlined" />加密密钥（AES-256-GCM）</div>
+                                        <div className="stat-value">{summary ? summary.secrets_count : '-'}</div>
+                                        <div className="stat-sub">
+                                            已开放给 Agent：{summary ? summary.agent_readable_secrets_count : '-'}
+                                            {summary && summary.expiring_secrets_count > 0 ? ` · ${summary.expiring_secrets_count} 条将过期` : ''}
+                                        </div>
+                                    </div>
+                                    <div className="stat-box">
+                                        <div className="stat-label"><UIIcon name="SafetyCertificateOutlined" />活跃 Agent 令牌</div>
+                                        <div className="stat-value">{summary ? summary.active_tokens_count : '-'}</div>
+                                        <div className="stat-sub">近 24h 拦截次数：{summary ? summary.recent_deny_count : '-'}</div>
+                                    </div>
+                                </div>
+
+                                <div className="mcp-bar">
+                                    <div className="mcp-bar-left">
+                                        <Tag color="blue">MCP Streamable HTTP</Tag>
+                                        <span className="code-pill">{mcpUrl}</span>
+                                        <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(mcpUrl, 'MCP 地址')}>复制地址</Button>
+                                    </div>
+                                    <Space size={8}>
+                                        {canManage && (
+                                            <Button size="small" type="primary" icon={<UIIcon name="PlusOutlined" />} onClick={() => { setTab('tokens'); openTokenModal('create'); }}>
+                                                签发新 Agent 令牌
+                                            </Button>
+                                        )}
+                                    </Space>
+                                </div>
+
+                                <div className="panel-card">
+                                    <Tabs
+                                        activeKey={tab}
+                                        onChange={setTab}
+                                        items={[
+                                            {
+                                                key: 'servers',
+                                                label: `服务器资产 (${servers.length})`,
+                                                children: (
+                                                    <div>
+                                                        <div className="toolbar">
+                                                            <div className="toolbar-filters">
+                                                                <Input.Search
+                                                                    allowClear
+                                                                    placeholder="搜索别名、IP/域名、区域、服务名..."
+                                                                    style={{ width: isMobile ? '100%' : 300 }}
+                                                                    value={serverQuery}
+                                                                    onChange={e => setServerQuery(e.target.value)}
+                                                                />
+                                                            </div>
+                                                            {canManage && (
+                                                                <Button type="primary" icon={<UIIcon name="PlusOutlined" />} onClick={() => openServerModal('create')}>
+                                                                    新增服务器
+                                                                </Button>
+                                                            )}
+                                                        </div>
+                                                        <Table
+                                                            rowKey="id"
+                                                            size="middle"
+                                                            loading={serversLoading}
+                                                            dataSource={servers}
+                                                            columns={serverColumns}
+                                                            scroll={{ x: 760 }}
+                                                            pagination={{ pageSize: 10, hideOnSinglePage: true }}
+                                                            locale={{ emptyText: <Empty description="暂无服务器资产，录入后所有 Agent 可随时检索" /> }}
+                                                        />
+                                                    </div>
+                                                )
+                                            },
+                                            {
+                                                key: 'memories',
+                                                label: `共享记忆 (${memories.length})`,
+                                                children: (
+                                                    <div>
+                                                        <div className="toolbar">
+                                                            <div className="toolbar-filters">
+                                                                <Input.Search
+                                                                    allowClear
+                                                                    placeholder="搜索标识、标题、摘要或正文..."
+                                                                    style={{ width: isMobile ? '100%' : 280 }}
+                                                                    value={memoryQuery}
+                                                                    onChange={e => setMemoryQuery(e.target.value)}
+                                                                />
+                                                                <Select
+                                                                    allowClear
+                                                                    placeholder="按分类筛选"
+                                                                    style={{ width: 150 }}
+                                                                    value={memoryCategory}
+                                                                    onChange={setMemoryCategory}
+                                                                    options={CATEGORY_OPTIONS.map(c => ({ value: c.value, label: c.label }))}
+                                                                />
+                                                            </div>
+                                                            {canManage && (
+                                                                <Button type="primary" icon={<UIIcon name="PlusOutlined" />} onClick={() => openMemoryModal('create')}>
+                                                                    新增记忆
+                                                                </Button>
+                                                            )}
+                                                        </div>
+                                                        <Table
+                                                            rowKey="id"
+                                                            size="middle"
+                                                            loading={memoriesLoading}
+                                                            dataSource={memories}
+                                                            columns={memoryColumns}
+                                                            scroll={{ x: 760 }}
+                                                            pagination={{ pageSize: 10, hideOnSinglePage: true }}
+                                                            locale={{ emptyText: <Empty description="暂无共享记忆，适合沉淀项目部署、域名配置与个人偏好" /> }}
+                                                        />
+                                                    </div>
+                                                )
+                                            },
+                                            {
+                                                key: 'secrets',
+                                                label: `加密密钥 (${secrets.length})`,
+                                                children: (
+                                                    <div>
+                                                        <div className="toolbar">
+                                                            <div className="toolbar-filters">
+                                                                <Input.Search
+                                                                    allowClear
+                                                                    placeholder="搜索密钥名、标题、标签或用途..."
+                                                                    style={{ width: isMobile ? '100%' : 280 }}
+                                                                    value={secretQuery}
+                                                                    onChange={e => setSecretQuery(e.target.value)}
+                                                                />
+                                                                <Select
+                                                                    allowClear
+                                                                    placeholder="按环境筛选"
+                                                                    style={{ width: 150 }}
+                                                                    value={secretEnv}
+                                                                    onChange={setSecretEnv}
+                                                                    options={ENV_OPTIONS.map(e => ({ value: e.value, label: e.label }))}
+                                                                />
+                                                            </div>
+                                                            {canManage && (
+                                                                <Button type="primary" icon={<UIIcon name="PlusOutlined" />} onClick={() => openSecretModal('create')}>
+                                                                    新增密钥
+                                                                </Button>
+                                                            )}
+                                                        </div>
+                                                        <Alert
+                                                            type="info"
+                                                            showIcon
+                                                            style={{ marginBottom: 12 }}
+                                                            message="默认仅 Web 可见：新建密钥的「Agent 可读」开关默认关闭。打开后仍需命中 Token 的 secret:read 权限及环境/标签白名单，Agent 才能按名获取明文。"
+                                                        />
+                                                        <Table
+                                                            rowKey="id"
+                                                            size="middle"
+                                                            loading={secretsLoading}
+                                                            dataSource={secrets}
+                                                            columns={secretColumns}
+                                                            scroll={{ x: 860 }}
+                                                            pagination={{ pageSize: 10, hideOnSinglePage: true }}
+                                                            locale={{ emptyText: <Empty description="暂无加密密钥" /> }}
+                                                        />
+                                                    </div>
+                                                )
+                                            },
+                                            {
+                                                key: 'tokens',
+                                                label: `Agent 令牌与审计 (${tokens.length})`,
+                                                children: (
+                                                    <div>
+                                                        <div className="toolbar">
+                                                            <div className="toolbar-filters">
+                                                                <strong>已签发的 Agent 令牌</strong>
+                                                                <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>建议为每个 Agent 客户端（Antigravity / Codex / Cursor）分别签发独立令牌</span>
+                                                            </div>
+                                                            {canManage && (
+                                                                <Button type="primary" icon={<UIIcon name="PlusOutlined" />} onClick={() => openTokenModal('create')}>
+                                                                    签发令牌
+                                                                </Button>
+                                                            )}
+                                                        </div>
+                                                        <Table
+                                                            rowKey="id"
+                                                            size="small"
+                                                            loading={tokensLoading}
+                                                            dataSource={tokens}
+                                                            columns={tokenColumns}
+                                                            scroll={{ x: 820 }}
+                                                            pagination={{ pageSize: 8, hideOnSinglePage: true }}
+                                                            locale={{ emptyText: <Empty description="尚未签发 Agent 令牌" /> }}
+                                                        />
+
+                                                        <Divider orientation="left" style={{ marginTop: 24 }}>访问审计流水（最近 80 条）</Divider>
+                                                        <div className="toolbar">
+                                                            <div className="toolbar-filters">
+                                                                <Select
+                                                                    allowClear
+                                                                    placeholder="按结果筛选"
+                                                                    style={{ width: 140 }}
+                                                                    value={auditDecision}
+                                                                    onChange={setAuditDecision}
+                                                                    options={[
+                                                                        { value: 'allow', label: '仅看放行' },
+                                                                        { value: 'deny', label: '仅看拒绝/拦截' }
+                                                                    ]}
+                                                                />
+                                                            </div>
+                                                            <Button size="small" icon={<UIIcon name="ReloadOutlined" />} onClick={loadTokensAndAudit}>刷新流水</Button>
+                                                        </div>
+                                                        <Table
+                                                            rowKey="id"
+                                                            size="small"
+                                                            loading={auditLoading}
+                                                            dataSource={auditLogs}
+                                                            columns={auditColumns}
+                                                            scroll={{ x: 780 }}
+                                                            pagination={{ pageSize: 15, hideOnSinglePage: true }}
+                                                            locale={{ emptyText: <Empty description="暂无审计记录" /> }}
+                                                        />
+                                                    </div>
+                                                )
+                                            }
+                                        ]}
+                                    />
+                                </div>
+                            </React.Fragment>
+                        )}
+                    </div>
+
+                    {/* 服务器详情抽屉 */}
+                    <Drawer
+                        title={serverDetail ? `${serverDetail.name} (${serverDetail.alias})` : '服务器详情'}
+                        open={!!serverDetail}
+                        onClose={() => setServerDetail(null)}
+                        width={isMobile ? '95vw' : 620}
+                        extra={serverDetail && (
+                            <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(buildSSHCommand(serverDetail), 'SSH 命令')}>
+                                复制 SSH
+                            </Button>
+                        )}
+                    >
+                        {serverDetail && (
+                            <div>
+                                <Descriptions column={1} bordered size="small">
+                                    <Descriptions.Item label="别名">{serverDetail.alias}</Descriptions.Item>
+                                    <Descriptions.Item label="地址与端口"><span className="mono">{serverDetail.ssh_user}@{serverDetail.host}:{serverDetail.port}</span></Descriptions.Item>
+                                    {serverDetail.proxy_jump && <Descriptions.Item label="跳板机">{serverDetail.proxy_jump}</Descriptions.Item>}
+                                    <Descriptions.Item label="认证方式">{serverDetail.auth_method}</Descriptions.Item>
+                                    <Descriptions.Item label="区域">{serverDetail.region || '-'}</Descriptions.Item>
+                                    <Descriptions.Item label="角色标签">
+                                        <Space size={[4, 4]} wrap>{(serverDetail.role_tags || []).map(t => <Tag key={t}>{t}</Tag>)}</Space>
+                                    </Descriptions.Item>
+                                </Descriptions>
+
+                                <Divider orientation="left">运行服务清单</Divider>
+                                {(serverDetail.services || []).length === 0 ? (
+                                    <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无登记的服务" />
+                                ) : (
+                                    <Table
+                                        rowKey={(r, i) => r.name + '_' + i}
+                                        size="small"
+                                        pagination={false}
+                                        dataSource={serverDetail.services}
+                                        columns={[
+                                            { title: '服务名', dataIndex: 'name' },
+                                            { title: '端口', dataIndex: 'port', width: 90 },
+                                            { title: '目录 / 地址', key: 'loc', render: (_, s) => <div className="mono">{s.dir}{s.url ? <div>{s.url}</div> : null}</div> },
+                                            { title: '说明', dataIndex: 'note' }
+                                        ]}
+                                    />
+                                )}
+
+                                {serverDetail.notes && (
+                                    <React.Fragment>
+                                        <Divider orientation="left">运维备注</Divider>
+                                        <div className="mem-content-box">{serverDetail.notes}</div>
+                                    </React.Fragment>
+                                )}
+                            </div>
+                        )}
+                    </Drawer>
+
+                    {/* 服务器新增/编辑弹窗 */}
+                    <Modal
+                        title={serverModal?.mode === 'edit' ? '编辑服务器资产' : '新增服务器资产'}
+                        open={!!serverModal}
+                        onCancel={() => setServerModal(null)}
+                        onOk={saveServer}
+                        confirmLoading={saving}
+                        width={isMobile ? '95vw' : 720}
+                        destroyOnClose
+                    >
+                        <Form form={serverForm} layout="vertical">
+                            <Space.Compact style={{ width: '100%', display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
+                                <Form.Item name="alias" label="唯一别名（如 jump-box / home）" rules={[{ required: true, message: '请输入别名' }]}>
+                                    <Input placeholder="home-server" />
+                                </Form.Item>
+                                <Form.Item name="name" label="展示名称" rules={[{ required: true, message: '请输入名称' }]}>
+                                    <Input placeholder="家庭主服务器" />
+                                </Form.Item>
+                            </Space.Compact>
+                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '2fr 1fr 1fr', gap: 12 }}>
+                                <Form.Item name="host" label="主机 IP / 域名" rules={[{ required: true, message: '请输入主机地址' }]}>
+                                    <Input placeholder="example.com 或 10.0.0.10" />
+                                </Form.Item>
+                                <Form.Item name="port" label="SSH 端口">
+                                    <InputNumber min={1} max={65535} style={{ width: '100%' }} />
+                                </Form.Item>
+                                <Form.Item name="ssh_user" label="SSH 用户">
+                                    <Input placeholder="root" />
+                                </Form.Item>
+                            </div>
+                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr 1fr', gap: 12 }}>
+                                <Form.Item name="proxy_jump" label="跳板机（可选）">
+                                    <Input placeholder="如 jump-box" />
+                                </Form.Item>
+                                <Form.Item name="auth_method" label="认证方式">
+                                    <Select options={[
+                                        { value: 'key', label: 'SSH 密钥免密' },
+                                        { value: 'password', label: '密码（密码另存密钥库）' },
+                                        { value: 'ref', label: '跳板/证书引用' },
+                                        { value: 'other', label: '其他' }
+                                    ]} />
+                                </Form.Item>
+                                <Form.Item name="region" label="区域 / 位置">
+                                    <Input placeholder="家里 / 新加坡 / 东京" />
+                                </Form.Item>
+                            </div>
+                            <Form.Item name="role_tags" label="角色标签（输入后回车）">
+                                <Select mode="tags" placeholder="如 home, docker, jump, prod" />
+                            </Form.Item>
+
+                            <div style={{ marginBottom: 12 }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                                    <span>运行服务清单（可选）</span>
+                                    <Button size="small" icon={<UIIcon name="PlusOutlined" />} onClick={() => setServerServices([...serverServices, { name: '', port: '', dir: '', note: '' }])}>添加服务</Button>
+                                </div>
+                                {serverServices.map((svc, idx) => (
+                                    <div className="svc-row" key={idx}>
+                                        <Input size="small" placeholder="服务名" value={svc.name} onChange={e => { const next = [...serverServices]; next[idx].name = e.target.value; setServerServices(next); }} />
+                                        <Input size="small" placeholder="端口" value={svc.port} onChange={e => { const next = [...serverServices]; next[idx].port = e.target.value; setServerServices(next); }} />
+                                        <Input size="small" placeholder="目录或地址" value={svc.dir} onChange={e => { const next = [...serverServices]; next[idx].dir = e.target.value; setServerServices(next); }} />
+                                        <Input size="small" placeholder="备注" value={svc.note} onChange={e => { const next = [...serverServices]; next[idx].note = e.target.value; setServerServices(next); }} />
+                                        <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} onClick={() => setServerServices(serverServices.filter((_, i) => i !== idx))} />
+                                    </div>
+                                ))}
+                            </div>
+
+                            <Form.Item name="notes" label="运维备注（支持 Markdown）">
+                                <Input.TextArea rows={4} placeholder="记录 IPv6/内网直连说明、证书位置、常见排障命令等（勿直接写明文密码）" />
+                            </Form.Item>
+                        </Form>
+                    </Modal>
+
+                    {/* 记忆详情抽屉 */}
+                    <Drawer
+                        title={memoryDetail ? memoryDetail.title : '记忆详情'}
+                        open={!!memoryDetail}
+                        onClose={() => setMemoryDetail(null)}
+                        width={isMobile ? '95vw' : 660}
+                        extra={memoryDetail && (
+                            <Space>
+                                <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(memoryDetail.content, '记忆正文')}>复制正文</Button>
+                                {canManage && <Button size="small" onClick={() => { const r = memoryDetail; setMemoryDetail(null); openMemoryModal('edit', r); }}>编辑</Button>}
+                            </Space>
+                        )}
+                    >
+                        {memoryDetail && (
+                            <div>
+                                <Space size={6} wrap style={{ marginBottom: 12 }}>
+                                    <span className="code-pill">{memoryDetail.slug}</span>
+                                    <Tag color={catMeta(memoryDetail.category).color}>{catMeta(memoryDetail.category).label}</Tag>
+                                    {(memoryDetail.tags || []).map(t => <Tag key={t}>{t}</Tag>)}
+                                </Space>
+                                {memoryDetail.summary && <Alert type="info" message={memoryDetail.summary} style={{ marginBottom: 12 }} />}
+                                <div className="mem-content-box">{memoryDetail.content || '（无正文）'}</div>
+                                <div style={{ marginTop: 12, fontSize: 12, color: 'var(--color-text-tertiary)' }}>
+                                    更新于 {fmtTime(memoryDetail.updated_at)}
+                                </div>
+                            </div>
+                        )}
+                    </Drawer>
+
+                    {/* 记忆新增/编辑弹窗 */}
+                    <Modal
+                        title={memoryModal?.mode === 'edit' ? '编辑共享记忆' : '新增共享记忆'}
+                        open={!!memoryModal}
+                        onCancel={() => setMemoryModal(null)}
+                        onOk={saveMemory}
+                        confirmLoading={saving}
+                        width={isMobile ? '95vw' : 700}
+                        destroyOnClose
+                    >
+                        <Form form={memoryForm} layout="vertical">
+                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
+                                <Form.Item name="slug" label="唯一标识 slug" rules={[{ required: true, message: '请输入唯一标识' }]}>
+                                    <Input placeholder="如 home-network-topology" />
+                                </Form.Item>
+                                <Form.Item name="category" label="分类">
+                                    <Select options={CATEGORY_OPTIONS.map(c => ({ value: c.value, label: c.label }))} />
+                                </Form.Item>
+                            </div>
+                            <Form.Item name="title" label="标题" rules={[{ required: true, message: '请输入标题' }]}>
+                                <Input placeholder="家庭服务器网络与反代约定" />
+                            </Form.Item>
+                            <Form.Item name="summary" label="一句话摘要（供 Agent 列表检索快速命中）">
+                                <Input placeholder="总结这条记忆的核心内容" />
+                            </Form.Item>
+                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '3fr 1fr', gap: 12 }}>
+                                <Form.Item name="tags" label="标签（回车添加）">
+                                    <Select mode="tags" placeholder="如 deploy, ipv6, docker" />
+                                </Form.Item>
+                                <Form.Item name="pinned" label="置顶" valuePropName="checked">
+                                    <Switch />
+                                </Form.Item>
+                            </div>
+                            <Form.Item name="content" label="正文（Markdown）" rules={[{ required: true, message: '请输入正文' }]}>
+                                <Input.TextArea rows={8} placeholder="记录部署步骤、域名解析、常用命令或个人工作习惯（高敏密钥请放进「加密密钥」Tab）" />
+                            </Form.Item>
+                        </Form>
+                    </Modal>
+
+                    {/* 密钥新增/编辑弹窗 */}
+                    <Modal
+                        title={secretModal?.mode === 'edit' ? '编辑加密密钥' : '新增加密密钥'}
+                        open={!!secretModal}
+                        onCancel={() => setSecretModal(null)}
+                        onOk={saveSecret}
+                        confirmLoading={saving}
+                        width={isMobile ? '95vw' : 680}
+                        destroyOnClose
+                    >
+                        <Form form={secretForm} layout="vertical">
+                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
+                                <Form.Item name="name" label="唯一调用名 name" rules={[{ required: true, message: '请输入唯一名称' }]}>
+                                    <Input placeholder="如 openai_dev_key" />
+                                </Form.Item>
+                                <Form.Item name="title" label="可读标题" rules={[{ required: true, message: '请输入标题' }]}>
+                                    <Input placeholder="OpenAI 开发测试 Key" />
+                                </Form.Item>
+                            </div>
+                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr 1fr', gap: 12 }}>
+                                <Form.Item name="secret_type" label="密钥类型">
+                                    <Select options={SECRET_TYPE_OPTIONS} />
+                                </Form.Item>
+                                <Form.Item name="env" label="环境分级">
+                                    <Select options={ENV_OPTIONS.map(e => ({ value: e.value, label: e.label }))} />
+                                </Form.Item>
+                                <Form.Item name="expires_at" label="过期日期（可选）">
+                                    <Input placeholder="YYYY-MM-DD" />
+                                </Form.Item>
+                            </div>
+                            <Form.Item
+                                name="value"
+                                label={secretModal?.mode === 'edit' ? '新密钥明文（留空则保持原密文不变）' : '密钥明文（AES-256-GCM 加密落盘）'}
+                                rules={secretModal?.mode === 'edit' ? [] : [{ required: true, message: '请输入密钥值' }]}
+                            >
+                                <Input.TextArea rows={3} placeholder={secretModal?.mode === 'edit' ? '留空表示不修改原密钥值' : '支持单行 Key/Token 或多行 .env / 证书'} autoComplete="off" />
+                            </Form.Item>
+                            <Form.Item name="description" label="用途说明（非敏感，供检索识别）">
+                                <Input placeholder="例如：仅限本地测试调用 LLM 接口" />
+                            </Form.Item>
+                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '2fr 1fr', gap: 12 }}>
+                                <Form.Item name="tags" label="标签（回车添加，可用于 Token 白名单）">
+                                    <Select mode="tags" placeholder="如 llm, dev, db" />
+                                </Form.Item>
+                                <Form.Item name="agent_readable" label="允许 Agent 读取（默认关闭）" valuePropName="checked">
+                                    <Switch checkedChildren="开放" unCheckedChildren="仅Web" />
+                                </Form.Item>
+                            </div>
+                            <Form.Item name="meta_text" label="附加非敏感元信息（每行 key=value，如 base_url / account）">
+                                <Input.TextArea rows={2} placeholder={"base_url=https://api.example.com/v1\nproject=my-app"} />
+                            </Form.Item>
+                        </Form>
+                    </Modal>
+
+                    {/* 明文查看弹窗（30s 自动隐藏） */}
+                    <Modal
+                        title={revealState ? `明文查看：${revealState.record.name}` : '明文查看'}
+                        open={!!revealState}
+                        onCancel={closeReveal}
+                        footer={[
+                            <Button key="copy" type="primary" icon={<UIIcon name="CopyOutlined" />} onClick={() => revealState && copyText(revealState.value, '密钥明文')}>复制明文</Button>,
+                            <Button key="close" onClick={closeReveal}>立即隐藏</Button>
+                        ]}
+                        width={isMobile ? '95vw' : 580}
+                    >
+                        {revealState && (
+                            <div>
+                                <Alert
+                                    type="warning"
+                                    showIcon
+                                    style={{ marginBottom: 12 }}
+                                    message={`本次查看已记入审计日志，弹窗将在 ${revealState.secondsLeft} 秒后自动清空关闭`}
+                                />
+                                <div className="secret-plain-box">{revealState.value}</div>
+                                {revealState.record.meta && Object.keys(revealState.record.meta).length > 0 && (
+                                    <Descriptions size="small" bordered column={1} style={{ marginTop: 12 }}>
+                                        {Object.entries(revealState.record.meta).map(([k, v]) => (
+                                            <Descriptions.Item key={k} label={k}><span className="mono">{v}</span></Descriptions.Item>
+                                        ))}
+                                    </Descriptions>
+                                )}
+                            </div>
+                        )}
+                    </Modal>
+
+                    {/* 签发 / 编辑 Agent Token 弹窗 */}
+                    <Modal
+                        title={tokenModal?.mode === 'edit' ? '编辑 Agent 令牌权限' : '签发新 Agent 令牌'}
+                        open={!!tokenModal}
+                        onCancel={() => setTokenModal(null)}
+                        onOk={saveToken}
+                        confirmLoading={saving}
+                        width={isMobile ? '95vw' : 620}
+                        destroyOnClose
+                    >
+                        <Form form={tokenForm} layout="vertical">
+                            <Form.Item name="name" label="令牌名称（建议按客户端命名）" rules={[{ required: true, message: '请输入令牌名称' }]}>
+                                <Input placeholder="如 antigravity-win / codex-win / cursor-mac" />
+                            </Form.Item>
+                            <Form.Item name="scopes" label="授予权限 Scope" rules={[{ required: true, message: '至少勾选一项权限' }]}>
+                                <Checkbox.Group options={SCOPE_OPTIONS} style={{ display: 'flex', flexDirection: 'column', gap: 6 }} />
+                            </Form.Item>
+                            <Form.Item
+                                name="allowed_envs"
+                                label="允许读取密钥的环境白名单"
+                                extra="留空表示该令牌禁止读取任何密钥明文；勾选 prod 或输入 * 请务必谨慎。"
+                            >
+                                <Select
+                                    mode="multiple"
+                                    allowClear
+                                    placeholder="选择允许的环境（推荐仅勾选 dev / test）"
+                                    options={[...ENV_OPTIONS.map(e => ({ value: e.value, label: e.label })), { value: '*', label: '* (全部环境，慎用)' }]}
+                                />
+                            </Form.Item>
+                            <Form.Item
+                                name="allowed_tags"
+                                label="密钥标签白名单（可选）"
+                                extra="留空表示不额外限制标签；填写后该令牌仅能读取包含指定标签的密钥。"
+                            >
+                                <Select mode="tags" placeholder="如 llm, dev" />
+                            </Form.Item>
+                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
+                                <Form.Item name="expires_at" label="过期日期（可选，留空长期有效）">
+                                    <Input placeholder="YYYY-MM-DD" />
+                                </Form.Item>
+                                {tokenModal?.mode === 'edit' && (
+                                    <Form.Item name="enabled" label="启用状态" valuePropName="checked">
+                                        <Switch checkedChildren="启用" unCheckedChildren="停用" />
+                                    </Form.Item>
+                                )}
+                            </div>
+                        </Form>
+                    </Modal>
+
+                    {/* 一次性令牌签发向导弹窗 */}
+                    <Modal
+                        title="Agent 令牌签发成功（明文仅展示这一次）"
+                        open={!!issuedWizard}
+                        onCancel={() => setIssuedWizard(null)}
+                        footer={[<Button key="ok" type="primary" onClick={() => setIssuedWizard(null)}>我已保存，关闭窗口</Button>]}
+                        width={isMobile ? '95vw' : 700}
+                    >
+                        {issuedWizard && (
+                            <div>
+                                <Alert
+                                    type="warning"
+                                    showIcon
+                                    style={{ marginBottom: 12 }}
+                                    message="服务端仅保存 SHA-256 哈希，关闭弹窗后无法再次找回明文，请立即复制保存。"
+                                />
+                                <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 14 }}>
+                                    <div className="secret-plain-box" style={{ flex: 1 }}>{issuedWizard.plain_token}</div>
+                                    <Button type="primary" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(issuedWizard.plain_token, '令牌明文')}>复制</Button>
+                                </div>
+                                <Tabs
+                                    size="small"
+                                    items={[
+                                        {
+                                            key: 'ag',
+                                            label: 'Antigravity (mcp_config.json)',
+                                            children: (
+                                                <div>
+                                                    <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(wizardSnippets.antigravity, 'Antigravity 配置')}>复制配置</Button>
+                                                    <pre className="snippet-pre">{wizardSnippets.antigravity}</pre>
+                                                </div>
+                                            )
+                                        },
+                                        {
+                                            key: 'codex',
+                                            label: 'Codex (config.toml)',
+                                            children: (
+                                                <div>
+                                                    <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(wizardSnippets.codex, 'Codex 配置')}>复制配置</Button>
+                                                    <pre className="snippet-pre">{wizardSnippets.codex}</pre>
+                                                </div>
+                                            )
+                                        },
+                                        {
+                                            key: 'http',
+                                            label: 'Cursor / Claude Code (Streamable HTTP)',
+                                            children: (
+                                                <div>
+                                                    <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(wizardSnippets.http, 'Streamable HTTP 配置')}>复制配置</Button>
+                                                    <pre className="snippet-pre">{wizardSnippets.http}</pre>
+                                                </div>
+                                            )
+                                        }
+                                    ]}
+                                />
+                            </div>
+                        )}
+                    </Modal>
+
+                    {/* 接入指南弹窗 */}
+                    <Modal
+                        title="多 Agent 接入指南（MCP）"
+                        open={guideOpen}
+                        onCancel={() => setGuideOpen(false)}
+                        footer={[<Button key="close" type="primary" onClick={() => setGuideOpen(false)}>知道了</Button>]}
+                        width={isMobile ? '95vw' : 700}
+                    >
+                        <Alert
+                            type="info"
+                            showIcon
+                            style={{ marginBottom: 12 }}
+                            message="在「Agent 令牌与审计」中为每个 Agent 签发专属令牌后，将对应配置填入客户端即可共享同一份家庭服务器数据。"
+                        />
+                        <Tabs
+                            size="small"
+                            items={[
+                                {
+                                    key: 'ag',
+                                    label: 'Antigravity (~/.gemini/config/mcp_config.json)',
+                                    children: <pre className="snippet-pre">{guideSnippets.antigravity}</pre>
+                                },
+                                {
+                                    key: 'codex',
+                                    label: 'Codex (~/.codex/config.toml)',
+                                    children: <pre className="snippet-pre">{guideSnippets.codex}</pre>
+                                },
+                                {
+                                    key: 'http',
+                                    label: '通用 Streamable HTTP 客户端',
+                                    children: <pre className="snippet-pre">{guideSnippets.http}</pre>
+                                }
+                            ]}
+                        />
+                    </Modal>
+                </ConfigProvider>
+            );
+        }
+
+        ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+    </script>
+</body>
+
+</html>

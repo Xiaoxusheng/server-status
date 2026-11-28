@@ -241,6 +241,8 @@ var allPermissions = []PermissionDef{
 	{Key: "task:execute", Name: "执行运维任务", Group: "运维", Description: "立即执行 / 取消运维任务（动作仅限白名单）"},
 	{Key: "task:delete", Name: "删除运维任务", Group: "运维", Description: "删除运维任务定义（高危）"},
 	{Key: "github:view", Name: "查看 GitHub 项目", Group: "系统", Description: "查看配置用户的 GitHub 公开项目、详情与 README"},
+	{Key: "vault:view", Name: "查看 Agent 知识密钥库", Group: "安全", Description: "查看服务器资产、跨 Agent 共享记忆、脱敏密钥清单与访问审计（默认仅超级管理员）"},
+	{Key: "vault:manage", Name: "管理 Agent 知识密钥库", Group: "安全", Description: "增删改资产/记忆/加密密钥、查看密钥明文与签发吊销 Agent 令牌（高危，默认仅超级管理员）"},
 }
 
 // defaultRoles 返回系统内置的默认角色
@@ -6013,6 +6015,16 @@ func formatBytes(kb uint64) string {
 
 // main 主宰整个程序的挂载，驱动所有路由装配及守望守护协程开启
 func main() {
+	// 子命令模式：作为本地 MCP Stdio Bridge 连接远程 /mcp 端点，或运维本机管理 Vault
+	if len(os.Args) >= 2 {
+		switch os.Args[1] {
+		case "mcp-bridge":
+			os.Exit(runVaultMCPBridge())
+		case "vault-cli":
+			os.Exit(runVaultCLI(os.Args[2:]))
+		}
+	}
+
 	log.Printf("🚀 server-status 启动 version=%s commit=%s buildDate=%s", version, commit, buildDate)
 
 	// 初始化用户系统
@@ -6055,6 +6067,9 @@ func main() {
 	// 初始化安全中心 / 自动修复 / 运维任务（SQLite 存储 + 检查器 + 调度器）
 	initOpsCenter()
 	taskScheduler.Start(opsStore)
+
+	// 初始化 Agent 记忆与密钥库（独立 SQLite agent_vault.db + MCP 服务端）
+	initVaultStore()
 
 	// 告警中心：首次启动写入默认规则，然后拉起采样循环
 	if opsStore != nil {
@@ -6117,6 +6132,11 @@ func main() {
 		if trojanClient != nil {
 			if err := trojanClient.close(); err != nil {
 				log.Printf("关闭 Trojan-Go 客户端失败: %v", err)
+			}
+		}
+		if vaultStore != nil {
+			if err := vaultStore.Close(); err != nil {
+				log.Printf("关闭 Agent 知识密钥库失败: %v", err)
 			}
 		}
 		log.Println("程序退出，数据已保存")
@@ -6297,6 +6317,9 @@ func main() {
 
 	// ==================== 隐藏私人空间路由 ====================
 	registerPrivateRoutes(http.DefaultServeMux)
+
+	// ==================== Agent 记忆与密钥库 & MCP 端点 ====================
+	registerVaultRoutes(http.DefaultServeMux)
 
 	// ==================== 安全中心 / 自动修复 / 运维任务 ====================
 	// 包装链与全站一致：authMiddleware（登录 + CSRF）→ requirePermission（RBAC）→ securityMiddleware

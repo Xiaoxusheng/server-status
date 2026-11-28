@@ -69,6 +69,7 @@ func TestStaticPageUnauthenticatedPanelPagesRedirect(t *testing.T) {
 		"/task-history.html", "/remediation.html", "/ip-panel.html",
 		"/ebooks.html", "/video.html", "/location.html",
 		"/pv-c.html", "/pv-preview.html", "/pv-pw2.html",
+		"/vault.html",
 	}
 	for _, p := range panelPages {
 		rec := httptest.NewRecorder()
@@ -150,7 +151,7 @@ func TestStaticFileSensitiveSuffixStillBlocked(t *testing.T) {
 	for _, p := range []string{
 		"/users.json", "/config.json", "/rbac.json", "/main.go",
 		"/deploy.sh", "/tls/key.pem", "/app.log", "/private_notes.db",
-		"/index.html.bak", "/index.html~",
+		"/agent_vault.db", "/index.html.bak", "/index.html~",
 	} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, staticPageReq(nil, p))
@@ -163,7 +164,7 @@ func TestStaticFileSensitiveSuffixStillBlocked(t *testing.T) {
 // publicTemplatePages 与 registerPrivateRoutes / shell.go 的显式路由不应冲突：
 // shell.html 与 private.html 必须留在"需要认证"一侧，不得被误登记为公开页。
 func TestPublicTemplatePagesExcludesGatedPages(t *testing.T) {
-	for _, name := range []string{"shell.html", "private.html"} {
+	for _, name := range []string{"shell.html", "private.html", "vault.html"} {
 		if publicTemplatePages[name] {
 			t.Errorf("%s 由更具体的路由接管并要求认证，不应登记为公开页", name)
 		}

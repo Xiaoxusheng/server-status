@@ -1,0 +1,534 @@
+package main
+
+// ==================== Agent 记忆与密钥库 Web 管理 API ====================
+//
+// 路由全部遵循全站安全链：authMiddleware（登录 + 会话绑定 CSRF）→ requirePermission（RBAC）→ securityMiddleware。
+// 明文密钥仅可通过显式 POST /api/vault/secrets/{id}/reveal 获取，列表接口永不返回明文。
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+const vaultMaxWebBodyBytes = 512 << 10 // 512KB
+
+// registerVaultRoutes 注册 Agent 知识密钥库的页面、Web 管理 API 以及 MCP 端点
+func registerVaultRoutes(mux *http.ServeMux) {
+	// 页面路由（需登录 + vault:view 或 vault:manage 权限）
+	mux.HandleFunc("GET /vault", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultPageHandler))))
+	mux.HandleFunc("GET /vault.html", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultPageHandler))))
+
+	// 概览与审计
+	mux.HandleFunc("GET /api/vault/summary", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultSummaryHandler))))
+	mux.HandleFunc("GET /api/vault/audit", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultAuditHandler))))
+
+	// 服务器资产 CRUD
+	mux.HandleFunc("GET /api/vault/servers", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListServersHandler))))
+	mux.HandleFunc("POST /api/vault/servers", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultCreateServerHandler))))
+	mux.HandleFunc("PUT /api/vault/servers/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpdateServerHandler))))
+	mux.HandleFunc("DELETE /api/vault/servers/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteServerHandler))))
+
+	// 跨 Agent 共享记忆 CRUD
+	mux.HandleFunc("GET /api/vault/memories", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListMemoriesHandler))))
+	mux.HandleFunc("GET /api/vault/memories/{id}", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultGetMemoryHandler))))
+	mux.HandleFunc("POST /api/vault/memories", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultCreateMemoryHandler))))
+	mux.HandleFunc("PUT /api/vault/memories/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpdateMemoryHandler))))
+	mux.HandleFunc("DELETE /api/vault/memories/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteMemoryHandler))))
+
+	// 加密密钥 CRUD 与显式明文查看
+	mux.HandleFunc("GET /api/vault/secrets", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListSecretsHandler))))
+	mux.HandleFunc("POST /api/vault/secrets", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultCreateSecretHandler))))
+	mux.HandleFunc("PUT /api/vault/secrets/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpdateSecretHandler))))
+	mux.HandleFunc("DELETE /api/vault/secrets/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteSecretHandler))))
+	mux.HandleFunc("POST /api/vault/secrets/{id}/reveal", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultRevealSecretHandler))))
+	mux.HandleFunc("POST /api/vault/secrets/{id}/toggle-agent", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultToggleSecretAgentHandler))))
+
+	// Agent 访问令牌管理
+	mux.HandleFunc("GET /api/vault/tokens", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListTokensHandler))))
+	mux.HandleFunc("POST /api/vault/tokens", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultCreateTokenHandler))))
+	mux.HandleFunc("PUT /api/vault/tokens/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpdateTokenHandler))))
+	mux.HandleFunc("POST /api/vault/tokens/{id}/revoke", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultRevokeTokenHandler))))
+	mux.HandleFunc("DELETE /api/vault/tokens/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteTokenHandler))))
+
+	// MCP Streamable HTTP 端点（独立中间件，不走浏览器反爬头校验）
+	mux.HandleFunc("POST /mcp", vaultMCPMiddleware(vaultMCPPostHandler))
+	mux.HandleFunc("GET /mcp", vaultMCPMiddleware(vaultMCPMethodNotAllowedHandler))
+	mux.HandleFunc("DELETE /mcp", vaultMCPMiddleware(vaultMCPDeleteHandler))
+	mux.HandleFunc("OPTIONS /mcp", vaultMCPOptionsHandler)
+}
+
+func vaultRequireStore(w http.ResponseWriter) bool {
+	if vaultStore == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "知识密钥库未初始化")
+		return false
+	}
+	return true
+}
+
+func vaultDecodeJSON(w http.ResponseWriter, r *http.Request, dst interface{}) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, vaultMaxWebBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "请求体超过大小限制")
+			return false
+		}
+		writeJSONError(w, http.StatusBadRequest, "请求 JSON 格式无效")
+		return false
+	}
+	return true
+}
+
+func vaultWriteStoreError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, vaultErrInvalidArg):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, vaultErrNotFound):
+		writeJSONError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, vaultErrConflict):
+		writeJSONError(w, http.StatusConflict, err.Error())
+	default:
+		log.Printf("VAULT store error: %v", err)
+		writeJSONError(w, http.StatusInternalServerError, "服务器内部错误")
+	}
+}
+
+func vaultWebActor(r *http.Request) (string, string) {
+	username := "unknown"
+	if s, ok := getSessionFromRequest(r); ok && s.Username != "" {
+		username = s.Username
+	}
+	return username, getClientIP(r)
+}
+
+func vaultMCPPublicURL(r *http.Request) string {
+	scheme := "https"
+	if r != nil && r.TLS == nil && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "http") {
+		scheme = "http"
+	}
+	if r != nil && r.Host != "" {
+		return fmt.Sprintf("%s://%s/mcp", scheme, r.Host)
+	}
+	if tlsDomain != "" && tlsDomain != "localhost" {
+		return fmt.Sprintf("https://%s:%s/mcp", tlsDomain, listenPort())
+	}
+	return fmt.Sprintf("https://localhost:%s/mcp", listenPort())
+}
+
+// ==================== 页面与概览 ====================
+
+func vaultPageHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if serveTemplateCached(w, r, "vault.html") {
+		return
+	}
+	htmlData, err := os.ReadFile(filepath.Join(indexPath, "vault.html"))
+	if err != nil {
+		http.Error(w, "知识密钥库页面不存在", http.StatusNotFound)
+		log.Printf("读取 vault.html 失败: %v", err)
+		return
+	}
+	_, _ = w.Write(htmlData)
+}
+
+func vaultSummaryHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	sum, err := vaultStore.Summary()
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", map[string]interface{}{
+		"summary": sum,
+		"mcp_url": vaultMCPPublicURL(r),
+	})
+}
+
+func vaultAuditHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	q := r.URL.Query()
+	limit := 80
+	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 {
+		limit = n
+	}
+	items, err := vaultStore.ListAccessLogs(q.Get("actor"), q.Get("action"), q.Get("decision"), limit)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", items)
+}
+
+// ==================== 服务器资产 ====================
+
+func vaultListServersHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	q := r.URL.Query()
+	items, err := vaultStore.ListServers(q.Get("region"), q.Get("tag"), q.Get("q"))
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", items)
+}
+
+func vaultCreateServerHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var in VaultServer
+	if !vaultDecodeJSON(w, r, &in) {
+		return
+	}
+	item, err := vaultStore.CreateServer(in)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "server.create", "server", item.Alias, "allow", "", true)
+	writeJSON(w, http.StatusOK, "创建服务器资产成功", item)
+}
+
+func vaultUpdateServerHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	id := r.PathValue("id")
+	var in VaultServer
+	if !vaultDecodeJSON(w, r, &in) {
+		return
+	}
+	item, err := vaultStore.UpdateServer(id, in)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "server.update", "server", item.Alias, "allow", "", true)
+	writeJSON(w, http.StatusOK, "更新服务器资产成功", item)
+}
+
+func vaultDeleteServerHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	id := r.PathValue("id")
+	deleted, err := vaultStore.DeleteServer(id)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "server.delete", "server", deleted.Alias, "allow", "", true)
+	writeJSON(w, http.StatusOK, "删除服务器资产成功", map[string]string{"id": deleted.ID})
+}
+
+// ==================== 跨 Agent 记忆 ====================
+
+func vaultListMemoriesHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	q := r.URL.Query()
+	limit := 0
+	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 {
+		limit = n
+	}
+	items, err := vaultStore.ListMemories(q.Get("category"), q.Get("tag"), q.Get("q"), limit)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", items)
+}
+
+func vaultGetMemoryHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	item, err := vaultStore.GetMemoryBySlugOrID(r.PathValue("id"))
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", item)
+}
+
+func vaultCreateMemoryHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var in VaultMemory
+	if !vaultDecodeJSON(w, r, &in) {
+		return
+	}
+	item, err := vaultStore.CreateMemory(in)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "memory.create", "memory", item.Slug, "allow", "", true)
+	writeJSON(w, http.StatusOK, "创建记忆成功", item)
+}
+
+func vaultUpdateMemoryHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	id := r.PathValue("id")
+	var in VaultMemory
+	if !vaultDecodeJSON(w, r, &in) {
+		return
+	}
+	item, err := vaultStore.UpdateMemory(id, in)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "memory.update", "memory", item.Slug, "allow", "", true)
+	writeJSON(w, http.StatusOK, "更新记忆成功", item)
+}
+
+func vaultDeleteMemoryHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	deleted, err := vaultStore.DeleteMemory(r.PathValue("id"))
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "memory.delete", "memory", deleted.Slug, "allow", "", true)
+	writeJSON(w, http.StatusOK, "删除记忆成功", map[string]string{"id": deleted.ID})
+}
+
+// ==================== 加密密钥 ====================
+
+func vaultListSecretsHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	q := r.URL.Query()
+	items, err := vaultStore.ListSecrets(q.Get("env"), q.Get("type"), q.Get("tag"), q.Get("q"), false)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", items)
+}
+
+func vaultCreateSecretHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	var in VaultSecretInput
+	if !vaultDecodeJSON(w, r, &in) {
+		return
+	}
+	item, err := vaultStore.CreateSecret(in)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	reason := fmt.Sprintf("env=%s agent_readable=%v", item.Env, item.AgentReadable)
+	vaultStore.RecordAccessLog("web_user", user, ip, "secret.create", "secret", item.Name, "allow", reason, true)
+	writeJSON(w, http.StatusOK, "创建加密密钥成功", item)
+}
+
+func vaultUpdateSecretHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	id := r.PathValue("id")
+	var in VaultSecretInput
+	if !vaultDecodeJSON(w, r, &in) {
+		return
+	}
+	item, err := vaultStore.UpdateSecret(id, in)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	reason := fmt.Sprintf("env=%s agent_readable=%v rotated=%v", item.Env, item.AgentReadable, in.Value != "")
+	vaultStore.RecordAccessLog("web_user", user, ip, "secret.update", "secret", item.Name, "allow", reason, true)
+	writeJSON(w, http.StatusOK, "更新密钥成功", item)
+}
+
+func vaultDeleteSecretHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	deleted, err := vaultStore.DeleteSecret(r.PathValue("id"))
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "secret.delete", "secret", deleted.Name, "allow", "", true)
+	writeJSON(w, http.StatusOK, "删除密钥成功", map[string]string{"id": deleted.ID})
+}
+
+func vaultRevealSecretHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	rev, err := vaultStore.RevealSecret(r.PathValue("id"))
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "web.reveal", "secret", rev.Name, "allow", "env="+rev.Env, true)
+	writeJSON(w, http.StatusOK, "ok", rev)
+}
+
+func vaultToggleSecretAgentHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var body struct {
+		AgentReadable bool `json:"agent_readable"`
+	}
+	if !vaultDecodeJSON(w, r, &body) {
+		return
+	}
+	item, err := vaultStore.SetSecretAgentReadable(r.PathValue("id"), body.AgentReadable)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "secret.toggle_agent", "secret", item.Name, "allow", fmt.Sprintf("agent_readable=%v", item.AgentReadable), true)
+	writeJSON(w, http.StatusOK, "已更新 Agent 读取开关", item)
+}
+
+// ==================== Agent Token ====================
+
+func vaultListTokensHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	items, err := vaultStore.ListTokens()
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", items)
+}
+
+func vaultCreateTokenHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	var in VaultTokenInput
+	if !vaultDecodeJSON(w, r, &in) {
+		return
+	}
+	user, ip := vaultWebActor(r)
+	tok, plain, err := vaultStore.CreateToken(in, user)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	reason := fmt.Sprintf("scopes=%v envs=%v", tok.Scopes, tok.AllowedEnvs)
+	vaultStore.RecordAccessLog("web_user", user, ip, "token.create", "token", tok.Name, "allow", reason, true)
+	writeJSON(w, http.StatusOK, "签发 Agent 令牌成功（明文仅展示一次，请立即保存）", map[string]interface{}{
+		"token":       tok,
+		"plain_token": plain,
+		"mcp_url":     vaultMCPPublicURL(r),
+	})
+}
+
+func vaultUpdateTokenHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var in VaultTokenInput
+	if !vaultDecodeJSON(w, r, &in) {
+		return
+	}
+	tok, err := vaultStore.UpdateToken(r.PathValue("id"), in)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	reason := fmt.Sprintf("enabled=%v scopes=%v envs=%v", tok.Enabled, tok.Scopes, tok.AllowedEnvs)
+	vaultStore.RecordAccessLog("web_user", user, ip, "token.update", "token", tok.Name, "allow", reason, true)
+	writeJSON(w, http.StatusOK, "更新令牌配置成功", tok)
+}
+
+func vaultRevokeTokenHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	tok, err := vaultStore.RevokeToken(r.PathValue("id"))
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "token.revoke", "token", tok.Name, "allow", "", true)
+	writeJSON(w, http.StatusOK, "令牌已吊销", tok)
+}
+
+func vaultDeleteTokenHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	deleted, err := vaultStore.DeleteToken(r.PathValue("id"))
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "token.delete", "token", deleted.Name, "allow", "", true)
+	writeJSON(w, http.StatusOK, "令牌已删除", map[string]string{"id": deleted.ID})
+}

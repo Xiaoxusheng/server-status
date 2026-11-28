@@ -1,0 +1,1963 @@
+package main
+
+// ==================== Agent 记忆与密钥库存储层（SQLite + AES-256-GCM）====================
+//
+// 独立 SQLite 文件 agent_vault.db（与 private_notes.db、ops_center.db 物理隔离），
+// 单连接 + WAL 模式，所有时间以 UTC RFC3339 TEXT 存储。
+// 密钥明文通过领域隔离的 AES-256-GCM（AAD 绑定记录 ID）加密落盘，列表与检索接口永不解密。
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	_ "modernc.org/sqlite"
+)
+
+// ==================== 常量与枚举白名单 ====================
+
+const (
+	vaultMaxNameLen      = 80
+	vaultMaxTitleLen     = 160
+	vaultMaxSummaryLen   = 500
+	vaultMaxContentBytes = 128 * 1024
+	vaultMaxSecretBytes  = 64 * 1024
+	vaultMaxTags         = 20
+	vaultMaxServices     = 50
+	vaultMaxAuditRows    = 5000
+	vaultTokenPrefixTag  = "svt_"
+)
+
+var (
+	vaultErrNotFound    = errors.New("记录不存在")
+	vaultErrConflict    = errors.New("标识已存在")
+	vaultErrInvalidArg  = errors.New("参数无效")
+	vaultErrTokenAuth   = errors.New("令牌无效或已过期")
+	vaultIdentifierRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,79}$`)
+	vaultValidCategory  = map[string]bool{"server": true, "project": true, "network": true, "account": true, "command": true, "preference": true, "note": true}
+	vaultValidSecType   = map[string]bool{"api_key": true, "token": true, "db_dsn": true, "password": true, "env_bundle": true, "cert": true, "other": true}
+	vaultValidEnv       = map[string]bool{"dev": true, "test": true, "staging": true, "prod": true, "personal": true}
+	vaultValidAuthMeth  = map[string]bool{"key": true, "password": true, "ref": true, "other": true}
+	vaultValidScope     = map[string]bool{"server:read": true, "memory:read": true, "secret:read": true}
+	vaultDefaultEncrypt = "server_status_user_data_encryption_key_2024"
+)
+
+// ==================== 数据模型 ====================
+
+// VaultServerService 服务器上运行的服务/项目摘要
+type VaultServerService struct {
+	Name string `json:"name"`
+	Port string `json:"port,omitempty"`
+	Dir  string `json:"dir,omitempty"`
+	URL  string `json:"url,omitempty"`
+	Note string `json:"note,omitempty"`
+}
+
+// VaultServer 服务器资产档案
+type VaultServer struct {
+	ID         string               `json:"id"`
+	Alias      string               `json:"alias"`
+	Name       string               `json:"name"`
+	Host       string               `json:"host"`
+	Port       int                  `json:"port"`
+	SSHUser    string               `json:"ssh_user"`
+	ProxyJump  string               `json:"proxy_jump,omitempty"`
+	AuthMethod string               `json:"auth_method"`
+	Region     string               `json:"region,omitempty"`
+	RoleTags   []string             `json:"role_tags"`
+	Services   []VaultServerService `json:"services"`
+	Notes      string               `json:"notes,omitempty"`
+	CreatedAt  string               `json:"created_at"`
+	UpdatedAt  string               `json:"updated_at"`
+}
+
+// VaultMemory 跨 Agent 共享记忆条目
+type VaultMemory struct {
+	ID        string   `json:"id"`
+	Slug      string   `json:"slug"`
+	Title     string   `json:"title"`
+	Category  string   `json:"category"`
+	Tags      []string `json:"tags"`
+	Summary   string   `json:"summary,omitempty"`
+	Content   string   `json:"content"`
+	Pinned    bool     `json:"pinned"`
+	CreatedAt string   `json:"created_at"`
+	UpdatedAt string   `json:"updated_at"`
+}
+
+// VaultSecret 加密密钥元信息（永远不包含明文）
+type VaultSecret struct {
+	ID             string            `json:"id"`
+	Name           string            `json:"name"`
+	Title          string            `json:"title"`
+	SecretType     string            `json:"secret_type"`
+	Env            string            `json:"env"`
+	Tags           []string          `json:"tags"`
+	Description    string            `json:"description,omitempty"`
+	Meta           map[string]string `json:"meta,omitempty"`
+	MaskedPreview  string            `json:"masked_preview"`
+	AgentReadable  bool              `json:"agent_readable"`
+	ExpiresAt      string            `json:"expires_at,omitempty"`
+	Expired        bool              `json:"expired"`
+	LastAccessedAt string            `json:"last_accessed_at,omitempty"`
+	CreatedAt      string            `json:"created_at"`
+	UpdatedAt      string            `json:"updated_at"`
+}
+
+// VaultSecretInput 密钥新增/更新入参（Value 更新时为空表示保持原密文不变）
+type VaultSecretInput struct {
+	Name          string            `json:"name"`
+	Title         string            `json:"title"`
+	SecretType    string            `json:"secret_type"`
+	Env           string            `json:"env"`
+	Tags          []string          `json:"tags"`
+	Description   string            `json:"description"`
+	Meta          map[string]string `json:"meta"`
+	Value         string            `json:"value"`
+	AgentReadable bool              `json:"agent_readable"`
+	ExpiresAt     string            `json:"expires_at"`
+}
+
+// VaultSecretReveal 单条密钥解密结果（仅用于显式 reveal 或通过四重闸门的 MCP get_secret）
+type VaultSecretReveal struct {
+	VaultSecret
+	Value string `json:"value"`
+}
+
+// VaultToken Agent 访问令牌元信息（不存也不返回明文）
+type VaultToken struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	TokenPrefix string   `json:"token_prefix"`
+	Scopes      []string `json:"scopes"`
+	AllowedEnvs []string `json:"allowed_envs"`
+	AllowedTags []string `json:"allowed_tags"`
+	Enabled     bool     `json:"enabled"`
+	ExpiresAt   string   `json:"expires_at,omitempty"`
+	Expired     bool     `json:"expired"`
+	LastUsedAt  string   `json:"last_used_at,omitempty"`
+	LastUsedIP  string   `json:"last_used_ip,omitempty"`
+	CreatedBy   string   `json:"created_by,omitempty"`
+	CreatedAt   string   `json:"created_at"`
+	RevokedAt   string   `json:"revoked_at,omitempty"`
+}
+
+// VaultTokenInput 创建/更新令牌入参
+type VaultTokenInput struct {
+	Name        string   `json:"name"`
+	Scopes      []string `json:"scopes"`
+	AllowedEnvs []string `json:"allowed_envs"`
+	AllowedTags []string `json:"allowed_tags"`
+	Enabled     *bool    `json:"enabled,omitempty"`
+	ExpiresAt   string   `json:"expires_at"`
+}
+
+// VaultAccessLog 访问审计流水（绝不记录密钥明文）
+type VaultAccessLog struct {
+	ID         string `json:"id"`
+	CreatedAt  string `json:"created_at"`
+	ActorType  string `json:"actor_type"`
+	ActorName  string `json:"actor_name"`
+	ClientIP   string `json:"client_ip"`
+	Action     string `json:"action"`
+	TargetType string `json:"target_type"`
+	TargetName string `json:"target_name"`
+	Decision   string `json:"decision"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+// VaultSummary 概览统计
+type VaultSummary struct {
+	ServersCount              int  `json:"servers_count"`
+	MemoriesCount             int  `json:"memories_count"`
+	SecretsCount              int  `json:"secrets_count"`
+	AgentReadableSecretsCount int  `json:"agent_readable_secrets_count"`
+	ExpiringSecretsCount      int  `json:"expiring_secrets_count"`
+	ActiveTokensCount         int  `json:"active_tokens_count"`
+	RecentDenyCount           int  `json:"recent_deny_count"`
+	EncryptKeyConfigured      bool `json:"encrypt_key_configured"`
+}
+
+// VaultSearchHit 跨类型检索命中结果（绝不包含密钥明文）
+type VaultSearchHit struct {
+	Type          string   `json:"type"` // server / memory / secret
+	ID            string   `json:"id"`
+	Key           string   `json:"key"` // alias / slug / name
+	Title         string   `json:"title"`
+	Category      string   `json:"category,omitempty"`
+	Env           string   `json:"env,omitempty"`
+	Region        string   `json:"region,omitempty"`
+	Summary       string   `json:"summary,omitempty"`
+	MaskedPreview string   `json:"masked_preview,omitempty"`
+	AgentReadable *bool    `json:"agent_readable,omitempty"`
+	Tags          []string `json:"tags"`
+	UpdatedAt     string   `json:"updated_at"`
+	Score         int      `json:"-"`
+}
+
+// ==================== 存储引擎 ====================
+
+// VaultStore Agent 记忆与密钥库存储
+type VaultStore struct {
+	mu          sync.Mutex
+	db          *sql.DB
+	path        string
+	auditWrites int
+}
+
+var vaultStore *VaultStore
+
+// initVaultStore 启动时初始化全局 agent_vault.db
+func initVaultStore() {
+	dbPath := filepath.Join(dataRoot(), "agent_vault.db")
+	st, err := NewVaultStore(dbPath)
+	if err != nil {
+		log.Printf("⚠️ 初始化 Agent 知识密钥库失败: %v", err)
+		return
+	}
+	vaultStore = st
+	log.Printf("✅ Agent 知识密钥库已就绪: %s", dbPath)
+}
+
+// NewVaultStore 打开并迁移 agent_vault.db
+func NewVaultStore(path string) (*VaultStore, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return nil, fmt.Errorf("创建目录失败: %w", err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("打开数据库失败: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+
+	if _, err := db.Exec(`
+		PRAGMA journal_mode = WAL;
+		PRAGMA busy_timeout = 5000;
+		PRAGMA synchronous = NORMAL;
+		PRAGMA foreign_keys = ON;
+	`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("配置 SQLite PRAGMA 失败: %w", err)
+	}
+
+	s := &VaultStore{db: db, path: path}
+	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("数据库迁移失败: %w", err)
+	}
+	// Linux 下收紧数据库文件权限为 0600，防止同机非 root 用户读取
+	_ = os.Chmod(path, 0600)
+	return s, nil
+}
+
+// Close 释放数据库连接
+func (s *VaultStore) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func (s *VaultStore) migrate() error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS vault_servers (
+			id TEXT PRIMARY KEY,
+			alias TEXT NOT NULL UNIQUE,
+			name TEXT NOT NULL,
+			host TEXT NOT NULL,
+			port INTEGER NOT NULL DEFAULT 22,
+			ssh_user TEXT NOT NULL DEFAULT 'root',
+			proxy_jump TEXT NOT NULL DEFAULT '',
+			auth_method TEXT NOT NULL DEFAULT 'key',
+			region TEXT NOT NULL DEFAULT '',
+			role_tags_json TEXT NOT NULL DEFAULT '[]',
+			services_json TEXT NOT NULL DEFAULT '[]',
+			notes TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_servers_region ON vault_servers(region);`,
+		`CREATE TABLE IF NOT EXISTS vault_memories (
+			id TEXT PRIMARY KEY,
+			slug TEXT NOT NULL UNIQUE,
+			title TEXT NOT NULL,
+			category TEXT NOT NULL DEFAULT 'note',
+			tags_json TEXT NOT NULL DEFAULT '[]',
+			summary TEXT NOT NULL DEFAULT '',
+			content TEXT NOT NULL DEFAULT '',
+			pinned INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_memories_category ON vault_memories(category);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_memories_pinned ON vault_memories(pinned DESC, updated_at DESC);`,
+		`CREATE TABLE IF NOT EXISTS vault_secrets (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL UNIQUE,
+			title TEXT NOT NULL,
+			secret_type TEXT NOT NULL DEFAULT 'api_key',
+			env TEXT NOT NULL DEFAULT 'dev',
+			tags_json TEXT NOT NULL DEFAULT '[]',
+			description TEXT NOT NULL DEFAULT '',
+			meta_json TEXT NOT NULL DEFAULT '{}',
+			masked_preview TEXT NOT NULL DEFAULT '****',
+			value_enc BLOB NOT NULL,
+			agent_readable INTEGER NOT NULL DEFAULT 0,
+			expires_at TEXT NOT NULL DEFAULT '',
+			last_accessed_at TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_secrets_env ON vault_secrets(env);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_secrets_readable ON vault_secrets(agent_readable);`,
+		`CREATE TABLE IF NOT EXISTS vault_tokens (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL UNIQUE,
+			token_prefix TEXT NOT NULL,
+			token_hash TEXT NOT NULL UNIQUE,
+			scopes_json TEXT NOT NULL DEFAULT '[]',
+			allowed_envs_json TEXT NOT NULL DEFAULT '[]',
+			allowed_tags_json TEXT NOT NULL DEFAULT '[]',
+			enabled INTEGER NOT NULL DEFAULT 1,
+			expires_at TEXT NOT NULL DEFAULT '',
+			last_used_at TEXT NOT NULL DEFAULT '',
+			last_used_ip TEXT NOT NULL DEFAULT '',
+			created_by TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			revoked_at TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE TABLE IF NOT EXISTS vault_access_logs (
+			id TEXT PRIMARY KEY,
+			created_at TEXT NOT NULL,
+			actor_type TEXT NOT NULL,
+			actor_name TEXT NOT NULL,
+			client_ip TEXT NOT NULL DEFAULT '',
+			action TEXT NOT NULL,
+			target_type TEXT NOT NULL DEFAULT '',
+			target_name TEXT NOT NULL DEFAULT '',
+			decision TEXT NOT NULL DEFAULT 'allow',
+			reason TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_access_logs_time ON vault_access_logs(created_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_access_logs_actor ON vault_access_logs(actor_name, created_at DESC);`,
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ==================== 加密、脱敏与基础工具 ====================
+
+func vaultNowUTC() string {
+	return time.Now().UTC().Format(time.RFC3339)
+}
+
+func vaultRandomID(prefix string) string {
+	b := make([]byte, 12)
+	if _, err := io.ReadFull(rand.Reader, b); err != nil {
+		return fmt.Sprintf("%s_%d", prefix, time.Now().UnixNano())
+	}
+	return prefix + "_" + hex.EncodeToString(b)
+}
+
+// vaultIsEncryptKeyConfigured 检查是否配置了非默认加密密钥
+func vaultIsEncryptKeyConfigured() bool {
+	if envVal := strings.TrimSpace(os.Getenv("SERVER_STATUS_ENCRYPT_KEY")); envVal != "" {
+		return envVal != vaultDefaultEncrypt
+	}
+	return encryptionKey != "" && encryptionKey != vaultDefaultEncrypt
+}
+
+// vaultAEAD 基于 SERVER_STATUS_ENCRYPT_KEY 派生领域隔离的 AES-256-GCM 实例
+func vaultAEAD() (cipher.AEAD, error) {
+	key := sha256.Sum256([]byte("agent-vault-v1:" + encryptionKey))
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+// vaultEncryptSecret 使用 AES-256-GCM 加密密钥明文，并以记录 ID 作为 AAD 防跨行替换
+func vaultEncryptSecret(secretID, plaintext string) ([]byte, error) {
+	aead, err := vaultAEAD()
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, err
+	}
+	aad := []byte("vault-secret:" + secretID)
+	return aead.Seal(nonce, nonce, []byte(plaintext), aad), nil
+}
+
+// vaultDecryptSecret 使用 AAD 校验并解密密钥密文
+func vaultDecryptSecret(secretID string, blob []byte) (string, error) {
+	aead, err := vaultAEAD()
+	if err != nil {
+		return "", err
+	}
+	ns := aead.NonceSize()
+	if len(blob) <= ns {
+		return "", errors.New("密文数据损坏")
+	}
+	aad := []byte("vault-secret:" + secretID)
+	plain, err := aead.Open(nil, blob[:ns], blob[ns:], aad)
+	if err != nil {
+		return "", errors.New("密文解密或完整性校验失败")
+	}
+	return string(plain), nil
+}
+
+// vaultMaskSecret 生成不可逆脱敏预览
+func vaultMaskSecret(value string) string {
+	if value == "" {
+		return "****"
+	}
+	if strings.ContainsAny(value, "\r\n") {
+		lines := 0
+		for _, ln := range strings.Split(strings.ReplaceAll(value, "\r\n", "\n"), "\n") {
+			if strings.TrimSpace(ln) != "" {
+				lines++
+			}
+		}
+		if lines == 0 {
+			lines = 1
+		}
+		return fmt.Sprintf("[multiline: %d lines]", lines)
+	}
+	runes := []rune(value)
+	n := len(runes)
+	switch {
+	case n <= 8:
+		return "****"
+	case n <= 12:
+		return string(runes[:2]) + "****" + string(runes[n-2:])
+	default:
+		return string(runes[:3]) + "****" + string(runes[n-4:])
+	}
+}
+
+func vaultNormalizeTags(tags []string) []string {
+	seen := make(map[string]struct{}, len(tags))
+	out := make([]string, 0, len(tags))
+	for _, raw := range tags {
+		t := strings.ToLower(strings.TrimSpace(raw))
+		if t == "" || len(t) > 40 {
+			continue
+		}
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+		if len(out) >= vaultMaxTags {
+			break
+		}
+	}
+	return out
+}
+
+func vaultMarshalJSON(v interface{}, fallback string) string {
+	b, err := json.Marshal(v)
+	if err != nil || len(b) == 0 || string(b) == "null" {
+		return fallback
+	}
+	return string(b)
+}
+
+func vaultUnmarshalStringSlice(raw string) []string {
+	var out []string
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	if out == nil {
+		return []string{}
+	}
+	return out
+}
+
+func vaultIsExpired(expiresAt string) bool {
+	if strings.TrimSpace(expiresAt) == "" {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339, expiresAt)
+	if err != nil {
+		return false
+	}
+	return time.Now().UTC().After(t)
+}
+
+func vaultValidateExpiresAt(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	// 支持 RFC3339 或 YYYY-MM-DD（按当天 23:59:59 UTC 处理）
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC().Format(time.RFC3339), nil
+	}
+	if t, err := time.Parse("2006-01-02", raw); err == nil {
+		return time.Date(t.Year(), t.Month(), t.Day(), 23, 59, 59, 0, time.UTC).Format(time.RFC3339), nil
+	}
+	return "", fmt.Errorf("%w: 过期时间格式需为 RFC3339 或 YYYY-MM-DD", vaultErrInvalidArg)
+}
+
+func vaultValidateIdentifier(val, field string) (string, error) {
+	val = strings.TrimSpace(val)
+	if val == "" || len(val) > vaultMaxNameLen || !vaultIdentifierRe.MatchString(val) {
+		return "", fmt.Errorf("%w: %s 仅允许字母、数字及 . _ : / -，长度 1~%d", vaultErrInvalidArg, field, vaultMaxNameLen)
+	}
+	return val, nil
+}
+
+func vaultIsUniqueErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint failed") || strings.Contains(msg, "constraint failed: unique")
+}
+
+func vaultHasTag(tags []string, want string) bool {
+	want = strings.ToLower(strings.TrimSpace(want))
+	if want == "" {
+		return true
+	}
+	for _, t := range tags {
+		if strings.ToLower(t) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// ==================== 服务器资产 CRUD ====================
+
+func normalizeVaultServer(in *VaultServer) error {
+	alias, err := vaultValidateIdentifier(in.Alias, "别名 alias")
+	if err != nil {
+		return err
+	}
+	in.Alias = alias
+	in.Name = strings.TrimSpace(in.Name)
+	if in.Name == "" {
+		in.Name = in.Alias
+	}
+	if utf8.RuneCountInString(in.Name) > vaultMaxTitleLen {
+		return fmt.Errorf("%w: 名称过长", vaultErrInvalidArg)
+	}
+	in.Host = strings.TrimSpace(in.Host)
+	if in.Host == "" || len(in.Host) > 255 {
+		return fmt.Errorf("%w: 主机地址无效", vaultErrInvalidArg)
+	}
+	if in.Port == 0 {
+		in.Port = 22
+	}
+	if in.Port < 1 || in.Port > 65535 {
+		return fmt.Errorf("%w: 端口需在 1~65535 之间", vaultErrInvalidArg)
+	}
+	in.SSHUser = strings.TrimSpace(in.SSHUser)
+	if in.SSHUser == "" {
+		in.SSHUser = "root"
+	}
+	in.ProxyJump = strings.TrimSpace(in.ProxyJump)
+	in.AuthMethod = strings.ToLower(strings.TrimSpace(in.AuthMethod))
+	if in.AuthMethod == "" {
+		in.AuthMethod = "key"
+	}
+	if !vaultValidAuthMeth[in.AuthMethod] {
+		return fmt.Errorf("%w: 不支持的认证方式", vaultErrInvalidArg)
+	}
+	in.Region = strings.TrimSpace(in.Region)
+	in.RoleTags = vaultNormalizeTags(in.RoleTags)
+	if len(in.Services) > vaultMaxServices {
+		return fmt.Errorf("%w: 服务条目超过上限 %d", vaultErrInvalidArg, vaultMaxServices)
+	}
+	cleanSvcs := make([]VaultServerService, 0, len(in.Services))
+	for _, svc := range in.Services {
+		svc.Name = strings.TrimSpace(svc.Name)
+		if svc.Name == "" {
+			continue
+		}
+		svc.Port = strings.TrimSpace(svc.Port)
+		svc.Dir = strings.TrimSpace(svc.Dir)
+		svc.URL = strings.TrimSpace(svc.URL)
+		svc.Note = strings.TrimSpace(svc.Note)
+		cleanSvcs = append(cleanSvcs, svc)
+	}
+	in.Services = cleanSvcs
+	if len(in.Notes) > vaultMaxContentBytes {
+		return fmt.Errorf("%w: 备注内容超过 128KB 限制", vaultErrInvalidArg)
+	}
+	return nil
+}
+
+func scanVaultServer(scan func(dest ...interface{}) error) (*VaultServer, error) {
+	var sv VaultServer
+	var tagsJSON, svcsJSON string
+	if err := scan(
+		&sv.ID, &sv.Alias, &sv.Name, &sv.Host, &sv.Port, &sv.SSHUser,
+		&sv.ProxyJump, &sv.AuthMethod, &sv.Region, &tagsJSON, &svcsJSON,
+		&sv.Notes, &sv.CreatedAt, &sv.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	sv.RoleTags = vaultUnmarshalStringSlice(tagsJSON)
+	if strings.TrimSpace(svcsJSON) != "" {
+		_ = json.Unmarshal([]byte(svcsJSON), &sv.Services)
+	}
+	if sv.Services == nil {
+		sv.Services = []VaultServerService{}
+	}
+	return &sv, nil
+}
+
+// ListServers 列出服务器资产，支持按 region / tag / query 过滤
+func (s *VaultStore) ListServers(region, tag, query string) ([]VaultServer, error) {
+	rows, err := s.db.Query(`
+		SELECT id, alias, name, host, port, ssh_user, proxy_jump, auth_method,
+		       region, role_tags_json, services_json, notes, created_at, updated_at
+		FROM vault_servers
+		ORDER BY updated_at DESC, alias ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	region = strings.ToLower(strings.TrimSpace(region))
+	tag = strings.ToLower(strings.TrimSpace(tag))
+	q := strings.ToLower(strings.TrimSpace(query))
+
+	out := make([]VaultServer, 0, 16)
+	for rows.Next() {
+		sv, err := scanVaultServer(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		if region != "" && !strings.Contains(strings.ToLower(sv.Region), region) {
+			continue
+		}
+		if tag != "" && !vaultHasTag(sv.RoleTags, tag) {
+			continue
+		}
+		if q != "" && !vaultServerMatches(sv, q) {
+			continue
+		}
+		out = append(out, *sv)
+	}
+	return out, rows.Err()
+}
+
+func vaultServerMatches(sv *VaultServer, q string) bool {
+	if strings.Contains(strings.ToLower(sv.Alias), q) ||
+		strings.Contains(strings.ToLower(sv.Name), q) ||
+		strings.Contains(strings.ToLower(sv.Host), q) ||
+		strings.Contains(strings.ToLower(sv.Region), q) ||
+		strings.Contains(strings.ToLower(sv.Notes), q) {
+		return true
+	}
+	for _, t := range sv.RoleTags {
+		if strings.Contains(strings.ToLower(t), q) {
+			return true
+		}
+	}
+	for _, svc := range sv.Services {
+		if strings.Contains(strings.ToLower(svc.Name), q) ||
+			strings.Contains(strings.ToLower(svc.Dir), q) ||
+			strings.Contains(strings.ToLower(svc.Note), q) {
+			return true
+		}
+	}
+	return false
+}
+
+// GetServerByAliasOrID 按 alias 或 id 查单台服务器
+func (s *VaultStore) GetServerByAliasOrID(key string) (*VaultServer, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nil, vaultErrInvalidArg
+	}
+	row := s.db.QueryRow(`
+		SELECT id, alias, name, host, port, ssh_user, proxy_jump, auth_method,
+		       region, role_tags_json, services_json, notes, created_at, updated_at
+		FROM vault_servers
+		WHERE alias = ? OR id = ?
+		LIMIT 1`, key, key)
+	sv, err := scanVaultServer(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, vaultErrNotFound
+	}
+	return sv, err
+}
+
+// CreateServer 新增服务器资产
+func (s *VaultStore) CreateServer(in VaultServer) (*VaultServer, error) {
+	if err := normalizeVaultServer(&in); err != nil {
+		return nil, err
+	}
+	now := vaultNowUTC()
+	in.ID = vaultRandomID("srv")
+	in.CreatedAt = now
+	in.UpdatedAt = now
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`
+		INSERT INTO vault_servers (
+			id, alias, name, host, port, ssh_user, proxy_jump, auth_method,
+			region, role_tags_json, services_json, notes, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		in.ID, in.Alias, in.Name, in.Host, in.Port, in.SSHUser, in.ProxyJump, in.AuthMethod,
+		in.Region, vaultMarshalJSON(in.RoleTags, "[]"), vaultMarshalJSON(in.Services, "[]"),
+		in.Notes, in.CreatedAt, in.UpdatedAt,
+	)
+	if err != nil {
+		if vaultIsUniqueErr(err) {
+			return nil, fmt.Errorf("%w: 服务器别名 %s 已存在", vaultErrConflict, in.Alias)
+		}
+		return nil, err
+	}
+	return &in, nil
+}
+
+// UpdateServer 更新服务器资产
+func (s *VaultStore) UpdateServer(id string, in VaultServer) (*VaultServer, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, vaultErrInvalidArg
+	}
+	if err := normalizeVaultServer(&in); err != nil {
+		return nil, err
+	}
+	now := vaultNowUTC()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(`
+		UPDATE vault_servers
+		SET alias = ?, name = ?, host = ?, port = ?, ssh_user = ?, proxy_jump = ?,
+		    auth_method = ?, region = ?, role_tags_json = ?, services_json = ?,
+		    notes = ?, updated_at = ?
+		WHERE id = ?`,
+		in.Alias, in.Name, in.Host, in.Port, in.SSHUser, in.ProxyJump,
+		in.AuthMethod, in.Region, vaultMarshalJSON(in.RoleTags, "[]"),
+		vaultMarshalJSON(in.Services, "[]"), in.Notes, now, id,
+	)
+	if err != nil {
+		if vaultIsUniqueErr(err) {
+			return nil, fmt.Errorf("%w: 服务器别名 %s 已存在", vaultErrConflict, in.Alias)
+		}
+		return nil, err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return nil, vaultErrNotFound
+	}
+	return s.GetServerByAliasOrID(id)
+}
+
+// DeleteServer 删除服务器资产
+func (s *VaultStore) DeleteServer(id string) (*VaultServer, error) {
+	existing, err := s.GetServerByAliasOrID(id)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(`DELETE FROM vault_servers WHERE id = ?`, existing.ID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, vaultErrNotFound
+	}
+	return existing, nil
+}
+
+// ==================== 共享记忆 CRUD ====================
+
+func normalizeVaultMemory(in *VaultMemory) error {
+	slug, err := vaultValidateIdentifier(in.Slug, "标识 slug")
+	if err != nil {
+		return err
+	}
+	in.Slug = slug
+	in.Title = strings.TrimSpace(in.Title)
+	if in.Title == "" || utf8.RuneCountInString(in.Title) > vaultMaxTitleLen {
+		return fmt.Errorf("%w: 标题不能为空且不超过 %d 字", vaultErrInvalidArg, vaultMaxTitleLen)
+	}
+	in.Category = strings.ToLower(strings.TrimSpace(in.Category))
+	if in.Category == "" {
+		in.Category = "note"
+	}
+	if !vaultValidCategory[in.Category] {
+		return fmt.Errorf("%w: 不支持的记忆分类", vaultErrInvalidArg)
+	}
+	in.Tags = vaultNormalizeTags(in.Tags)
+	in.Summary = strings.TrimSpace(in.Summary)
+	if utf8.RuneCountInString(in.Summary) > vaultMaxSummaryLen {
+		return fmt.Errorf("%w: 摘要过长", vaultErrInvalidArg)
+	}
+	if len(in.Content) > vaultMaxContentBytes {
+		return fmt.Errorf("%w: 正文超过 128KB 限制", vaultErrInvalidArg)
+	}
+	return nil
+}
+
+func scanVaultMemory(scan func(dest ...interface{}) error) (*VaultMemory, error) {
+	var m VaultMemory
+	var tagsJSON string
+	var pinned int
+	if err := scan(
+		&m.ID, &m.Slug, &m.Title, &m.Category, &tagsJSON,
+		&m.Summary, &m.Content, &pinned, &m.CreatedAt, &m.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	m.Tags = vaultUnmarshalStringSlice(tagsJSON)
+	m.Pinned = pinned != 0
+	return &m, nil
+}
+
+// ListMemories 列出记忆条目
+func (s *VaultStore) ListMemories(category, tag, query string, limit int) ([]VaultMemory, error) {
+	rows, err := s.db.Query(`
+		SELECT id, slug, title, category, tags_json, summary, content, pinned, created_at, updated_at
+		FROM vault_memories
+		ORDER BY pinned DESC, updated_at DESC, slug ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	category = strings.ToLower(strings.TrimSpace(category))
+	tag = strings.ToLower(strings.TrimSpace(tag))
+	q := strings.ToLower(strings.TrimSpace(query))
+
+	out := make([]VaultMemory, 0, 32)
+	for rows.Next() {
+		m, err := scanVaultMemory(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		if category != "" && m.Category != category {
+			continue
+		}
+		if tag != "" && !vaultHasTag(m.Tags, tag) {
+			continue
+		}
+		if q != "" && !vaultMemoryMatches(m, q) {
+			continue
+		}
+		out = append(out, *m)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, rows.Err()
+}
+
+func vaultMemoryMatches(m *VaultMemory, q string) bool {
+	if strings.Contains(strings.ToLower(m.Slug), q) ||
+		strings.Contains(strings.ToLower(m.Title), q) ||
+		strings.Contains(strings.ToLower(m.Summary), q) ||
+		strings.Contains(strings.ToLower(m.Content), q) {
+		return true
+	}
+	for _, t := range m.Tags {
+		if strings.Contains(strings.ToLower(t), q) {
+			return true
+		}
+	}
+	return false
+}
+
+// GetMemoryBySlugOrID 按 slug 或 id 查询记忆详情
+func (s *VaultStore) GetMemoryBySlugOrID(key string) (*VaultMemory, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nil, vaultErrInvalidArg
+	}
+	row := s.db.QueryRow(`
+		SELECT id, slug, title, category, tags_json, summary, content, pinned, created_at, updated_at
+		FROM vault_memories
+		WHERE slug = ? OR id = ?
+		LIMIT 1`, key, key)
+	m, err := scanVaultMemory(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, vaultErrNotFound
+	}
+	return m, err
+}
+
+// CreateMemory 新增记忆
+func (s *VaultStore) CreateMemory(in VaultMemory) (*VaultMemory, error) {
+	if err := normalizeVaultMemory(&in); err != nil {
+		return nil, err
+	}
+	now := vaultNowUTC()
+	in.ID = vaultRandomID("mem")
+	in.CreatedAt = now
+	in.UpdatedAt = now
+	pinned := 0
+	if in.Pinned {
+		pinned = 1
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`
+		INSERT INTO vault_memories (
+			id, slug, title, category, tags_json, summary, content, pinned, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		in.ID, in.Slug, in.Title, in.Category, vaultMarshalJSON(in.Tags, "[]"),
+		in.Summary, in.Content, pinned, in.CreatedAt, in.UpdatedAt,
+	)
+	if err != nil {
+		if vaultIsUniqueErr(err) {
+			return nil, fmt.Errorf("%w: 记忆标识 %s 已存在", vaultErrConflict, in.Slug)
+		}
+		return nil, err
+	}
+	return &in, nil
+}
+
+// UpdateMemory 更新记忆
+func (s *VaultStore) UpdateMemory(id string, in VaultMemory) (*VaultMemory, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, vaultErrInvalidArg
+	}
+	if err := normalizeVaultMemory(&in); err != nil {
+		return nil, err
+	}
+	now := vaultNowUTC()
+	pinned := 0
+	if in.Pinned {
+		pinned = 1
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(`
+		UPDATE vault_memories
+		SET slug = ?, title = ?, category = ?, tags_json = ?, summary = ?, content = ?, pinned = ?, updated_at = ?
+		WHERE id = ?`,
+		in.Slug, in.Title, in.Category, vaultMarshalJSON(in.Tags, "[]"),
+		in.Summary, in.Content, pinned, now, id,
+	)
+	if err != nil {
+		if vaultIsUniqueErr(err) {
+			return nil, fmt.Errorf("%w: 记忆标识 %s 已存在", vaultErrConflict, in.Slug)
+		}
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, vaultErrNotFound
+	}
+	return s.GetMemoryBySlugOrID(id)
+}
+
+// DeleteMemory 删除记忆
+func (s *VaultStore) DeleteMemory(id string) (*VaultMemory, error) {
+	existing, err := s.GetMemoryBySlugOrID(id)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(`DELETE FROM vault_memories WHERE id = ?`, existing.ID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, vaultErrNotFound
+	}
+	return existing, nil
+}
+
+// ==================== 加密密钥 CRUD ====================
+
+func normalizeVaultSecretInput(in *VaultSecretInput, requireValue bool) error {
+	name, err := vaultValidateIdentifier(in.Name, "密钥名 name")
+	if err != nil {
+		return err
+	}
+	in.Name = name
+	in.Title = strings.TrimSpace(in.Title)
+	if in.Title == "" {
+		in.Title = in.Name
+	}
+	if utf8.RuneCountInString(in.Title) > vaultMaxTitleLen {
+		return fmt.Errorf("%w: 标题过长", vaultErrInvalidArg)
+	}
+	in.SecretType = strings.ToLower(strings.TrimSpace(in.SecretType))
+	if in.SecretType == "" {
+		in.SecretType = "api_key"
+	}
+	if !vaultValidSecType[in.SecretType] {
+		return fmt.Errorf("%w: 不支持的密钥类型", vaultErrInvalidArg)
+	}
+	in.Env = strings.ToLower(strings.TrimSpace(in.Env))
+	if in.Env == "" {
+		in.Env = "dev"
+	}
+	if !vaultValidEnv[in.Env] {
+		return fmt.Errorf("%w: 不支持的环境分类（可选 dev/test/staging/prod/personal）", vaultErrInvalidArg)
+	}
+	in.Tags = vaultNormalizeTags(in.Tags)
+	in.Description = strings.TrimSpace(in.Description)
+	if utf8.RuneCountInString(in.Description) > vaultMaxSummaryLen {
+		return fmt.Errorf("%w: 说明过长", vaultErrInvalidArg)
+	}
+	cleanMeta := make(map[string]string, len(in.Meta))
+	for k, v := range in.Meta {
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if k == "" || len(k) > 64 || len(v) > 512 {
+			continue
+		}
+		cleanMeta[k] = v
+		if len(cleanMeta) >= 20 {
+			break
+		}
+	}
+	in.Meta = cleanMeta
+	exp, err := vaultValidateExpiresAt(in.ExpiresAt)
+	if err != nil {
+		return err
+	}
+	in.ExpiresAt = exp
+	if requireValue && in.Value == "" {
+		return fmt.Errorf("%w: 密钥值不能为空", vaultErrInvalidArg)
+	}
+	if len(in.Value) > vaultMaxSecretBytes {
+		return fmt.Errorf("%w: 密钥值超过 64KB 限制", vaultErrInvalidArg)
+	}
+	return nil
+}
+
+func scanVaultSecretMeta(scan func(dest ...interface{}) error) (*VaultSecret, error) {
+	var sec VaultSecret
+	var tagsJSON, metaJSON string
+	var readable int
+	if err := scan(
+		&sec.ID, &sec.Name, &sec.Title, &sec.SecretType, &sec.Env,
+		&tagsJSON, &sec.Description, &metaJSON, &sec.MaskedPreview,
+		&readable, &sec.ExpiresAt, &sec.LastAccessedAt, &sec.CreatedAt, &sec.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	sec.Tags = vaultUnmarshalStringSlice(tagsJSON)
+	if strings.TrimSpace(metaJSON) != "" {
+		_ = json.Unmarshal([]byte(metaJSON), &sec.Meta)
+	}
+	if sec.Meta == nil {
+		sec.Meta = map[string]string{}
+	}
+	sec.AgentReadable = readable != 0
+	sec.Expired = vaultIsExpired(sec.ExpiresAt)
+	return &sec, nil
+}
+
+// ListSecrets 仅返回密钥元信息与脱敏预览，绝不读取密文字段
+func (s *VaultStore) ListSecrets(env, secretType, tag, query string, onlyAgentReadable bool) ([]VaultSecret, error) {
+	rows, err := s.db.Query(`
+		SELECT id, name, title, secret_type, env, tags_json, description, meta_json,
+		       masked_preview, agent_readable, expires_at, last_accessed_at, created_at, updated_at
+		FROM vault_secrets
+		ORDER BY updated_at DESC, name ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	env = strings.ToLower(strings.TrimSpace(env))
+	secretType = strings.ToLower(strings.TrimSpace(secretType))
+	tag = strings.ToLower(strings.TrimSpace(tag))
+	q := strings.ToLower(strings.TrimSpace(query))
+
+	out := make([]VaultSecret, 0, 32)
+	for rows.Next() {
+		sec, err := scanVaultSecretMeta(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		if onlyAgentReadable && !sec.AgentReadable {
+			continue
+		}
+		if env != "" && sec.Env != env {
+			continue
+		}
+		if secretType != "" && sec.SecretType != secretType {
+			continue
+		}
+		if tag != "" && !vaultHasTag(sec.Tags, tag) {
+			continue
+		}
+		if q != "" && !vaultSecretMatches(sec, q) {
+			continue
+		}
+		out = append(out, *sec)
+	}
+	return out, rows.Err()
+}
+
+func vaultSecretMatches(sec *VaultSecret, q string) bool {
+	if strings.Contains(strings.ToLower(sec.Name), q) ||
+		strings.Contains(strings.ToLower(sec.Title), q) ||
+		strings.Contains(strings.ToLower(sec.Description), q) ||
+		strings.Contains(strings.ToLower(sec.Env), q) ||
+		strings.Contains(strings.ToLower(sec.SecretType), q) {
+		return true
+	}
+	for _, t := range sec.Tags {
+		if strings.Contains(strings.ToLower(t), q) {
+			return true
+		}
+	}
+	for k, v := range sec.Meta {
+		if strings.Contains(strings.ToLower(k), q) || strings.Contains(strings.ToLower(v), q) {
+			return true
+		}
+	}
+	return false
+}
+
+// GetSecretMetaByNameOrID 获取单条密钥元数据（不解密）
+func (s *VaultStore) GetSecretMetaByNameOrID(key string) (*VaultSecret, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nil, vaultErrInvalidArg
+	}
+	row := s.db.QueryRow(`
+		SELECT id, name, title, secret_type, env, tags_json, description, meta_json,
+		       masked_preview, agent_readable, expires_at, last_accessed_at, created_at, updated_at
+		FROM vault_secrets
+		WHERE name = ? OR id = ?
+		LIMIT 1`, key, key)
+	sec, err := scanVaultSecretMeta(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, vaultErrNotFound
+	}
+	return sec, err
+}
+
+// RevealSecret 解密单条密钥明文并刷新 last_accessed_at（调用方必须已完成鉴权与审计）
+func (s *VaultStore) RevealSecret(key string) (*VaultSecretReveal, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nil, vaultErrInvalidArg
+	}
+	var sec VaultSecret
+	var tagsJSON, metaJSON string
+	var readable int
+	var blob []byte
+	err := s.db.QueryRow(`
+		SELECT id, name, title, secret_type, env, tags_json, description, meta_json,
+		       masked_preview, value_enc, agent_readable, expires_at, last_accessed_at, created_at, updated_at
+		FROM vault_secrets
+		WHERE name = ? OR id = ?
+		LIMIT 1`, key, key).Scan(
+		&sec.ID, &sec.Name, &sec.Title, &sec.SecretType, &sec.Env,
+		&tagsJSON, &sec.Description, &metaJSON, &sec.MaskedPreview,
+		&blob, &readable, &sec.ExpiresAt, &sec.LastAccessedAt, &sec.CreatedAt, &sec.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, vaultErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	plain, err := vaultDecryptSecret(sec.ID, blob)
+	if err != nil {
+		return nil, err
+	}
+	sec.Tags = vaultUnmarshalStringSlice(tagsJSON)
+	if strings.TrimSpace(metaJSON) != "" {
+		_ = json.Unmarshal([]byte(metaJSON), &sec.Meta)
+	}
+	if sec.Meta == nil {
+		sec.Meta = map[string]string{}
+	}
+	sec.AgentReadable = readable != 0
+	sec.Expired = vaultIsExpired(sec.ExpiresAt)
+	now := vaultNowUTC()
+	sec.LastAccessedAt = now
+
+	s.mu.Lock()
+	_, _ = s.db.Exec(`UPDATE vault_secrets SET last_accessed_at = ? WHERE id = ?`, now, sec.ID)
+	s.mu.Unlock()
+
+	return &VaultSecretReveal{VaultSecret: sec, Value: plain}, nil
+}
+
+// CreateSecret 加密写入新密钥
+func (s *VaultStore) CreateSecret(in VaultSecretInput) (*VaultSecret, error) {
+	if err := normalizeVaultSecretInput(&in, true); err != nil {
+		return nil, err
+	}
+	id := vaultRandomID("sec")
+	enc, err := vaultEncryptSecret(id, in.Value)
+	if err != nil {
+		return nil, fmt.Errorf("加密密钥失败: %w", err)
+	}
+	now := vaultNowUTC()
+	masked := vaultMaskSecret(in.Value)
+	readable := 0
+	if in.AgentReadable {
+		readable = 1
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err = s.db.Exec(`
+		INSERT INTO vault_secrets (
+			id, name, title, secret_type, env, tags_json, description, meta_json,
+			masked_preview, value_enc, agent_readable, expires_at, last_accessed_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`,
+		id, in.Name, in.Title, in.SecretType, in.Env,
+		vaultMarshalJSON(in.Tags, "[]"), in.Description, vaultMarshalJSON(in.Meta, "{}"),
+		masked, enc, readable, in.ExpiresAt, now, now,
+	)
+	if err != nil {
+		if vaultIsUniqueErr(err) {
+			return nil, fmt.Errorf("%w: 密钥名称 %s 已存在", vaultErrConflict, in.Name)
+		}
+		return nil, err
+	}
+	return s.GetSecretMetaByNameOrID(id)
+}
+
+// UpdateSecret 更新密钥元数据（若 Value 非空则重新加密替换）
+func (s *VaultStore) UpdateSecret(id string, in VaultSecretInput) (*VaultSecret, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, vaultErrInvalidArg
+	}
+	if err := normalizeVaultSecretInput(&in, false); err != nil {
+		return nil, err
+	}
+	now := vaultNowUTC()
+	readable := 0
+	if in.AgentReadable {
+		readable = 1
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var res sql.Result
+	var err error
+	if in.Value != "" {
+		enc, encErr := vaultEncryptSecret(id, in.Value)
+		if encErr != nil {
+			return nil, fmt.Errorf("加密密钥失败: %w", encErr)
+		}
+		masked := vaultMaskSecret(in.Value)
+		res, err = s.db.Exec(`
+			UPDATE vault_secrets
+			SET name = ?, title = ?, secret_type = ?, env = ?, tags_json = ?,
+			    description = ?, meta_json = ?, masked_preview = ?, value_enc = ?,
+			    agent_readable = ?, expires_at = ?, updated_at = ?
+			WHERE id = ?`,
+			in.Name, in.Title, in.SecretType, in.Env, vaultMarshalJSON(in.Tags, "[]"),
+			in.Description, vaultMarshalJSON(in.Meta, "{}"), masked, enc,
+			readable, in.ExpiresAt, now, id,
+		)
+	} else {
+		res, err = s.db.Exec(`
+			UPDATE vault_secrets
+			SET name = ?, title = ?, secret_type = ?, env = ?, tags_json = ?,
+			    description = ?, meta_json = ?, agent_readable = ?, expires_at = ?, updated_at = ?
+			WHERE id = ?`,
+			in.Name, in.Title, in.SecretType, in.Env, vaultMarshalJSON(in.Tags, "[]"),
+			in.Description, vaultMarshalJSON(in.Meta, "{}"), readable, in.ExpiresAt, now, id,
+		)
+	}
+	if err != nil {
+		if vaultIsUniqueErr(err) {
+			return nil, fmt.Errorf("%w: 密钥名称 %s 已存在", vaultErrConflict, in.Name)
+		}
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, vaultErrNotFound
+	}
+	return s.GetSecretMetaByNameOrID(id)
+}
+
+// SetSecretAgentReadable 快捷切换单条密钥是否允许 Agent 读取
+func (s *VaultStore) SetSecretAgentReadable(id string, readable bool) (*VaultSecret, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, vaultErrInvalidArg
+	}
+	v := 0
+	if readable {
+		v = 1
+	}
+	s.mu.Lock()
+	res, err := s.db.Exec(`UPDATE vault_secrets SET agent_readable = ?, updated_at = ? WHERE id = ?`, v, vaultNowUTC(), id)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, vaultErrNotFound
+	}
+	return s.GetSecretMetaByNameOrID(id)
+}
+
+// DeleteSecret 删除密钥
+func (s *VaultStore) DeleteSecret(id string) (*VaultSecret, error) {
+	existing, err := s.GetSecretMetaByNameOrID(id)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(`DELETE FROM vault_secrets WHERE id = ?`, existing.ID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, vaultErrNotFound
+	}
+	return existing, nil
+}
+
+// ==================== Agent Token 与四重权限闸门 ====================
+
+func vaultHashToken(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func vaultNormalizeScopes(scopes []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(scopes))
+	out := make([]string, 0, len(scopes))
+	for _, sc := range scopes {
+		sc = strings.ToLower(strings.TrimSpace(sc))
+		if sc == "" {
+			continue
+		}
+		if !vaultValidScope[sc] {
+			return nil, fmt.Errorf("%w: 不支持的权限 Scope %q", vaultErrInvalidArg, sc)
+		}
+		if _, ok := seen[sc]; !ok {
+			seen[sc] = struct{}{}
+			out = append(out, sc)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%w: 至少选择一个权限 Scope", vaultErrInvalidArg)
+	}
+	return out, nil
+}
+
+func vaultNormalizeAllowedEnvs(envs []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(envs))
+	out := make([]string, 0, len(envs))
+	for _, e := range envs {
+		e = strings.ToLower(strings.TrimSpace(e))
+		if e == "" {
+			continue
+		}
+		if e != "*" && !vaultValidEnv[e] {
+			return nil, fmt.Errorf("%w: 不支持的环境白名单 %q", vaultErrInvalidArg, e)
+		}
+		if _, ok := seen[e]; !ok {
+			seen[e] = struct{}{}
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+func scanVaultToken(scan func(dest ...interface{}) error) (*VaultToken, string, error) {
+	var tok VaultToken
+	var hash, scopesJSON, envsJSON, tagsJSON string
+	var enabled int
+	if err := scan(
+		&tok.ID, &tok.Name, &tok.TokenPrefix, &hash,
+		&scopesJSON, &envsJSON, &tagsJSON,
+		&enabled, &tok.ExpiresAt, &tok.LastUsedAt, &tok.LastUsedIP,
+		&tok.CreatedBy, &tok.CreatedAt, &tok.RevokedAt,
+	); err != nil {
+		return nil, "", err
+	}
+	tok.Scopes = vaultUnmarshalStringSlice(scopesJSON)
+	tok.AllowedEnvs = vaultUnmarshalStringSlice(envsJSON)
+	tok.AllowedTags = vaultUnmarshalStringSlice(tagsJSON)
+	tok.Enabled = enabled != 0
+	tok.Expired = vaultIsExpired(tok.ExpiresAt)
+	return &tok, hash, nil
+}
+
+// CreateToken 签发新的 Agent Token，返回元信息与仅此一次展示的明文 Token
+func (s *VaultStore) CreateToken(in VaultTokenInput, createdBy string) (*VaultToken, string, error) {
+	name, err := vaultValidateIdentifier(in.Name, "令牌名称 name")
+	if err != nil {
+		return nil, "", err
+	}
+	scopes, err := vaultNormalizeScopes(in.Scopes)
+	if err != nil {
+		return nil, "", err
+	}
+	allowedEnvs, err := vaultNormalizeAllowedEnvs(in.AllowedEnvs)
+	if err != nil {
+		return nil, "", err
+	}
+	allowedTags := vaultNormalizeTags(in.AllowedTags)
+	exp, err := vaultValidateExpiresAt(in.ExpiresAt)
+	if err != nil {
+		return nil, "", err
+	}
+
+	rawBytes := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, rawBytes); err != nil {
+		return nil, "", fmt.Errorf("生成随机令牌失败: %w", err)
+	}
+	plainToken := vaultTokenPrefixTag + base64.RawURLEncoding.EncodeToString(rawBytes)
+	prefix := plainToken
+	if len(prefix) > 10 {
+		prefix = prefix[:10]
+	}
+	hash := vaultHashToken(plainToken)
+	now := vaultNowUTC()
+	id := vaultRandomID("tok")
+	enabled := 1
+	if in.Enabled != nil && !*in.Enabled {
+		enabled = 0
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err = s.db.Exec(`
+		INSERT INTO vault_tokens (
+			id, name, token_prefix, token_hash, scopes_json, allowed_envs_json, allowed_tags_json,
+			enabled, expires_at, last_used_at, last_used_ip, created_by, created_at, revoked_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, '')`,
+		id, name, prefix, hash,
+		vaultMarshalJSON(scopes, "[]"),
+		vaultMarshalJSON(allowedEnvs, "[]"),
+		vaultMarshalJSON(allowedTags, "[]"),
+		enabled, exp, createdBy, now,
+	)
+	if err != nil {
+		if vaultIsUniqueErr(err) {
+			return nil, "", fmt.Errorf("%w: 令牌名称 %s 已存在", vaultErrConflict, name)
+		}
+		return nil, "", err
+	}
+	tok, err := s.GetTokenByID(id)
+	if err != nil {
+		return nil, "", err
+	}
+	return tok, plainToken, nil
+}
+
+// ListTokens 列出全部 Agent Token
+func (s *VaultStore) ListTokens() ([]VaultToken, error) {
+	rows, err := s.db.Query(`
+		SELECT id, name, token_prefix, token_hash, scopes_json, allowed_envs_json, allowed_tags_json,
+		       enabled, expires_at, last_used_at, last_used_ip, created_by, created_at, revoked_at
+		FROM vault_tokens
+		ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]VaultToken, 0, 16)
+	for rows.Next() {
+		tok, _, err := scanVaultToken(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *tok)
+	}
+	return out, rows.Err()
+}
+
+// GetTokenByID 获取单条令牌元信息
+func (s *VaultStore) GetTokenByID(id string) (*VaultToken, error) {
+	row := s.db.QueryRow(`
+		SELECT id, name, token_prefix, token_hash, scopes_json, allowed_envs_json, allowed_tags_json,
+		       enabled, expires_at, last_used_at, last_used_ip, created_by, created_at, revoked_at
+		FROM vault_tokens WHERE id = ? LIMIT 1`, strings.TrimSpace(id))
+	tok, _, err := scanVaultToken(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, vaultErrNotFound
+	}
+	return tok, err
+}
+
+// UpdateToken 更新令牌权限、白名单与启用状态
+func (s *VaultStore) UpdateToken(id string, in VaultTokenInput) (*VaultToken, error) {
+	existing, err := s.GetTokenByID(id)
+	if err != nil {
+		return nil, err
+	}
+	name := existing.Name
+	if strings.TrimSpace(in.Name) != "" {
+		if name, err = vaultValidateIdentifier(in.Name, "令牌名称 name"); err != nil {
+			return nil, err
+		}
+	}
+	scopes, err := vaultNormalizeScopes(in.Scopes)
+	if err != nil {
+		return nil, err
+	}
+	allowedEnvs, err := vaultNormalizeAllowedEnvs(in.AllowedEnvs)
+	if err != nil {
+		return nil, err
+	}
+	allowedTags := vaultNormalizeTags(in.AllowedTags)
+	exp, err := vaultValidateExpiresAt(in.ExpiresAt)
+	if err != nil {
+		return nil, err
+	}
+	enabled := 1
+	if in.Enabled != nil {
+		if !*in.Enabled {
+			enabled = 0
+		}
+	} else if !existing.Enabled {
+		enabled = 0
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(`
+		UPDATE vault_tokens
+		SET name = ?, scopes_json = ?, allowed_envs_json = ?, allowed_tags_json = ?, enabled = ?, expires_at = ?
+		WHERE id = ?`,
+		name,
+		vaultMarshalJSON(scopes, "[]"),
+		vaultMarshalJSON(allowedEnvs, "[]"),
+		vaultMarshalJSON(allowedTags, "[]"),
+		enabled, exp, existing.ID,
+	)
+	if err != nil {
+		if vaultIsUniqueErr(err) {
+			return nil, fmt.Errorf("%w: 令牌名称 %s 已存在", vaultErrConflict, name)
+		}
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, vaultErrNotFound
+	}
+	return s.GetTokenByID(existing.ID)
+}
+
+// RevokeToken 吊销令牌（不可逆）
+func (s *VaultStore) RevokeToken(id string) (*VaultToken, error) {
+	existing, err := s.GetTokenByID(id)
+	if err != nil {
+		return nil, err
+	}
+	now := vaultNowUTC()
+	s.mu.Lock()
+	_, err = s.db.Exec(`UPDATE vault_tokens SET enabled = 0, revoked_at = ? WHERE id = ?`, now, existing.ID)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return s.GetTokenByID(existing.ID)
+}
+
+// DeleteToken 删除令牌记录
+func (s *VaultStore) DeleteToken(id string) (*VaultToken, error) {
+	existing, err := s.GetTokenByID(id)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(`DELETE FROM vault_tokens WHERE id = ?`, existing.ID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, vaultErrNotFound
+	}
+	return existing, nil
+}
+
+// AuthenticateToken 验证 Bearer Token 并刷新最近使用时间与来源 IP
+func (s *VaultStore) AuthenticateToken(rawToken, clientIP string) (*VaultToken, string, error) {
+	rawToken = strings.TrimSpace(rawToken)
+	if !strings.HasPrefix(rawToken, vaultTokenPrefixTag) || len(rawToken) < 20 {
+		return nil, "invalid_token_format", vaultErrTokenAuth
+	}
+	wantHash := vaultHashToken(rawToken)
+	row := s.db.QueryRow(`
+		SELECT id, name, token_prefix, token_hash, scopes_json, allowed_envs_json, allowed_tags_json,
+		       enabled, expires_at, last_used_at, last_used_ip, created_by, created_at, revoked_at
+		FROM vault_tokens WHERE token_hash = ? LIMIT 1`, wantHash)
+	tok, dbHash, err := scanVaultToken(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "token_not_found", vaultErrTokenAuth
+	}
+	if err != nil {
+		return nil, "db_error", err
+	}
+	if subtle.ConstantTimeCompare([]byte(wantHash), []byte(dbHash)) != 1 {
+		return nil, "token_mismatch", vaultErrTokenAuth
+	}
+	if tok.RevokedAt != "" {
+		return tok, "token_revoked", vaultErrTokenAuth
+	}
+	if !tok.Enabled {
+		return tok, "token_disabled", vaultErrTokenAuth
+	}
+	if tok.Expired {
+		return tok, "token_expired", vaultErrTokenAuth
+	}
+	now := vaultNowUTC()
+	tok.LastUsedAt = now
+	tok.LastUsedIP = clientIP
+	s.mu.Lock()
+	_, _ = s.db.Exec(`UPDATE vault_tokens SET last_used_at = ?, last_used_ip = ? WHERE id = ?`, now, clientIP, tok.ID)
+	s.mu.Unlock()
+	return tok, "", nil
+}
+
+// HasScope 检查令牌是否拥有指定 Scope
+func (t *VaultToken) HasScope(scope string) bool {
+	if t == nil {
+		return false
+	}
+	for _, sc := range t.Scopes {
+		if sc == scope {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckSecretAccess 执行密钥四重权限闸门（不含 Token 有效期检查，假定已通过认证）
+func (t *VaultToken) CheckSecretAccess(sec *VaultSecret) (bool, string) {
+	if t == nil || sec == nil {
+		return false, "invalid_context"
+	}
+	if !t.HasScope("secret:read") {
+		return false, "missing_scope_secret_read"
+	}
+	if !sec.AgentReadable {
+		return false, "agent_readable_disabled"
+	}
+	envAllowed := false
+	for _, e := range t.AllowedEnvs {
+		if e == "*" || strings.EqualFold(e, sec.Env) {
+			envAllowed = true
+			break
+		}
+	}
+	if !envAllowed {
+		return false, "env_not_allowed"
+	}
+	if len(t.AllowedTags) > 0 {
+		tagAllowed := false
+		for _, want := range t.AllowedTags {
+			if want == "*" || vaultHasTag(sec.Tags, want) {
+				tagAllowed = true
+				break
+			}
+		}
+		if !tagAllowed {
+			return false, "tag_not_allowed"
+		}
+	}
+	return true, ""
+}
+
+// ==================== 跨类型安全搜索 ====================
+
+// Search 为 MCP 提供的跨资产/记忆/密钥联合搜索（密钥仅返回元数据与脱敏预览，且严格按 Token 权限过滤）
+func (s *VaultStore) Search(tok *VaultToken, query, targetType, tag string, limit int) ([]VaultSearchHit, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 30 {
+		limit = 30
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	targetType = strings.ToLower(strings.TrimSpace(targetType))
+	if targetType == "" {
+		targetType = "all"
+	}
+	tag = strings.ToLower(strings.TrimSpace(tag))
+
+	hits := make([]VaultSearchHit, 0, limit*2)
+
+	if (targetType == "all" || targetType == "server") && tok.HasScope("server:read") {
+		servers, err := s.ListServers("", tag, q)
+		if err != nil {
+			return nil, err
+		}
+		for _, sv := range servers {
+			score := 10
+			if q != "" && strings.ToLower(sv.Alias) == q {
+				score += 100
+			} else if q != "" && strings.Contains(strings.ToLower(sv.Alias), q) {
+				score += 50
+			} else if q != "" && strings.Contains(strings.ToLower(sv.Name), q) {
+				score += 30
+			}
+			summary := fmt.Sprintf("%s@%s:%d", sv.SSHUser, sv.Host, sv.Port)
+			if sv.ProxyJump != "" {
+				summary += " (via " + sv.ProxyJump + ")"
+			}
+			if len(sv.Services) > 0 {
+				names := make([]string, 0, len(sv.Services))
+				for _, item := range sv.Services {
+					names = append(names, item.Name)
+				}
+				summary += " | services: " + strings.Join(names, ", ")
+			}
+			hits = append(hits, VaultSearchHit{
+				Type:      "server",
+				ID:        sv.ID,
+				Key:       sv.Alias,
+				Title:     sv.Name,
+				Region:    sv.Region,
+				Summary:   summary,
+				Tags:      sv.RoleTags,
+				UpdatedAt: sv.UpdatedAt,
+				Score:     score,
+			})
+		}
+	}
+
+	if (targetType == "all" || targetType == "memory") && tok.HasScope("memory:read") {
+		memories, err := s.ListMemories("", tag, q, 0)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range memories {
+			score := 10
+			if m.Pinned {
+				score += 15
+			}
+			if q != "" && strings.ToLower(m.Slug) == q {
+				score += 100
+			} else if q != "" && strings.Contains(strings.ToLower(m.Title), q) {
+				score += 45
+			} else if q != "" && strings.Contains(strings.ToLower(m.Summary), q) {
+				score += 25
+			}
+			summary := m.Summary
+			if summary == "" {
+				runes := []rune(strings.TrimSpace(m.Content))
+				if len(runes) > 120 {
+					summary = string(runes[:120]) + "..."
+				} else {
+					summary = string(runes)
+				}
+			}
+			hits = append(hits, VaultSearchHit{
+				Type:      "memory",
+				ID:        m.ID,
+				Key:       m.Slug,
+				Title:     m.Title,
+				Category:  m.Category,
+				Summary:   summary,
+				Tags:      m.Tags,
+				UpdatedAt: m.UpdatedAt,
+				Score:     score,
+			})
+		}
+	}
+
+	if (targetType == "all" || targetType == "secret") && tok.HasScope("secret:read") {
+		secrets, err := s.ListSecrets("", "", tag, q, false)
+		if err != nil {
+			return nil, err
+		}
+		for i := range secrets {
+			sec := &secrets[i]
+			allowed, _ := tok.CheckSecretAccess(sec)
+			if !allowed {
+				continue
+			}
+			score := 10
+			if q != "" && strings.ToLower(sec.Name) == q {
+				score += 100
+			} else if q != "" && strings.Contains(strings.ToLower(sec.Name), q) {
+				score += 50
+			} else if q != "" && strings.Contains(strings.ToLower(sec.Title), q) {
+				score += 35
+			}
+			ar := sec.AgentReadable
+			hits = append(hits, VaultSearchHit{
+				Type:          "secret",
+				ID:            sec.ID,
+				Key:           sec.Name,
+				Title:         sec.Title,
+				Category:      sec.SecretType,
+				Env:           sec.Env,
+				Summary:       sec.Description,
+				MaskedPreview: sec.MaskedPreview,
+				AgentReadable: &ar,
+				Tags:          sec.Tags,
+				UpdatedAt:     sec.UpdatedAt,
+				Score:         score,
+			})
+		}
+	}
+
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].Score != hits[j].Score {
+			return hits[i].Score > hits[j].Score
+		}
+		return hits[i].UpdatedAt > hits[j].UpdatedAt
+	})
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+	return hits, nil
+}
+
+// ==================== 审计日志与统计 ====================
+
+// RecordAccessLog 写入访问审计日志，并按需同步一份摘要到全站 audit.log
+func (s *VaultStore) RecordAccessLog(actorType, actorName, clientIP, action, targetType, targetName, decision, reason string, mirrorGlobal bool) {
+	if s == nil || s.db == nil {
+		return
+	}
+	if decision == "" {
+		decision = "allow"
+	}
+	now := vaultNowUTC()
+	id := vaultRandomID("vlog")
+
+	s.mu.Lock()
+	_, err := s.db.Exec(`
+		INSERT INTO vault_access_logs (
+			id, created_at, actor_type, actor_name, client_ip, action, target_type, target_name, decision, reason
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, now, actorType, actorName, clientIP, action, targetType, targetName, decision, reason,
+	)
+	if err == nil {
+		s.auditWrites++
+		// 每写入 100 条做一次滚动清理，避免日志表无限增长
+		if s.auditWrites%100 == 0 {
+			_, _ = s.db.Exec(`
+				DELETE FROM vault_access_logs
+				WHERE id NOT IN (
+					SELECT id FROM vault_access_logs ORDER BY created_at DESC LIMIT ?
+				)`, vaultMaxAuditRows)
+		}
+	}
+	s.mu.Unlock()
+
+	if mirrorGlobal {
+		detail := fmt.Sprintf("actor=%s(%s) target=%s:%s decision=%s", actorName, actorType, targetType, targetName, decision)
+		if reason != "" {
+			detail += " reason=" + reason
+		}
+		writeAuditEntry(actorName, clientIP, "vault."+action, detail)
+	}
+}
+
+// ListAccessLogs 查询最近审计记录
+func (s *VaultStore) ListAccessLogs(actor, action, decision string, limit int) ([]VaultAccessLog, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	where := make([]string, 0, 3)
+	args := make([]interface{}, 0, 4)
+	if a := strings.TrimSpace(actor); a != "" {
+		where = append(where, "actor_name LIKE ?")
+		args = append(args, "%"+a+"%")
+	}
+	if act := strings.TrimSpace(action); act != "" {
+		where = append(where, "action LIKE ?")
+		args = append(args, "%"+act+"%")
+	}
+	if dec := strings.TrimSpace(decision); dec != "" {
+		where = append(where, "decision = ?")
+		args = append(args, dec)
+	}
+	sqlStr := `SELECT id, created_at, actor_type, actor_name, client_ip, action, target_type, target_name, decision, reason FROM vault_access_logs`
+	if len(where) > 0 {
+		sqlStr += " WHERE " + strings.Join(where, " AND ")
+	}
+	sqlStr += " ORDER BY created_at DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.Query(sqlStr, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]VaultAccessLog, 0, limit)
+	for rows.Next() {
+		var item VaultAccessLog
+		if err := rows.Scan(
+			&item.ID, &item.CreatedAt, &item.ActorType, &item.ActorName,
+			&item.ClientIP, &item.Action, &item.TargetType, &item.TargetName,
+			&item.Decision, &item.Reason,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// Summary 获取知识密钥库概览统计
+func (s *VaultStore) Summary() (*VaultSummary, error) {
+	sum := &VaultSummary{
+		EncryptKeyConfigured: vaultIsEncryptKeyConfigured(),
+	}
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_servers`).Scan(&sum.ServersCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memories`).Scan(&sum.MemoriesCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_secrets`).Scan(&sum.SecretsCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_secrets WHERE agent_readable = 1`).Scan(&sum.AgentReadableSecretsCount)
+
+	now := time.Now().UTC()
+	soon := now.Add(14 * 24 * time.Hour).Format(time.RFC3339)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_secrets WHERE expires_at != '' AND expires_at <= ?`, soon).Scan(&sum.ExpiringSecretsCount)
+
+	tokens, err := s.ListTokens()
+	if err == nil {
+		for _, t := range tokens {
+			if t.Enabled && t.RevokedAt == "" && !t.Expired {
+				sum.ActiveTokensCount++
+			}
+		}
+	}
+	dayAgo := now.Add(-24 * time.Hour).Format(time.RFC3339)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_access_logs WHERE decision = 'deny' AND created_at >= ?`, dayAgo).Scan(&sum.RecentDenyCount)
+	return sum, nil
+}

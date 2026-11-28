@@ -1030,6 +1030,7 @@
             if (hasPerm('system:log')) navBtns.push(<Button key="backup" icon={<UIIcon name="CloudUploadOutlined" />} onClick={() => window.location.href = 'backup.html'}>云备份</Button>);
             if (hasPerm('files:download') || hasPerm('token:issue')) navBtns.push(<Button key="dl" icon={<UIIcon name="DownloadOutlined" />} onClick={() => window.location.href = 'download.html'}>安全下载</Button>);
             if (hasPerm('user:manage') || hasPerm('role:manage') || hasPerm('user:view')) navBtns.push(<Button key="rbac" icon={<UIIcon name="SafetyCertificateOutlined" />} onClick={() => window.location.href = 'rbac.html'}>权限管理</Button>);
+            if (hasPerm('vault:view') || hasPerm('vault:manage')) navBtns.push(<Button key="vault" icon={<UIIcon name="KeyOutlined" />} onClick={() => window.location.href = 'vault.html'}>知识密钥库</Button>);
             if (hasPerm('files:view')) navBtns.push(<Button key="mediawin" className="nav-media-btn" icon={<UIIcon name="VideoCameraOutlined" />} type={mediaClosed ? 'default' : 'primary'}
                 onClick={() => { const next = !mediaClosed; setMediaClosed(next); localStorage.setItem('media_closed', next ? '1' : '0'); }}
                 title={mediaClosed ? '打开媒体展示小窗' : '关闭媒体展示小窗'}>媒体窗</Button>);
