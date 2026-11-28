@@ -25,8 +25,9 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /vault", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultPageHandler))))
 	mux.HandleFunc("GET /vault.html", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultPageHandler))))
 
-	// 概览与审计
+	// 概览、全局搜索与审计
 	mux.HandleFunc("GET /api/vault/summary", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultSummaryHandler))))
+	mux.HandleFunc("GET /api/vault/search", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultWebSearchHandler))))
 	mux.HandleFunc("GET /api/vault/audit", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultAuditHandler))))
 
 	// 服务器资产 CRUD
@@ -52,6 +53,7 @@ func registerVaultRoutes(mux *http.ServeMux) {
 
 	// Agent 访问令牌管理
 	mux.HandleFunc("GET /api/vault/tokens", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListTokensHandler))))
+	mux.HandleFunc("GET /api/vault/tokens/{id}/preview", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultPreviewTokenHandler))))
 	mux.HandleFunc("POST /api/vault/tokens", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultCreateTokenHandler))))
 	mux.HandleFunc("PUT /api/vault/tokens/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpdateTokenHandler))))
 	mux.HandleFunc("POST /api/vault/tokens/{id}/revoke", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultRevokeTokenHandler))))
@@ -155,6 +157,25 @@ func vaultSummaryHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func vaultWebSearchHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	q := r.URL.Query()
+	limit := 20
+	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 {
+		limit = n
+	}
+	items, err := vaultStore.SearchAllForWeb(q.Get("q"), limit)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", items)
+}
+
 func vaultAuditHandler(w http.ResponseWriter, r *http.Request) {
 	recordAccess(r)
 	if !vaultRequireStore(w) {
@@ -165,7 +186,7 @@ func vaultAuditHandler(w http.ResponseWriter, r *http.Request) {
 	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 {
 		limit = n
 	}
-	items, err := vaultStore.ListAccessLogs(q.Get("actor"), q.Get("action"), q.Get("decision"), limit)
+	items, err := vaultStore.ListAccessLogs(q.Get("actor"), q.Get("action"), q.Get("decision"), q.Get("q"), limit)
 	if err != nil {
 		vaultWriteStoreError(w, err)
 		return
@@ -456,6 +477,20 @@ func vaultListTokensHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, "ok", items)
+}
+
+func vaultPreviewTokenHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	preview, err := vaultStore.PreviewTokenAccess(r.PathValue("id"))
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", preview)
 }
 
 func vaultCreateTokenHandler(w http.ResponseWriter, r *http.Request) {

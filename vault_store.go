@@ -1844,6 +1844,191 @@ func (s *VaultStore) Search(tok *VaultToken, query, targetType, tag string, limi
 	return hits, nil
 }
 
+// SearchAllForWeb 为 Web 管理端 Ctrl+K 全局搜索提供跨服务器/记忆/脱敏密钥的联合检索（绝不返回密钥明文）
+func (s *VaultStore) SearchAllForWeb(query string, limit int) ([]VaultSearchHit, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	hits := make([]VaultSearchHit, 0, limit*2)
+
+	servers, err := s.ListServers("", "", q)
+	if err != nil {
+		return nil, err
+	}
+	for _, sv := range servers {
+		score := 10
+		if q != "" && strings.ToLower(sv.Alias) == q {
+			score += 100
+		} else if q != "" && strings.Contains(strings.ToLower(sv.Alias), q) {
+			score += 50
+		} else if q != "" && strings.Contains(strings.ToLower(sv.Name), q) {
+			score += 30
+		}
+		summary := fmt.Sprintf("%s@%s:%d", sv.SSHUser, sv.Host, sv.Port)
+		if sv.ProxyJump != "" {
+			summary += " (via " + sv.ProxyJump + ")"
+		}
+		hits = append(hits, VaultSearchHit{
+			Type:      "server",
+			ID:        sv.ID,
+			Key:       sv.Alias,
+			Title:     sv.Name,
+			Region:    sv.Region,
+			Summary:   summary,
+			Tags:      sv.RoleTags,
+			UpdatedAt: sv.UpdatedAt,
+			Score:     score,
+		})
+	}
+
+	memories, err := s.ListMemories("", "", q, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range memories {
+		score := 10
+		if m.Pinned {
+			score += 15
+		}
+		if q != "" && strings.ToLower(m.Slug) == q {
+			score += 100
+		} else if q != "" && strings.Contains(strings.ToLower(m.Title), q) {
+			score += 45
+		} else if q != "" && strings.Contains(strings.ToLower(m.Summary), q) {
+			score += 25
+		}
+		summary := m.Summary
+		if summary == "" {
+			runes := []rune(strings.TrimSpace(m.Content))
+			if len(runes) > 120 {
+				summary = string(runes[:120]) + "..."
+			} else {
+				summary = string(runes)
+			}
+		}
+		hits = append(hits, VaultSearchHit{
+			Type:      "memory",
+			ID:        m.ID,
+			Key:       m.Slug,
+			Title:     m.Title,
+			Category:  m.Category,
+			Summary:   summary,
+			Tags:      m.Tags,
+			UpdatedAt: m.UpdatedAt,
+			Score:     score,
+		})
+	}
+
+	secrets, err := s.ListSecrets("", "", "", q, false)
+	if err != nil {
+		return nil, err
+	}
+	for i := range secrets {
+		sec := &secrets[i]
+		score := 10
+		if q != "" && strings.ToLower(sec.Name) == q {
+			score += 100
+		} else if q != "" && strings.Contains(strings.ToLower(sec.Name), q) {
+			score += 50
+		} else if q != "" && strings.Contains(strings.ToLower(sec.Title), q) {
+			score += 35
+		}
+		ar := sec.AgentReadable
+		hits = append(hits, VaultSearchHit{
+			Type:          "secret",
+			ID:            sec.ID,
+			Key:           sec.Name,
+			Title:         sec.Title,
+			Category:      sec.SecretType,
+			Env:           sec.Env,
+			Summary:       sec.Description,
+			MaskedPreview: sec.MaskedPreview,
+			AgentReadable: &ar,
+			Tags:          sec.Tags,
+			UpdatedAt:     sec.UpdatedAt,
+			Score:         score,
+		})
+	}
+
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].Score != hits[j].Score {
+			return hits[i].Score > hits[j].Score
+		}
+		return hits[i].UpdatedAt > hits[j].UpdatedAt
+	})
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+	return hits, nil
+}
+
+// VaultTokenPreview 单个 Agent 令牌的实际权限预览（实时按四重闸门推演，绝不返回明文）
+type VaultTokenPreview struct {
+	Token             VaultToken     `json:"token"`
+	Active            bool           `json:"active"`
+	InactiveReason    string         `json:"inactive_reason,omitempty"`
+	Tools             []string       `json:"tools"`
+	CanReadServers    bool           `json:"can_read_servers"`
+	ServersCount      int            `json:"servers_count"`
+	CanReadMemories   bool           `json:"can_read_memories"`
+	MemoriesCount     int            `json:"memories_count"`
+	AccessibleSecrets []VaultSecret  `json:"accessible_secrets"`
+	BlockedByReason   map[string]int `json:"blocked_by_reason"`
+	TotalSecrets      int            `json:"total_secrets"`
+}
+
+// PreviewTokenAccess 实时计算指定令牌可见的 MCP 工具与实际命中的脱敏密钥清单
+func (s *VaultStore) PreviewTokenAccess(tokenID string) (*VaultTokenPreview, error) {
+	tok, err := s.GetTokenByID(tokenID)
+	if err != nil {
+		return nil, err
+	}
+	p := &VaultTokenPreview{
+		Token:             *tok,
+		Active:            true,
+		Tools:             []string{},
+		CanReadServers:    tok.HasScope("server:read"),
+		CanReadMemories:   tok.HasScope("memory:read"),
+		AccessibleSecrets: []VaultSecret{},
+		BlockedByReason:   map[string]int{},
+	}
+	switch {
+	case tok.RevokedAt != "":
+		p.Active = false
+		p.InactiveReason = "令牌已吊销"
+	case !tok.Enabled:
+		p.Active = false
+		p.InactiveReason = "令牌已停用"
+	case tok.Expired:
+		p.Active = false
+		p.InactiveReason = "令牌已过期"
+	}
+
+	for _, td := range buildMCPToolsForToken(tok) {
+		p.Tools = append(p.Tools, td.Name)
+	}
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_servers`).Scan(&p.ServersCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memories`).Scan(&p.MemoriesCount)
+
+	secrets, err := s.ListSecrets("", "", "", "", false)
+	if err != nil {
+		return nil, err
+	}
+	p.TotalSecrets = len(secrets)
+	for i := range secrets {
+		if ok, reason := tok.CheckSecretAccess(&secrets[i]); ok {
+			p.AccessibleSecrets = append(p.AccessibleSecrets, secrets[i])
+		} else {
+			p.BlockedByReason[reason]++
+		}
+	}
+	return p, nil
+}
+
 // ==================== 审计日志与统计 ====================
 
 // RecordAccessLog 写入访问审计日志，并按需同步一份摘要到全站 audit.log
@@ -1886,16 +2071,16 @@ func (s *VaultStore) RecordAccessLog(actorType, actorName, clientIP, action, tar
 	}
 }
 
-// ListAccessLogs 查询最近审计记录
-func (s *VaultStore) ListAccessLogs(actor, action, decision string, limit int) ([]VaultAccessLog, error) {
+// ListAccessLogs 查询最近审计记录（支持按调用方、操作、结果与关键词综合过滤）
+func (s *VaultStore) ListAccessLogs(actor, action, decision, query string, limit int) ([]VaultAccessLog, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	if limit > 200 {
 		limit = 200
 	}
-	where := make([]string, 0, 3)
-	args := make([]interface{}, 0, 4)
+	where := make([]string, 0, 4)
+	args := make([]interface{}, 0, 8)
 	if a := strings.TrimSpace(actor); a != "" {
 		where = append(where, "actor_name LIKE ?")
 		args = append(args, "%"+a+"%")
@@ -1907,6 +2092,11 @@ func (s *VaultStore) ListAccessLogs(actor, action, decision string, limit int) (
 	if dec := strings.TrimSpace(decision); dec != "" {
 		where = append(where, "decision = ?")
 		args = append(args, dec)
+	}
+	if q := strings.TrimSpace(query); q != "" {
+		like := "%" + q + "%"
+		where = append(where, "(actor_name LIKE ? OR action LIKE ? OR target_name LIKE ? OR client_ip LIKE ? OR reason LIKE ?)")
+		args = append(args, like, like, like, like, like)
 	}
 	sqlStr := `SELECT id, created_at, actor_type, actor_name, client_ip, action, target_type, target_name, decision, reason FROM vault_access_logs`
 	if len(where) > 0 {

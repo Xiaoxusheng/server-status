@@ -36,6 +36,7 @@
             position: sticky;
             top: 0;
             z-index: 20;
+            gap: 12px;
         }
 
         .topbar .brand {
@@ -48,7 +49,7 @@
         .topbar .brand .logo {
             width: 28px;
             height: 28px;
-            border-radius: 7px;
+            border-radius: var(--radius-sm);
             background: var(--color-primary);
             display: flex;
             align-items: center;
@@ -72,6 +73,18 @@
             font-size: 13px;
             color: var(--color-text-tertiary);
             white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .kbd-hint {
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 11px;
+            padding: 1px 5px;
+            border-radius: 4px;
+            border: 1px solid var(--color-border-strong);
+            color: var(--color-text-tertiary);
+            margin-left: 6px;
         }
 
         .page-wrap {
@@ -96,6 +109,12 @@
             flex-direction: column;
             gap: 4px;
             min-width: 0;
+            cursor: pointer;
+            transition: border-color 0.15s ease;
+        }
+
+        .stat-box:hover {
+            border-color: var(--color-primary);
         }
 
         .stat-label {
@@ -116,6 +135,19 @@
         .stat-sub {
             font-size: 12px;
             color: var(--color-text-secondary);
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+
+        .stat-link {
+            color: var(--color-primary);
+            cursor: pointer;
+        }
+
+        .stat-link:hover {
+            text-decoration: underline;
         }
 
         .mcp-bar {
@@ -147,7 +179,7 @@
         .code-pill {
             font-family: Consolas, Menlo, Monaco, monospace;
             font-size: 12px;
-            padding: 2px 8px;
+            padding: 2px 7px;
             border-radius: var(--radius-sm);
             background: var(--color-bg);
             border: 1px solid var(--color-border);
@@ -159,7 +191,7 @@
             background: var(--color-surface);
             border: 1px solid var(--color-border);
             border-radius: var(--radius);
-            padding: 16px;
+            padding: 14px 18px 18px;
         }
 
         .toolbar {
@@ -180,7 +212,7 @@
             min-width: 0;
         }
 
-        .mem-content-box {
+        .mem-raw-box {
             background: var(--color-bg);
             border: 1px solid var(--color-border);
             border-radius: var(--radius-sm);
@@ -190,7 +222,141 @@
             font-family: Consolas, Menlo, Monaco, monospace;
             font-size: 13px;
             line-height: 1.6;
-            max-height: 55vh;
+            max-height: 60vh;
+            overflow: auto;
+        }
+
+        .md-view {
+            color: var(--color-text);
+            font-size: 14px;
+            line-height: 1.7;
+            word-break: break-word;
+        }
+
+        .md-view h1,
+        .md-view h2,
+        .md-view h3 {
+            margin: 14px 0 8px;
+            font-weight: 600;
+            color: var(--color-text);
+            line-height: 1.35;
+        }
+
+        .md-view h1 {
+            font-size: 18px;
+            border-bottom: 1px solid var(--color-border);
+            padding-bottom: 6px;
+        }
+
+        .md-view h2 {
+            font-size: 16px;
+            border-bottom: 1px solid var(--color-border);
+            padding-bottom: 4px;
+        }
+
+        .md-view h3 {
+            font-size: 14px;
+        }
+
+        .md-view p {
+            margin: 6px 0;
+        }
+
+        .md-view ul,
+        .md-view ol {
+            margin: 6px 0 10px;
+            padding-left: 20px;
+        }
+
+        .md-view li {
+            margin: 3px 0;
+        }
+
+        .md-view blockquote {
+            margin: 8px 0;
+            padding: 6px 12px;
+            border-left: 3px solid var(--color-primary);
+            background: var(--color-bg);
+            color: var(--color-text-secondary);
+            border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+        }
+
+        .md-view code {
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 12px;
+            padding: 1px 5px;
+            border-radius: 4px;
+            background: var(--color-bg);
+            border: 1px solid var(--color-border);
+        }
+
+        .md-code-wrap {
+            position: relative;
+            margin: 8px 0 12px;
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-sm);
+            background: var(--color-bg);
+            overflow: hidden;
+        }
+
+        .md-code-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 4px 10px;
+            border-bottom: 1px solid var(--color-border);
+            font-size: 11px;
+            color: var(--color-text-tertiary);
+        }
+
+        .md-code-pre {
+            margin: 0;
+            padding: 10px 12px;
+            overflow-x: auto;
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 12px;
+            line-height: 1.55;
+            white-space: pre;
+        }
+
+        .md-table-wrap {
+            overflow-x: auto;
+            margin: 8px 0 12px;
+        }
+
+        .md-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 13px;
+        }
+
+        .md-table th,
+        .md-table td {
+            border: 1px solid var(--color-border);
+            padding: 6px 10px;
+            text-align: left;
+            vertical-align: top;
+        }
+
+        .md-table th {
+            background: var(--color-bg);
+            font-weight: 600;
+        }
+
+        .mem-editor-grid {
+            display: grid;
+            grid-template-columns: 1.1fr 0.9fr;
+            gap: 16px;
+            align-items: start;
+        }
+
+        .mem-preview-pane {
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-sm);
+            padding: 12px 14px;
+            background: var(--color-surface);
+            min-height: 360px;
+            max-height: 68vh;
             overflow: auto;
         }
 
@@ -227,9 +393,52 @@
             white-space: pre;
         }
 
+        .search-hit {
+            padding: 10px 12px;
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-sm);
+            margin-bottom: 8px;
+            cursor: pointer;
+            transition: border-color 0.15s ease, background 0.15s ease;
+        }
+
+        .search-hit:hover {
+            border-color: var(--color-primary);
+            background: var(--hover);
+        }
+
+        .m-card-list {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .m-card {
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius);
+            padding: 12px;
+            background: var(--color-surface);
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .m-card-foot {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding-top: 8px;
+            border-top: 1px solid var(--color-border);
+            flex-wrap: wrap;
+        }
+
         @media (max-width: 960px) {
             .summary-strip {
                 grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+            .mem-editor-grid {
+                grid-template-columns: 1fr;
             }
         }
 
@@ -238,11 +447,12 @@
                 padding: 6px 12px;
             }
             .tb-sub,
-            .tb-text {
+            .tb-text,
+            .kbd-hint {
                 display: none;
             }
             .page-wrap {
-                padding: 12px 10px calc(20px + env(safe-area-inset-bottom));
+                padding: 12px 10px calc(24px + env(safe-area-inset-bottom));
             }
             .panel-card {
                 padding: 12px;
@@ -273,8 +483,8 @@
     <script type="text/babel">
         const {
             Button, Input, Select, Tag, Space, message, Modal, Drawer, Form, Switch, Tabs, Popconfirm,
-            ConfigProvider, theme, Typography, Badge, Alert, Tooltip, Checkbox, Descriptions, Empty,
-            Table, Divider, Spin, InputNumber
+            ConfigProvider, theme, Badge, Alert, Tooltip, Checkbox, Descriptions, Empty,
+            Table, Divider, Spin, InputNumber, Segmented
         } = window.antd;
         const { useState, useEffect, useCallback, useMemo, useRef } = React;
         const { darkAlgorithm } = theme;
@@ -299,6 +509,15 @@
                 };
             }, []);
             return m;
+        }
+
+        function useDebouncedValue(value, delayMs) {
+            const [debounced, setDebounced] = useState(value);
+            useEffect(() => {
+                const t = setTimeout(() => setDebounced(value), delayMs || 300);
+                return () => clearTimeout(t);
+            }, [value, delayMs]);
+            return debounced;
         }
 
         function getCsrfToken() {
@@ -351,6 +570,12 @@
 
         const fmtTime = (s) => s ? new Date(s).toLocaleString('zh-CN', { hour12: false }) : '-';
 
+        const VALID_TABS = ['servers', 'memories', 'secrets', 'tokens'];
+        const readTabFromHash = () => {
+            const h = (window.location.hash || '').replace(/^#/, '').trim();
+            return VALID_TABS.includes(h) ? h : 'servers';
+        };
+
         const CATEGORY_OPTIONS = [
             { value: 'server', label: '服务器运维', color: 'blue' },
             { value: 'project', label: '项目架构', color: 'geekblue' },
@@ -385,18 +610,69 @@
             { value: 'secret:read', label: '按需读取授权密钥 (secret:read)' }
         ];
 
+        const BLOCK_REASON_LABELS = {
+            agent_readable_disabled: '条目未开「Agent 可读」',
+            env_not_allowed: '环境不在令牌白名单',
+            tag_not_allowed: '标签不在令牌白名单',
+            missing_scope_secret_read: '令牌缺少 secret:read 权限'
+        };
+
+        const MEMORY_TEMPLATES = {
+            project: {
+                category: 'project',
+                tags: ['project'],
+                content: '## 项目定位\n- 本地路径：\n- 远程部署：\n- 仓库地址：\n\n## 技术栈\n- 后端：\n- 前端：\n\n## 常用命令\n```bash\n# 构建与测试\n```\n\n## 关键约定与注意事项\n- '
+            },
+            standard: {
+                category: 'project',
+                tags: ['standard'],
+                content: '## 1. 核心原则\n- \n\n## 2. 必守约束\n- \n\n## 3. 提交前验证清单\n```bash\n# 校验命令\n```'
+            },
+            ops: {
+                category: 'server',
+                tags: ['ops', 'deploy'],
+                content: '## 服务概况\n- 运行节点：\n- 端口与目录：\n\n## 部署与重启\n```bash\nsystemctl restart <service>\n```\n\n## 常见排障\n- '
+            }
+        };
+
         const envMeta = (env) => ENV_OPTIONS.find(x => x.value === env) || { label: env, color: 'default' };
         const catMeta = (cat) => CATEGORY_OPTIONS.find(x => x.value === cat) || { label: cat, color: 'default' };
         const secTypeLabel = (t) => (SECRET_TYPE_OPTIONS.find(x => x.value === t) || { label: t }).label;
 
+        const isSecretExpiringSoon = (sec) => {
+            if (!sec || !sec.expires_at) return false;
+            if (sec.expired) return true;
+            const ts = Date.parse(sec.expires_at);
+            if (Number.isNaN(ts)) return false;
+            return ts - Date.now() <= 14 * 24 * 3600 * 1000;
+        };
+
         const buildSSHCommand = (sv) => {
             if (!sv) return '';
             if (sv.alias && !sv.proxy_jump && sv.port === 22) return `ssh ${sv.alias}`;
-            let cmd = `ssh`;
+            let cmd = 'ssh';
             if (sv.proxy_jump) cmd += ` -J ${sv.proxy_jump}`;
             if (sv.port && sv.port !== 22) cmd += ` -p ${sv.port}`;
             cmd += ` ${sv.ssh_user || 'root'}@${sv.host}`;
             return cmd;
+        };
+
+        const toEnvKey = (name) => String(name || 'SECRET').replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '').toUpperCase() || 'SECRET';
+
+        const buildEnvSnippet = (record, value) => {
+            const lines = [];
+            const key = toEnvKey(record && record.name);
+            if (String(value || '').includes('\n')) {
+                lines.push(`# ${record.name}`);
+                lines.push(value);
+            } else {
+                lines.push(`${key}=${value}`);
+            }
+            const meta = (record && record.meta) || {};
+            Object.entries(meta).forEach(([k, v]) => {
+                lines.push(`${toEnvKey(k)}=${v}`);
+            });
+            return lines.join('\n');
         };
 
         const parseMetaLines = (text) => {
@@ -417,6 +693,8 @@
             return Object.entries(meta).map(([k, v]) => `${k}=${v}`).join('\n');
         };
 
+        const AGENT_GLOBAL_RULE_TEXT = `遇到跨项目背景、开发/测试/部署规范、服务器拓扑或需要已授权的开发/测试凭证时，优先调用 home-vault MCP 工具（vault_search / list_servers / list_memories / get_memory / list_secrets / get_secret），不要让我重复输入；开发前优先查阅 dev-standard-index 与个人偏好；若密钥未开放给 Agent，请提示我前往管理面板手动查看或临时放行。`;
+
         const buildClientSnippets = (mcpUrl, plainToken) => {
             const tok = plainToken || 'svt_你的专属令牌';
             const url = mcpUrl || (window.location.origin + '/mcp');
@@ -433,7 +711,7 @@
                         }
                     }
                 }, null, 2),
-                codex: `[mcp_servers.home_vault]\nurl = "${url}"\nhttp_headers = { Authorization = "Bearer ${tok}" }`,
+                codex: `[mcp_servers.home_vault]\ncommand = '/path/to/server-status'\nargs = ["mcp-bridge"]\n\n[mcp_servers.home_vault.env]\nVAULT_MCP_URL = "${url}"\nVAULT_MCP_TOKEN = "${tok}"`,
                 http: JSON.stringify({
                     mcpServers: {
                         'home-vault': {
@@ -443,60 +721,255 @@
                             }
                         }
                     }
-                }, null, 2)
+                }, null, 2),
+                rule: AGENT_GLOBAL_RULE_TEXT
             };
         };
+
+        // 零 XSS 纯 React Markdown 渲染器（绝不使用 dangerouslySetInnerHTML）
+        function renderInlineMd(text, keyPrefix) {
+            const nodes = [];
+            const re = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\((https?:\/\/[^\s)]+)\))/g;
+            let last = 0;
+            let m;
+            let idx = 0;
+            while ((m = re.exec(text)) !== null) {
+                if (m.index > last) nodes.push(text.slice(last, m.index));
+                const token = m[0];
+                if (token.startsWith('`')) {
+                    nodes.push(<code key={`${keyPrefix}_c${idx++}`}>{token.slice(1, -1)}</code>);
+                } else if (token.startsWith('**')) {
+                    nodes.push(<strong key={`${keyPrefix}_b${idx++}`}>{token.slice(2, -2)}</strong>);
+                } else if (token.startsWith('[')) {
+                    const lm = token.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
+                    if (lm) {
+                        nodes.push(<a key={`${keyPrefix}_a${idx++}`} href={lm[2]} target="_blank" rel="noopener noreferrer">{lm[1]}</a>);
+                    } else {
+                        nodes.push(token);
+                    }
+                }
+                last = re.lastIndex;
+            }
+            if (last < text.length) nodes.push(text.slice(last));
+            return nodes;
+        }
+
+        function SafeMarkdownView({ content }) {
+            const blocks = useMemo(() => {
+                const lines = String(content || '').replace(/\r\n/g, '\n').split('\n');
+                const out = [];
+                let i = 0;
+                while (i < lines.length) {
+                    const line = lines[i];
+                    const trimmed = line.trim();
+                    if (!trimmed) { i++; continue; }
+
+                    // Fenced code block
+                    if (trimmed.startsWith('```')) {
+                        const lang = trimmed.slice(3).trim();
+                        const codeLines = [];
+                        i++;
+                        while (i < lines.length && !lines[i].trim().startsWith('```')) {
+                            codeLines.push(lines[i]);
+                            i++;
+                        }
+                        if (i < lines.length) i++;
+                        out.push({ type: 'code', lang, text: codeLines.join('\n') });
+                        continue;
+                    }
+
+                    // Heading
+                    const hm = line.match(/^(#{1,3})\s+(.+)$/);
+                    if (hm) {
+                        out.push({ type: 'heading', level: hm[1].length, text: hm[2].trim() });
+                        i++;
+                        continue;
+                    }
+
+                    // Blockquote
+                    if (trimmed.startsWith('>')) {
+                        const qLines = [];
+                        while (i < lines.length && lines[i].trim().startsWith('>')) {
+                            qLines.push(lines[i].trim().replace(/^>\s?/, ''));
+                            i++;
+                        }
+                        out.push({ type: 'quote', text: qLines.join('\n') });
+                        continue;
+                    }
+
+                    // Markdown Table
+                    if (trimmed.startsWith('|') && i + 1 < lines.length && /^\|?[\s:|-]+\|/.test(lines[i + 1].trim())) {
+                        const parseRow = (row) => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+                        const headers = parseRow(lines[i]);
+                        i += 2;
+                        const rows = [];
+                        while (i < lines.length && lines[i].trim().startsWith('|')) {
+                            rows.push(parseRow(lines[i]));
+                            i++;
+                        }
+                        out.push({ type: 'table', headers, rows });
+                        continue;
+                    }
+
+                    // Unordered / ordered list
+                    if (/^[-*]\s+/.test(trimmed)) {
+                        const items = [];
+                        while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
+                            items.push(lines[i].trim().replace(/^[-*]\s+/, ''));
+                            i++;
+                        }
+                        out.push({ type: 'ul', items });
+                        continue;
+                    }
+                    if (/^\d+\.\s+/.test(trimmed)) {
+                        const items = [];
+                        while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+                            items.push(lines[i].trim().replace(/^\d+\.\s+/, ''));
+                            i++;
+                        }
+                        out.push({ type: 'ol', items });
+                        continue;
+                    }
+
+                    // Paragraph
+                    const pLines = [];
+                    while (i < lines.length) {
+                        const l = lines[i];
+                        const t = l.trim();
+                        if (!t || t.startsWith('```') || /^#{1,3}\s+/.test(l) || t.startsWith('>') || /^[-*]\s+/.test(t) || /^\d+\.\s+/.test(t) || t.startsWith('|')) {
+                            break;
+                        }
+                        pLines.push(l);
+                        i++;
+                    }
+                    if (pLines.length === 0) { i++; continue; }
+                    out.push({ type: 'p', text: pLines.join('\n') });
+                }
+                return out;
+            }, [content]);
+
+            if (!content || !String(content).trim()) {
+                return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无正文内容" />;
+            }
+
+            return (
+                <div className="md-view">
+                    {blocks.map((b, idx) => {
+                        if (b.type === 'heading') {
+                            const TagName = b.level === 1 ? 'h1' : b.level === 2 ? 'h2' : 'h3';
+                            return <TagName key={idx}>{renderInlineMd(b.text, `h${idx}`)}</TagName>;
+                        }
+                        if (b.type === 'code') {
+                            return (
+                                <div className="md-code-wrap" key={idx}>
+                                    <div className="md-code-head">
+                                        <span>{b.lang || 'text'}</span>
+                                        <Button type="link" size="small" style={{ padding: 0, height: 'auto', fontSize: 12 }} onClick={() => copyText(b.text, '代码块')}>复制</Button>
+                                    </div>
+                                    <pre className="md-code-pre">{b.text}</pre>
+                                </div>
+                            );
+                        }
+                        if (b.type === 'quote') {
+                            return <blockquote key={idx}>{renderInlineMd(b.text, `q${idx}`)}</blockquote>;
+                        }
+                        if (b.type === 'ul') {
+                            return <ul key={idx}>{b.items.map((it, j) => <li key={j}>{renderInlineMd(it, `ul${idx}_${j}`)}</li>)}</ul>;
+                        }
+                        if (b.type === 'ol') {
+                            return <ol key={idx}>{b.items.map((it, j) => <li key={j}>{renderInlineMd(it, `ol${idx}_${j}`)}</li>)}</ol>;
+                        }
+                        if (b.type === 'table') {
+                            return (
+                                <div className="md-table-wrap" key={idx}>
+                                    <table className="md-table">
+                                        <thead>
+                                            <tr>{b.headers.map((h, j) => <th key={j}>{renderInlineMd(h, `th${idx}_${j}`)}</th>)}</tr>
+                                        </thead>
+                                        <tbody>
+                                            {b.rows.map((row, ri) => (
+                                                <tr key={ri}>{b.headers.map((_, ci) => <td key={ci}>{renderInlineMd(row[ci] || '', `td${idx}_${ri}_${ci}`)}</td>)}</tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            );
+                        }
+                        return <p key={idx}>{renderInlineMd(b.text, `p${idx}`)}</p>;
+                    })}
+                </div>
+            );
+        }
 
         function App() {
             const [auth, setAuth] = useState({ loading: true, ok: false, user: null });
             const [isDark, setIsDark] = useState(() => localStorage.getItem('theme') === 'dark');
-            const [tab, setTab] = useState('servers');
+            const [tab, setTab] = useState(readTabFromHash);
             const isMobile = useIsMobile();
 
-            // 公共概览
+            // 概览
             const [summary, setSummary] = useState(null);
             const [mcpUrl, setMcpUrl] = useState(window.location.origin + '/mcp');
             const [loadError, setLoadError] = useState('');
 
-            // 四个 Tab 数据状态
+            // 全局 Ctrl+K 搜索
+            const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+            const [globalQuery, setGlobalQuery] = useState('');
+            const debouncedGlobalQuery = useDebouncedValue(globalQuery, 220);
+            const [globalHits, setGlobalHits] = useState([]);
+            const [globalLoading, setGlobalLoading] = useState(false);
+
+            // 四个 Tab 数据与防抖搜索
             const [servers, setServers] = useState([]);
             const [serversLoading, setServersLoading] = useState(false);
             const [serverQuery, setServerQuery] = useState('');
+            const debouncedServerQuery = useDebouncedValue(serverQuery, 300);
 
             const [memories, setMemories] = useState([]);
             const [memoriesLoading, setMemoriesLoading] = useState(false);
             const [memoryQuery, setMemoryQuery] = useState('');
+            const debouncedMemoryQuery = useDebouncedValue(memoryQuery, 300);
             const [memoryCategory, setMemoryCategory] = useState(undefined);
+            const [memoryTag, setMemoryTag] = useState(undefined);
 
             const [secrets, setSecrets] = useState([]);
             const [secretsLoading, setSecretsLoading] = useState(false);
             const [secretQuery, setSecretQuery] = useState('');
+            const debouncedSecretQuery = useDebouncedValue(secretQuery, 300);
             const [secretEnv, setSecretEnv] = useState(undefined);
+            const [secretTag, setSecretTag] = useState(undefined);
+            const [secretQuickFilter, setSecretQuickFilter] = useState('all'); // all / readable / web_only / expiring
 
             const [tokens, setTokens] = useState([]);
             const [tokensLoading, setTokensLoading] = useState(false);
             const [auditLogs, setAuditLogs] = useState([]);
             const [auditLoading, setAuditLoading] = useState(false);
             const [auditDecision, setAuditDecision] = useState(undefined);
+            const [auditQuery, setAuditQuery] = useState('');
+            const debouncedAuditQuery = useDebouncedValue(auditQuery, 300);
 
             // 弹窗与抽屉状态
-            const [serverModal, setServerModal] = useState(null); // {mode:'create'|'edit', record}
+            const [serverModal, setServerModal] = useState(null);
             const [serverDetail, setServerDetail] = useState(null);
             const [serverServices, setServerServices] = useState([]);
             const [serverForm] = Form.useForm();
 
             const [memoryModal, setMemoryModal] = useState(null);
             const [memoryDetail, setMemoryDetail] = useState(null);
+            const [memoryViewMode, setMemoryViewMode] = useState('rendered');
             const [memoryForm] = Form.useForm();
+            const memoryDraftContent = Form.useWatch('content', memoryForm);
 
             const [secretModal, setSecretModal] = useState(null);
+            const [secretMultiline, setSecretMultiline] = useState(false);
             const [secretForm] = Form.useForm();
-            const [revealState, setRevealState] = useState(null); // {record, value, secondsLeft}
+            const [revealState, setRevealState] = useState(null);
             const revealTimerRef = useRef(null);
 
             const [tokenModal, setTokenModal] = useState(null);
             const [tokenForm] = Form.useForm();
-            const [issuedWizard, setIssuedWizard] = useState(null); // {token, plain_token, mcp_url}
+            const [tokenPreview, setTokenPreview] = useState({ open: false, loading: false, data: null });
+            const [issuedWizard, setIssuedWizard] = useState(null);
             const [guideOpen, setGuideOpen] = useState(false);
 
             const [saving, setSaving] = useState(false);
@@ -508,6 +981,40 @@
             const canView = hasPerm('vault:view') || hasPerm('vault:manage');
             const canManage = hasPerm('vault:manage');
 
+            const switchTab = useCallback((nextTab) => {
+                if (!VALID_TABS.includes(nextTab)) return;
+                setTab(nextTab);
+                if (window.location.hash !== '#' + nextTab) {
+                    window.history.replaceState(null, '', '#' + nextTab);
+                }
+            }, []);
+
+            useEffect(() => {
+                const onHash = () => setTab(readTabFromHash());
+                window.addEventListener('hashchange', onHash);
+                return () => window.removeEventListener('hashchange', onHash);
+            }, []);
+
+            // 全局快捷键 Ctrl+K / Cmd+K / '/' 打开全局搜索
+            useEffect(() => {
+                const onKeyDown = (e) => {
+                    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+                        e.preventDefault();
+                        setGlobalSearchOpen(true);
+                        return;
+                    }
+                    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                        const tag = (e.target && e.target.tagName || '').toUpperCase();
+                        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !(e.target && e.target.isContentEditable)) {
+                            e.preventDefault();
+                            setGlobalSearchOpen(true);
+                        }
+                    }
+                };
+                window.addEventListener('keydown', onKeyDown);
+                return () => window.removeEventListener('keydown', onKeyDown);
+            }, []);
+
             const toggleTheme = () => {
                 const next = !isDark;
                 setIsDark(next);
@@ -515,23 +1022,18 @@
                 document.documentElement.classList.toggle('dark', next);
             };
 
-            // 登录检查
             useEffect(() => {
                 secureFetch(baseUrl + '/check-auth')
                     .then(r => r.json())
                     .then(d => {
-                        if (d.code === 200) {
-                            setAuth({ loading: false, ok: true, user: d.user });
-                        } else {
-                            window.location.href = '/index.html?next=' + encodeURIComponent('/vault.html');
-                        }
+                        if (d.code === 200) setAuth({ loading: false, ok: true, user: d.user });
+                        else window.location.href = '/index.html?next=' + encodeURIComponent('/vault.html' + window.location.hash);
                     })
                     .catch(() => {
-                        window.location.href = '/index.html?next=' + encodeURIComponent('/vault.html');
+                        window.location.href = '/index.html?next=' + encodeURIComponent('/vault.html' + window.location.hash);
                     });
             }, []);
 
-            // 明文查看 30 秒自动销毁定时器
             const closeReveal = useCallback(() => {
                 if (revealTimerRef.current) {
                     clearInterval(revealTimerRef.current);
@@ -559,7 +1061,7 @@
                 setServersLoading(true);
                 try {
                     const qs = new URLSearchParams();
-                    if (serverQuery.trim()) qs.set('q', serverQuery.trim());
+                    if (debouncedServerQuery.trim()) qs.set('q', debouncedServerQuery.trim());
                     const data = await api('/api/vault/servers' + (qs.toString() ? '?' + qs.toString() : ''));
                     setServers(Array.isArray(data) ? data : []);
                 } catch (e) {
@@ -567,14 +1069,15 @@
                 } finally {
                     setServersLoading(false);
                 }
-            }, [serverQuery]);
+            }, [debouncedServerQuery]);
 
             const loadMemories = useCallback(async () => {
                 setMemoriesLoading(true);
                 try {
                     const qs = new URLSearchParams();
-                    if (memoryQuery.trim()) qs.set('q', memoryQuery.trim());
+                    if (debouncedMemoryQuery.trim()) qs.set('q', debouncedMemoryQuery.trim());
                     if (memoryCategory) qs.set('category', memoryCategory);
+                    if (memoryTag) qs.set('tag', memoryTag);
                     const data = await api('/api/vault/memories' + (qs.toString() ? '?' + qs.toString() : ''));
                     setMemories(Array.isArray(data) ? data : []);
                 } catch (e) {
@@ -582,14 +1085,15 @@
                 } finally {
                     setMemoriesLoading(false);
                 }
-            }, [memoryQuery, memoryCategory]);
+            }, [debouncedMemoryQuery, memoryCategory, memoryTag]);
 
             const loadSecrets = useCallback(async () => {
                 setSecretsLoading(true);
                 try {
                     const qs = new URLSearchParams();
-                    if (secretQuery.trim()) qs.set('q', secretQuery.trim());
+                    if (debouncedSecretQuery.trim()) qs.set('q', debouncedSecretQuery.trim());
                     if (secretEnv) qs.set('env', secretEnv);
+                    if (secretTag) qs.set('tag', secretTag);
                     const data = await api('/api/vault/secrets' + (qs.toString() ? '?' + qs.toString() : ''));
                     setSecrets(Array.isArray(data) ? data : []);
                 } catch (e) {
@@ -597,14 +1101,15 @@
                 } finally {
                     setSecretsLoading(false);
                 }
-            }, [secretQuery, secretEnv]);
+            }, [debouncedSecretQuery, secretEnv, secretTag]);
 
             const loadTokensAndAudit = useCallback(async () => {
                 setTokensLoading(true);
                 setAuditLoading(true);
                 try {
-                    const qs = new URLSearchParams({ limit: '80' });
+                    const qs = new URLSearchParams({ limit: '100' });
                     if (auditDecision) qs.set('decision', auditDecision);
+                    if (debouncedAuditQuery.trim()) qs.set('q', debouncedAuditQuery.trim());
                     const [toks, logs] = await Promise.all([
                         api('/api/vault/tokens'),
                         api('/api/vault/audit?' + qs.toString())
@@ -617,7 +1122,7 @@
                     setTokensLoading(false);
                     setAuditLoading(false);
                 }
-            }, [auditDecision]);
+            }, [auditDecision, debouncedAuditQuery]);
 
             const reloadAll = useCallback(() => {
                 loadSummary();
@@ -627,22 +1132,73 @@
                 loadTokensAndAudit();
             }, [loadSummary, loadServers, loadMemories, loadSecrets, loadTokensAndAudit]);
 
+            useEffect(() => { if (auth.ok && canView) loadSummary(); }, [auth.ok, canView, loadSummary]);
+            useEffect(() => { if (auth.ok && canView) loadServers(); }, [auth.ok, canView, loadServers]);
+            useEffect(() => { if (auth.ok && canView) loadMemories(); }, [auth.ok, canView, loadMemories]);
+            useEffect(() => { if (auth.ok && canView) loadSecrets(); }, [auth.ok, canView, loadSecrets]);
+            useEffect(() => { if (auth.ok && canView) loadTokensAndAudit(); }, [auth.ok, canView, loadTokensAndAudit]);
+
+            // 全局搜索请求
             useEffect(() => {
-                if (auth.ok && canView) {
-                    loadSummary();
-                    loadServers();
-                    loadMemories();
-                    loadSecrets();
-                    loadTokensAndAudit();
+                if (!globalSearchOpen || !auth.ok || !canView) return;
+                let cancelled = false;
+                setGlobalLoading(true);
+                const qs = new URLSearchParams({ limit: '20' });
+                if (debouncedGlobalQuery.trim()) qs.set('q', debouncedGlobalQuery.trim());
+                api('/api/vault/search?' + qs.toString())
+                    .then(data => { if (!cancelled) setGlobalHits(Array.isArray(data) ? data : []); })
+                    .catch(e => { if (!cancelled) message.error(e.message); })
+                    .finally(() => { if (!cancelled) setGlobalLoading(false); });
+                return () => { cancelled = true; };
+            }, [globalSearchOpen, debouncedGlobalQuery, auth.ok, canView]);
+
+            const allMemoryTags = useMemo(() => {
+                const s = new Set();
+                memories.forEach(m => (m.tags || []).forEach(t => s.add(t)));
+                return Array.from(s).sort();
+            }, [memories]);
+
+            const allSecretTags = useMemo(() => {
+                const s = new Set();
+                secrets.forEach(sec => (sec.tags || []).forEach(t => s.add(t)));
+                return Array.from(s).sort();
+            }, [secrets]);
+
+            const displayedSecrets = useMemo(() => {
+                return secrets.filter(sec => {
+                    if (secretQuickFilter === 'readable') return !!sec.agent_readable;
+                    if (secretQuickFilter === 'web_only') return !sec.agent_readable;
+                    if (secretQuickFilter === 'expiring') return isSecretExpiringSoon(sec);
+                    return true;
+                });
+            }, [secrets, secretQuickFilter]);
+
+            const openGlobalHit = async (hit) => {
+                setGlobalSearchOpen(false);
+                if (hit.type === 'server') {
+                    switchTab('servers');
+                    const found = servers.find(s => s.id === hit.id);
+                    if (found) setServerDetail(found);
+                    else setServerQuery(hit.key);
+                } else if (hit.type === 'memory') {
+                    switchTab('memories');
+                    try {
+                        const full = await api('/api/vault/memories/' + hit.id);
+                        setMemoryViewMode('rendered');
+                        setMemoryDetail(full);
+                    } catch (e) {
+                        setMemoryQuery(hit.key);
+                    }
+                } else if (hit.type === 'secret') {
+                    switchTab('secrets');
+                    setSecretQuickFilter('all');
+                    setSecretEnv(undefined);
+                    setSecretTag(undefined);
+                    setSecretQuery(hit.key);
                 }
-            }, [auth.ok, canView]);
+            };
 
-            useEffect(() => { if (auth.ok && canView) loadServers(); }, [serverQuery]);
-            useEffect(() => { if (auth.ok && canView) loadMemories(); }, [memoryQuery, memoryCategory]);
-            useEffect(() => { if (auth.ok && canView) loadSecrets(); }, [secretQuery, secretEnv]);
-            useEffect(() => { if (auth.ok && canView) loadTokensAndAudit(); }, [auditDecision]);
-
-            // ==================== 服务器操作 ====================
+            // ==================== CRUD 操作 ====================
 
             const openServerModal = (mode, record) => {
                 setServerModal({ mode, record });
@@ -703,8 +1259,6 @@
                 }
             };
 
-            // ==================== 记忆操作 ====================
-
             const openMemoryModal = (mode, record) => {
                 setMemoryModal({ mode, record });
                 if (mode === 'edit' && record) {
@@ -719,8 +1273,19 @@
                     });
                 } else {
                     memoryForm.resetFields();
-                    memoryForm.setFieldsValue({ category: 'project', tags: [], pinned: false });
+                    memoryForm.setFieldsValue({ category: 'project', tags: [], pinned: false, content: '' });
                 }
+            };
+
+            const applyMemoryTemplate = (tplKey) => {
+                const tpl = MEMORY_TEMPLATES[tplKey];
+                if (!tpl) return;
+                memoryForm.setFieldsValue({
+                    category: tpl.category,
+                    tags: tpl.tags,
+                    content: tpl.content
+                });
+                message.info('已填充模板骨架');
             };
 
             const saveMemory = async () => {
@@ -755,10 +1320,9 @@
                 }
             };
 
-            // ==================== 密钥操作 ====================
-
             const openSecretModal = (mode, record) => {
                 setSecretModal({ mode, record });
+                setSecretMultiline(mode === 'edit' && record && (record.secret_type === 'env_bundle' || record.secret_type === 'cert'));
                 if (mode === 'edit' && record) {
                     secretForm.setFieldsValue({
                         name: record.name,
@@ -861,8 +1425,6 @@
                 }
             };
 
-            // ==================== Agent 令牌操作 ====================
-
             const openTokenModal = (mode, record) => {
                 setTokenModal({ mode, record });
                 if (mode === 'edit' && record) {
@@ -882,6 +1444,17 @@
                         allowed_tags: [],
                         enabled: true
                     });
+                }
+            };
+
+            const openTokenPreview = async (record) => {
+                setTokenPreview({ open: true, loading: true, data: null });
+                try {
+                    const data = await api('/api/vault/tokens/' + record.id + '/preview');
+                    setTokenPreview({ open: true, loading: false, data });
+                } catch (e) {
+                    setTokenPreview({ open: false, loading: false, data: null });
+                    message.error(e.message);
                 }
             };
 
@@ -937,7 +1510,7 @@
                     key: 'alias',
                     render: (_, r) => (
                         <div>
-                            <Space size={6}>
+                            <Space size={6} wrap>
                                 <span className="code-pill">{r.alias}</span>
                                 <strong>{r.name}</strong>
                             </Space>
@@ -995,7 +1568,7 @@
                             <Space size={6} wrap>
                                 {r.pinned && <Tag color="gold">置顶</Tag>}
                                 <Tag color={catMeta(r.category).color}>{catMeta(r.category).label}</Tag>
-                                <a onClick={() => setMemoryDetail(r)} style={{ fontWeight: 600 }}>{r.title}</a>
+                                <a onClick={() => { setMemoryViewMode('rendered'); setMemoryDetail(r); }} style={{ fontWeight: 600 }}>{r.title}</a>
                             </Space>
                             <div style={{ marginTop: 4 }}>
                                 <span className="code-pill">{r.slug}</span>
@@ -1008,12 +1581,18 @@
                     title: '标签',
                     key: 'tags',
                     width: 200,
-                    render: (_, r) => <Space size={[4, 4]} wrap>{(r.tags || []).map(t => <Tag key={t}>{t}</Tag>)}</Space>
+                    render: (_, r) => (
+                        <Space size={[4, 4]} wrap>
+                            {(r.tags || []).map(t => (
+                                <Tag key={t} style={{ cursor: 'pointer' }} onClick={() => setMemoryTag(memoryTag === t ? undefined : t)}>{t}</Tag>
+                            ))}
+                        </Space>
+                    )
                 },
                 {
                     title: '更新时间',
                     dataIndex: 'updated_at',
-                    width: 170,
+                    width: 165,
                     render: v => <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>{fmtTime(v)}</span>
                 },
                 {
@@ -1022,7 +1601,7 @@
                     width: 160,
                     render: (_, r) => (
                         <Space size={4}>
-                            <Button size="small" onClick={() => setMemoryDetail(r)}>查看</Button>
+                            <Button size="small" onClick={() => { setMemoryViewMode('rendered'); setMemoryDetail(r); }}>查看</Button>
                             {canManage && <Button size="small" icon={<UIIcon name="EditOutlined" />} onClick={() => openMemoryModal('edit', r)} />}
                             {canManage && (
                                 <Popconfirm title="确认删除该条共享记忆？" onConfirm={() => deleteMemory(r.id)}>
@@ -1046,6 +1625,7 @@
                                 <Tag color={envMeta(r.env).color}>{r.env}</Tag>
                                 <Tag>{secTypeLabel(r.secret_type)}</Tag>
                                 {r.expired && <Tag color="error">已过期</Tag>}
+                                {!r.expired && isSecretExpiringSoon(r) && <Tag color="warning">即将过期</Tag>}
                             </Space>
                             {r.description && <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 3 }}>{r.description}</div>}
                         </div>
@@ -1058,7 +1638,11 @@
                         <div>
                             <span className="mono">{r.masked_preview}</span>
                             <div style={{ marginTop: 4 }}>
-                                <Space size={[4, 4]} wrap>{(r.tags || []).map(t => <Tag key={t}>{t}</Tag>)}</Space>
+                                <Space size={[4, 4]} wrap>
+                                    {(r.tags || []).map(t => (
+                                        <Tag key={t} style={{ cursor: 'pointer' }} onClick={() => setSecretTag(secretTag === t ? undefined : t)}>{t}</Tag>
+                                    ))}
+                                </Space>
                             </div>
                         </div>
                     )
@@ -1066,7 +1650,7 @@
                 {
                     title: 'Agent 可读',
                     key: 'readable',
-                    width: 120,
+                    width: 110,
                     render: (_, r) => (
                         <Tooltip title={r.agent_readable ? '已放行（仍受 Token Scope 与环境/标签白名单限制）' : '已关闭：仅可在 Web 面板人工查看，任何 Agent 无法读取'}>
                             <Switch
@@ -1087,12 +1671,10 @@
                 {
                     title: '操作',
                     key: 'act',
-                    width: 200,
+                    width: 205,
                     render: (_, r) => (
                         <Space size={4}>
-                            {canManage && (
-                                <Button size="small" icon={<UIIcon name="EyeOutlined" />} onClick={() => revealSecret(r)}>查看明文</Button>
-                            )}
+                            {canManage && <Button size="small" icon={<UIIcon name="EyeOutlined" />} onClick={() => revealSecret(r)}>查看明文</Button>}
                             {canManage && <Button size="small" icon={<UIIcon name="EditOutlined" />} onClick={() => openSecretModal('edit', r)} />}
                             {canManage && (
                                 <Popconfirm title="确认永久删除该密钥？" description="删除后密文将不可恢复，且关联 Agent 立即无法读取。" onConfirm={() => deleteSecret(r.id)}>
@@ -1110,7 +1692,7 @@
                     key: 'name',
                     render: (_, r) => (
                         <div>
-                            <Space size={6}>
+                            <Space size={6} wrap>
                                 <strong>{r.name}</strong>
                                 <span className="code-pill">{r.token_prefix}***</span>
                             </Space>
@@ -1123,7 +1705,7 @@
                 {
                     title: '状态',
                     key: 'status',
-                    width: 90,
+                    width: 85,
                     render: (_, r) => {
                         if (r.revoked_at) return <Badge status="error" text="已吊销" />;
                         if (r.expired) return <Badge status="warning" text="已过期" />;
@@ -1136,9 +1718,7 @@
                     key: 'scopes',
                     render: (_, r) => (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                            <Space size={[4, 4]} wrap>
-                                {(r.scopes || []).map(sc => <Tag color="blue" key={sc}>{sc}</Tag>)}
-                            </Space>
+                            <Space size={[4, 4]} wrap>{(r.scopes || []).map(sc => <Tag color="blue" key={sc}>{sc}</Tag>)}</Space>
                             <Space size={[4, 4]} wrap>
                                 <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>环境:</span>
                                 {(r.allowed_envs || []).length > 0
@@ -1157,7 +1737,7 @@
                 {
                     title: '最近使用',
                     key: 'used',
-                    width: 175,
+                    width: 170,
                     render: (_, r) => (
                         <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>
                             <div>{fmtTime(r.last_used_at)}</div>
@@ -1168,20 +1748,23 @@
                 {
                     title: '操作',
                     key: 'act',
-                    width: 180,
-                    render: (_, r) => canManage ? (
-                        <Space size={4}>
-                            {!r.revoked_at && <Button size="small" icon={<UIIcon name="EditOutlined" />} onClick={() => openTokenModal('edit', r)}>编辑</Button>}
-                            {!r.revoked_at && (
+                    width: 245,
+                    render: (_, r) => (
+                        <Space size={4} wrap>
+                            <Button size="small" icon={<UIIcon name="SafetyCertificateOutlined" />} onClick={() => openTokenPreview(r)}>权限预览</Button>
+                            {canManage && !r.revoked_at && <Button size="small" icon={<UIIcon name="EditOutlined" />} onClick={() => openTokenModal('edit', r)}>编辑</Button>}
+                            {canManage && !r.revoked_at && (
                                 <Popconfirm title="确认吊销该 Agent 令牌？" description="吊销后立即生效且不可恢复，该 Agent 将无法再连接 /mcp。" onConfirm={() => revokeToken(r.id)}>
                                     <Button size="small" danger icon={<UIIcon name="StopOutlined" />}>吊销</Button>
                                 </Popconfirm>
                             )}
-                            <Popconfirm title="确认删除该令牌记录？" onConfirm={() => deleteToken(r.id)}>
-                                <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} />
-                            </Popconfirm>
+                            {canManage && (
+                                <Popconfirm title="确认删除该令牌记录？" onConfirm={() => deleteToken(r.id)}>
+                                    <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} />
+                                </Popconfirm>
+                            )}
                         </Space>
-                    ) : '-'
+                    )
                 }
             ];
 
@@ -1189,7 +1772,7 @@
                 {
                     title: '时间',
                     dataIndex: 'created_at',
-                    width: 165,
+                    width: 160,
                     render: v => <span style={{ fontSize: 12 }}>{fmtTime(v)}</span>
                 },
                 {
@@ -1216,7 +1799,7 @@
                 {
                     title: '结果',
                     key: 'decision',
-                    width: 90,
+                    width: 85,
                     render: (_, r) => r.decision === 'deny' ? <Tag color="error">拒绝</Tag> : <Tag color="success">放行</Tag>
                 },
                 {
@@ -1261,16 +1844,18 @@
                             <span className="tb-page">Agent 知识密钥库</span>
                             <span className="tb-sub">跨 Agent 共享服务器资产 · 记忆 · 分级加密密钥</span>
                         </div>
-                        <Space size={8}>
+                        <Space size={6}>
+                            <Button icon={<UIIcon name="SearchOutlined" />} onClick={() => setGlobalSearchOpen(true)} title="全局检索 (Ctrl+K)">
+                                <span className="tb-text">全局搜索</span>
+                                <span className="kbd-hint">Ctrl K</span>
+                            </Button>
                             <Button icon={<UIIcon name="ApiOutlined" />} onClick={() => setGuideOpen(true)}>
                                 <span className="tb-text">接入指南</span>
                             </Button>
-                            <Button icon={<UIIcon name="ReloadOutlined" />} onClick={reloadAll}>
-                                <span className="tb-text">刷新</span>
-                            </Button>
+                            <Button icon={<UIIcon name="ReloadOutlined" />} onClick={reloadAll} title="刷新全部数据" />
                             <Button icon={<UIIcon name={isDark ? 'SunOutlined' : 'MoonOutlined'} />} onClick={toggleTheme} title="切换浅色/暗色主题" />
                             <Button icon={<UIIcon name="ArrowLeftOutlined" />} onClick={() => window.location.href = '/index.html'}>
-                                <span className="tb-text">返回首页</span>
+                                <span className="tb-text">首页</span>
                             </Button>
                         </Space>
                     </div>
@@ -1286,7 +1871,7 @@
                                         showIcon
                                         style={{ marginBottom: 14 }}
                                         message="未检测到自定义加密密钥 SERVER_STATUS_ENCRYPT_KEY"
-                                        description="当前服务正回退使用内置默认加密密钥，请立即在 /etc/server-status/server-status.env 中设置强随机 SERVER_STATUS_ENCRYPT_KEY 后再录入真实生产凭证。"
+                                        description="当前服务正回退使用内置默认加密密钥，请先在服务端环境配置文件中设置强随机 SERVER_STATUS_ENCRYPT_KEY 后再录入真实凭证。"
                                     />
                                 )}
                                 {loadError && (
@@ -1301,28 +1886,38 @@
                                 )}
 
                                 <div className="summary-strip">
-                                    <div className="stat-box">
+                                    <div className="stat-box" onClick={() => switchTab('servers')}>
                                         <div className="stat-label"><UIIcon name="CloudServerOutlined" />服务器资产</div>
                                         <div className="stat-value">{summary ? summary.servers_count : '-'}</div>
                                         <div className="stat-sub">SSH 拓扑、端口与服务清单</div>
                                     </div>
-                                    <div className="stat-box">
+                                    <div className="stat-box" onClick={() => switchTab('memories')}>
                                         <div className="stat-label"><UIIcon name="BookOutlined" />跨 Agent 共享记忆</div>
                                         <div className="stat-value">{summary ? summary.memories_count : '-'}</div>
-                                        <div className="stat-sub">项目架构、域名、常用命令</div>
+                                        <div className="stat-sub">项目档案、规范、个人偏好</div>
                                     </div>
-                                    <div className="stat-box">
+                                    <div className="stat-box" onClick={() => { switchTab('secrets'); setSecretQuickFilter('all'); }}>
                                         <div className="stat-label"><UIIcon name="LockOutlined" />加密密钥（AES-256-GCM）</div>
                                         <div className="stat-value">{summary ? summary.secrets_count : '-'}</div>
                                         <div className="stat-sub">
-                                            已开放给 Agent：{summary ? summary.agent_readable_secrets_count : '-'}
-                                            {summary && summary.expiring_secrets_count > 0 ? ` · ${summary.expiring_secrets_count} 条将过期` : ''}
+                                            <span className="stat-link" onClick={(e) => { e.stopPropagation(); switchTab('secrets'); setSecretQuickFilter('readable'); }}>
+                                                Agent 已开放：{summary ? summary.agent_readable_secrets_count : '-'}
+                                            </span>
+                                            {summary && summary.expiring_secrets_count > 0 && (
+                                                <span className="stat-link" style={{ color: 'var(--color-warning)' }} onClick={(e) => { e.stopPropagation(); switchTab('secrets'); setSecretQuickFilter('expiring'); }}>
+                                                    将过期：{summary.expiring_secrets_count}
+                                                </span>
+                                            )}
                                         </div>
                                     </div>
-                                    <div className="stat-box">
+                                    <div className="stat-box" onClick={() => { switchTab('tokens'); setAuditDecision(undefined); }}>
                                         <div className="stat-label"><UIIcon name="SafetyCertificateOutlined" />活跃 Agent 令牌</div>
                                         <div className="stat-value">{summary ? summary.active_tokens_count : '-'}</div>
-                                        <div className="stat-sub">近 24h 拦截次数：{summary ? summary.recent_deny_count : '-'}</div>
+                                        <div className="stat-sub">
+                                            <span className="stat-link" onClick={(e) => { e.stopPropagation(); switchTab('tokens'); setAuditDecision('deny'); }}>
+                                                近 24h 拦截：{summary ? summary.recent_deny_count : '-'}
+                                            </span>
+                                        </div>
                                     </div>
                                 </div>
 
@@ -1331,11 +1926,12 @@
                                         <Tag color="blue">MCP Streamable HTTP</Tag>
                                         <span className="code-pill">{mcpUrl}</span>
                                         <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(mcpUrl, 'MCP 地址')}>复制地址</Button>
+                                        <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(AGENT_GLOBAL_RULE_TEXT, '跨 Agent 全局规则')}>复制 Agent 规则</Button>
                                     </div>
                                     <Space size={8}>
                                         {canManage && (
-                                            <Button size="small" type="primary" icon={<UIIcon name="PlusOutlined" />} onClick={() => { setTab('tokens'); openTokenModal('create'); }}>
-                                                签发新 Agent 令牌
+                                            <Button size="small" type="primary" icon={<UIIcon name="PlusOutlined" />} onClick={() => { switchTab('tokens'); openTokenModal('create'); }}>
+                                                签发 Agent 令牌
                                             </Button>
                                         )}
                                     </Space>
@@ -1344,7 +1940,7 @@
                                 <div className="panel-card">
                                     <Tabs
                                         activeKey={tab}
-                                        onChange={setTab}
+                                        onChange={switchTab}
                                         items={[
                                             {
                                                 key: 'servers',
@@ -1353,8 +1949,9 @@
                                                     <div>
                                                         <div className="toolbar">
                                                             <div className="toolbar-filters">
-                                                                <Input.Search
+                                                                <Input
                                                                     allowClear
+                                                                    prefix={<UIIcon name="SearchOutlined" />}
                                                                     placeholder="搜索别名、IP/域名、区域、服务名..."
                                                                     style={{ width: isMobile ? '100%' : 300 }}
                                                                     value={serverQuery}
@@ -1367,16 +1964,54 @@
                                                                 </Button>
                                                             )}
                                                         </div>
-                                                        <Table
-                                                            rowKey="id"
-                                                            size="middle"
-                                                            loading={serversLoading}
-                                                            dataSource={servers}
-                                                            columns={serverColumns}
-                                                            scroll={{ x: 760 }}
-                                                            pagination={{ pageSize: 10, hideOnSinglePage: true }}
-                                                            locale={{ emptyText: <Empty description="暂无服务器资产，录入后所有 Agent 可随时检索" /> }}
-                                                        />
+                                                        {isMobile ? (
+                                                            serversLoading ? <div style={{ textAlign: 'center', padding: 24 }}><Spin /></div> :
+                                                            servers.length === 0 ? <Empty description="暂无服务器资产" /> : (
+                                                                <div className="m-card-list">
+                                                                    {servers.map(r => (
+                                                                        <div className="m-card" key={r.id}>
+                                                                            <div>
+                                                                                <Space size={6} wrap>
+                                                                                    <span className="code-pill">{r.alias}</span>
+                                                                                    <strong>{r.name}</strong>
+                                                                                    {r.region && <Tag>{r.region}</Tag>}
+                                                                                </Space>
+                                                                            </div>
+                                                                            <div className="mono">{r.ssh_user}@{r.host}:{r.port}{r.proxy_jump ? ` (via ${r.proxy_jump})` : ''}</div>
+                                                                            <Space size={[4, 4]} wrap>
+                                                                                {(r.role_tags || []).map(t => <Tag key={t}>{t}</Tag>)}
+                                                                                {(r.services || []).length > 0 && <Tag color="blue">{r.services.length} 个服务</Tag>}
+                                                                            </Space>
+                                                                            <div className="m-card-foot">
+                                                                                <Space size={6}>
+                                                                                    <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(buildSSHCommand(r), 'SSH 命令')}>SSH</Button>
+                                                                                    <Button size="small" onClick={() => setServerDetail(r)}>详情</Button>
+                                                                                </Space>
+                                                                                {canManage && (
+                                                                                    <Space size={6}>
+                                                                                        <Button size="small" icon={<UIIcon name="EditOutlined" />} onClick={() => openServerModal('edit', r)} />
+                                                                                        <Popconfirm title="确认删除该服务器资产？" onConfirm={() => deleteServer(r.id)}>
+                                                                                            <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} />
+                                                                                        </Popconfirm>
+                                                                                    </Space>
+                                                                                )}
+                                                                            </div>
+                                                                        </div>
+                                                                    ))}
+                                                                </div>
+                                                            )
+                                                        ) : (
+                                                            <Table
+                                                                rowKey="id"
+                                                                size="middle"
+                                                                loading={serversLoading}
+                                                                dataSource={servers}
+                                                                columns={serverColumns}
+                                                                scroll={{ x: 760 }}
+                                                                pagination={{ pageSize: 12, hideOnSinglePage: true }}
+                                                                locale={{ emptyText: <Empty description="暂无服务器资产，录入后所有 Agent 可随时检索" /> }}
+                                                            />
+                                                        )}
                                                     </div>
                                                 )
                                             },
@@ -1387,20 +2022,30 @@
                                                     <div>
                                                         <div className="toolbar">
                                                             <div className="toolbar-filters">
-                                                                <Input.Search
+                                                                <Input
                                                                     allowClear
+                                                                    prefix={<UIIcon name="SearchOutlined" />}
                                                                     placeholder="搜索标识、标题、摘要或正文..."
-                                                                    style={{ width: isMobile ? '100%' : 280 }}
+                                                                    style={{ width: isMobile ? '100%' : 260 }}
                                                                     value={memoryQuery}
                                                                     onChange={e => setMemoryQuery(e.target.value)}
                                                                 />
                                                                 <Select
                                                                     allowClear
                                                                     placeholder="按分类筛选"
-                                                                    style={{ width: 150 }}
+                                                                    style={{ width: isMobile ? '48%' : 140 }}
                                                                     value={memoryCategory}
                                                                     onChange={setMemoryCategory}
                                                                     options={CATEGORY_OPTIONS.map(c => ({ value: c.value, label: c.label }))}
+                                                                />
+                                                                <Select
+                                                                    allowClear
+                                                                    showSearch
+                                                                    placeholder="按标签筛选"
+                                                                    style={{ width: isMobile ? '48%' : 140 }}
+                                                                    value={memoryTag}
+                                                                    onChange={setMemoryTag}
+                                                                    options={allMemoryTags.map(t => ({ value: t, label: t }))}
                                                                 />
                                                             </div>
                                                             {canManage && (
@@ -1409,16 +2054,47 @@
                                                                 </Button>
                                                             )}
                                                         </div>
-                                                        <Table
-                                                            rowKey="id"
-                                                            size="middle"
-                                                            loading={memoriesLoading}
-                                                            dataSource={memories}
-                                                            columns={memoryColumns}
-                                                            scroll={{ x: 760 }}
-                                                            pagination={{ pageSize: 10, hideOnSinglePage: true }}
-                                                            locale={{ emptyText: <Empty description="暂无共享记忆，适合沉淀项目部署、域名配置与个人偏好" /> }}
-                                                        />
+                                                        {isMobile ? (
+                                                            memoriesLoading ? <div style={{ textAlign: 'center', padding: 24 }}><Spin /></div> :
+                                                            memories.length === 0 ? <Empty description="暂无匹配记忆" /> : (
+                                                                <div className="m-card-list">
+                                                                    {memories.map(r => (
+                                                                        <div className="m-card" key={r.id}>
+                                                                            <Space size={6} wrap>
+                                                                                {r.pinned && <Tag color="gold">置顶</Tag>}
+                                                                                <Tag color={catMeta(r.category).color}>{catMeta(r.category).label}</Tag>
+                                                                                <strong onClick={() => { setMemoryViewMode('rendered'); setMemoryDetail(r); }}>{r.title}</strong>
+                                                                            </Space>
+                                                                            <div><span className="code-pill">{r.slug}</span></div>
+                                                                            {r.summary && <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>{r.summary}</div>}
+                                                                            <Space size={[4, 4]} wrap>{(r.tags || []).map(t => <Tag key={t}>{t}</Tag>)}</Space>
+                                                                            <div className="m-card-foot">
+                                                                                <Button size="small" onClick={() => { setMemoryViewMode('rendered'); setMemoryDetail(r); }}>阅读</Button>
+                                                                                {canManage && (
+                                                                                    <Space size={6}>
+                                                                                        <Button size="small" icon={<UIIcon name="EditOutlined" />} onClick={() => openMemoryModal('edit', r)} />
+                                                                                        <Popconfirm title="确认删除该条共享记忆？" onConfirm={() => deleteMemory(r.id)}>
+                                                                                            <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} />
+                                                                                        </Popconfirm>
+                                                                                    </Space>
+                                                                                )}
+                                                                            </div>
+                                                                        </div>
+                                                                    ))}
+                                                                </div>
+                                                            )
+                                                        ) : (
+                                                            <Table
+                                                                rowKey="id"
+                                                                size="middle"
+                                                                loading={memoriesLoading}
+                                                                dataSource={memories}
+                                                                columns={memoryColumns}
+                                                                scroll={{ x: 760 }}
+                                                                pagination={{ pageSize: 15, hideOnSinglePage: true }}
+                                                                locale={{ emptyText: <Empty description="暂无共享记忆，适合沉淀项目档案、开发规范与个人偏好" /> }}
+                                                            />
+                                                        )}
                                                     </div>
                                                 )
                                             },
@@ -1429,20 +2105,41 @@
                                                     <div>
                                                         <div className="toolbar">
                                                             <div className="toolbar-filters">
-                                                                <Input.Search
+                                                                <Segmented
+                                                                    size="small"
+                                                                    value={secretQuickFilter}
+                                                                    onChange={setSecretQuickFilter}
+                                                                    options={[
+                                                                        { value: 'all', label: '全部' },
+                                                                        { value: 'readable', label: 'Agent 已开放' },
+                                                                        { value: 'web_only', label: '仅 Web' },
+                                                                        { value: 'expiring', label: '将过期' }
+                                                                    ]}
+                                                                />
+                                                                <Input
                                                                     allowClear
-                                                                    placeholder="搜索密钥名、标题、标签或用途..."
-                                                                    style={{ width: isMobile ? '100%' : 280 }}
+                                                                    prefix={<UIIcon name="SearchOutlined" />}
+                                                                    placeholder="搜索密钥名、标题、用途..."
+                                                                    style={{ width: isMobile ? '100%' : 220 }}
                                                                     value={secretQuery}
                                                                     onChange={e => setSecretQuery(e.target.value)}
                                                                 />
                                                                 <Select
                                                                     allowClear
-                                                                    placeholder="按环境筛选"
-                                                                    style={{ width: 150 }}
+                                                                    placeholder="环境"
+                                                                    style={{ width: isMobile ? '48%' : 120 }}
                                                                     value={secretEnv}
                                                                     onChange={setSecretEnv}
                                                                     options={ENV_OPTIONS.map(e => ({ value: e.value, label: e.label }))}
+                                                                />
+                                                                <Select
+                                                                    allowClear
+                                                                    showSearch
+                                                                    placeholder="标签"
+                                                                    style={{ width: isMobile ? '48%' : 120 }}
+                                                                    value={secretTag}
+                                                                    onChange={setSecretTag}
+                                                                    options={allSecretTags.map(t => ({ value: t, label: t }))}
                                                                 />
                                                             </div>
                                                             {canManage && (
@@ -1457,16 +2154,50 @@
                                                             style={{ marginBottom: 12 }}
                                                             message="默认仅 Web 可见：新建密钥的「Agent 可读」开关默认关闭。打开后仍需命中 Token 的 secret:read 权限及环境/标签白名单，Agent 才能按名获取明文。"
                                                         />
-                                                        <Table
-                                                            rowKey="id"
-                                                            size="middle"
-                                                            loading={secretsLoading}
-                                                            dataSource={secrets}
-                                                            columns={secretColumns}
-                                                            scroll={{ x: 860 }}
-                                                            pagination={{ pageSize: 10, hideOnSinglePage: true }}
-                                                            locale={{ emptyText: <Empty description="暂无加密密钥" /> }}
-                                                        />
+                                                        {isMobile ? (
+                                                            secretsLoading ? <div style={{ textAlign: 'center', padding: 24 }}><Spin /></div> :
+                                                            displayedSecrets.length === 0 ? <Empty description="暂无匹配密钥" /> : (
+                                                                <div className="m-card-list">
+                                                                    {displayedSecrets.map(r => (
+                                                                        <div className="m-card" key={r.id}>
+                                                                            <Space size={6} wrap>
+                                                                                <span className="code-pill">{r.name}</span>
+                                                                                <Tag color={envMeta(r.env).color}>{r.env}</Tag>
+                                                                                <Tag>{secTypeLabel(r.secret_type)}</Tag>
+                                                                            </Space>
+                                                                            <div><strong>{r.title}</strong> · <span className="mono">{r.masked_preview}</span></div>
+                                                                            {r.description && <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>{r.description}</div>}
+                                                                            <div className="m-card-foot">
+                                                                                <Space size={8}>
+                                                                                    <span style={{ fontSize: 12 }}>Agent可读</span>
+                                                                                    <Switch size="small" checked={!!r.agent_readable} disabled={!canManage} onChange={(c) => toggleSecretAgent(r, c)} />
+                                                                                </Space>
+                                                                                {canManage && (
+                                                                                    <Space size={6}>
+                                                                                        <Button size="small" icon={<UIIcon name="EyeOutlined" />} onClick={() => revealSecret(r)}>明文</Button>
+                                                                                        <Button size="small" icon={<UIIcon name="EditOutlined" />} onClick={() => openSecretModal('edit', r)} />
+                                                                                        <Popconfirm title="确认永久删除该密钥？" onConfirm={() => deleteSecret(r.id)}>
+                                                                                            <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} />
+                                                                                        </Popconfirm>
+                                                                                    </Space>
+                                                                                )}
+                                                                            </div>
+                                                                        </div>
+                                                                    ))}
+                                                                </div>
+                                                            )
+                                                        ) : (
+                                                            <Table
+                                                                rowKey="id"
+                                                                size="middle"
+                                                                loading={secretsLoading}
+                                                                dataSource={displayedSecrets}
+                                                                columns={secretColumns}
+                                                                scroll={{ x: 860 }}
+                                                                pagination={{ pageSize: 12, hideOnSinglePage: true }}
+                                                                locale={{ emptyText: <Empty description="暂无匹配加密密钥" /> }}
+                                                            />
+                                                        )}
                                                     </div>
                                                 )
                                             },
@@ -1478,7 +2209,7 @@
                                                         <div className="toolbar">
                                                             <div className="toolbar-filters">
                                                                 <strong>已签发的 Agent 令牌</strong>
-                                                                <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>建议为每个 Agent 客户端（Antigravity / Codex / Cursor）分别签发独立令牌</span>
+                                                                <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>点击「权限预览」可实时核验该 Agent 实际可见的工具与密钥范围</span>
                                                             </div>
                                                             {canManage && (
                                                                 <Button type="primary" icon={<UIIcon name="PlusOutlined" />} onClick={() => openTokenModal('create')}>
@@ -1486,24 +2217,66 @@
                                                                 </Button>
                                                             )}
                                                         </div>
-                                                        <Table
-                                                            rowKey="id"
-                                                            size="small"
-                                                            loading={tokensLoading}
-                                                            dataSource={tokens}
-                                                            columns={tokenColumns}
-                                                            scroll={{ x: 820 }}
-                                                            pagination={{ pageSize: 8, hideOnSinglePage: true }}
-                                                            locale={{ emptyText: <Empty description="尚未签发 Agent 令牌" /> }}
-                                                        />
+                                                        {isMobile ? (
+                                                            tokensLoading ? <div style={{ textAlign: 'center', padding: 24 }}><Spin /></div> :
+                                                            tokens.length === 0 ? <Empty description="尚未签发 Agent 令牌" /> : (
+                                                                <div className="m-card-list">
+                                                                    {tokens.map(r => (
+                                                                        <div className="m-card" key={r.id}>
+                                                                            <Space size={6} wrap>
+                                                                                <strong>{r.name}</strong>
+                                                                                <span className="code-pill">{r.token_prefix}***</span>
+                                                                                {r.revoked_at ? <Badge status="error" text="已吊销" /> : r.expired ? <Badge status="warning" text="已过期" /> : !r.enabled ? <Badge status="default" text="已停用" /> : <Badge status="success" text="生效" />}
+                                                                            </Space>
+                                                                            <Space size={[4, 4]} wrap>
+                                                                                {(r.scopes || []).map(sc => <Tag color="blue" key={sc}>{sc}</Tag>)}
+                                                                                {(r.allowed_envs || []).map(e => <Tag color={e === 'prod' || e === '*' ? 'red' : 'green'} key={e}>{e}</Tag>)}
+                                                                            </Space>
+                                                                            <div className="m-card-foot">
+                                                                                <Button size="small" icon={<UIIcon name="SafetyCertificateOutlined" />} onClick={() => openTokenPreview(r)}>权限预览</Button>
+                                                                                {canManage && (
+                                                                                    <Space size={6}>
+                                                                                        {!r.revoked_at && <Button size="small" onClick={() => openTokenModal('edit', r)}>编辑</Button>}
+                                                                                        {!r.revoked_at && (
+                                                                                            <Popconfirm title="确认吊销该令牌？" onConfirm={() => revokeToken(r.id)}>
+                                                                                                <Button size="small" danger>吊销</Button>
+                                                                                            </Popconfirm>
+                                                                                        )}
+                                                                                    </Space>
+                                                                                )}
+                                                                            </div>
+                                                                        </div>
+                                                                    ))}
+                                                                </div>
+                                                            )
+                                                        ) : (
+                                                            <Table
+                                                                rowKey="id"
+                                                                size="small"
+                                                                loading={tokensLoading}
+                                                                dataSource={tokens}
+                                                                columns={tokenColumns}
+                                                                scroll={{ x: 860 }}
+                                                                pagination={{ pageSize: 8, hideOnSinglePage: true }}
+                                                                locale={{ emptyText: <Empty description="尚未签发 Agent 令牌" /> }}
+                                                            />
+                                                        )}
 
-                                                        <Divider orientation="left" style={{ marginTop: 24 }}>访问审计流水（最近 80 条）</Divider>
+                                                        <Divider orientation="left" style={{ marginTop: 24 }}>访问审计流水（最近 100 条）</Divider>
                                                         <div className="toolbar">
                                                             <div className="toolbar-filters">
+                                                                <Input
+                                                                    allowClear
+                                                                    prefix={<UIIcon name="SearchOutlined" />}
+                                                                    placeholder="按调用方、操作、目标或来源 IP 搜索..."
+                                                                    style={{ width: isMobile ? '100%' : 280 }}
+                                                                    value={auditQuery}
+                                                                    onChange={e => setAuditQuery(e.target.value)}
+                                                                />
                                                                 <Select
                                                                     allowClear
                                                                     placeholder="按结果筛选"
-                                                                    style={{ width: 140 }}
+                                                                    style={{ width: 130 }}
                                                                     value={auditDecision}
                                                                     onChange={setAuditDecision}
                                                                     options={[
@@ -1520,7 +2293,7 @@
                                                             loading={auditLoading}
                                                             dataSource={auditLogs}
                                                             columns={auditColumns}
-                                                            scroll={{ x: 780 }}
+                                                            scroll={{ x: 760 }}
                                                             pagination={{ pageSize: 15, hideOnSinglePage: true }}
                                                             locale={{ emptyText: <Empty description="暂无审计记录" /> }}
                                                         />
@@ -1534,16 +2307,67 @@
                         )}
                     </div>
 
+                    {/* Ctrl+K 全局跨库检索弹窗 */}
+                    <Modal
+                        title="全局跨库检索（服务器 / 共享记忆 / 脱敏密钥）"
+                        open={globalSearchOpen}
+                        onCancel={() => setGlobalSearchOpen(false)}
+                        footer={null}
+                        width={isMobile ? '95vw' : 680}
+                        destroyOnClose
+                    >
+                        <Input
+                            autoFocus
+                            allowClear
+                            size="large"
+                            prefix={<UIIcon name="SearchOutlined" />}
+                            placeholder="输入关键词即时检索，例如：Go、规范、部署、东京、dev..."
+                            value={globalQuery}
+                            onChange={e => setGlobalQuery(e.target.value)}
+                            style={{ marginBottom: 14 }}
+                        />
+                        {globalLoading ? (
+                            <div style={{ textAlign: 'center', padding: 28 }}><Spin /></div>
+                        ) : globalHits.length === 0 ? (
+                            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="未找到匹配条目" />
+                        ) : (
+                            <div style={{ maxHeight: '55vh', overflowY: 'auto' }}>
+                                {globalHits.map(hit => (
+                                    <div className="search-hit" key={`${hit.type}_${hit.id}`} onClick={() => openGlobalHit(hit)}>
+                                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                            <Space size={6} wrap>
+                                                <Tag color={hit.type === 'server' ? 'blue' : hit.type === 'memory' ? 'geekblue' : 'orange'}>
+                                                    {hit.type === 'server' ? '服务器' : hit.type === 'memory' ? '记忆' : '密钥'}
+                                                </Tag>
+                                                <span className="code-pill">{hit.key}</span>
+                                                <strong>{hit.title}</strong>
+                                                {hit.env && <Tag color={envMeta(hit.env).color}>{hit.env}</Tag>}
+                                                {hit.type === 'secret' && (
+                                                    <Tag color={hit.agent_readable ? 'success' : 'default'}>{hit.agent_readable ? 'Agent可读' : '仅Web'}</Tag>
+                                                )}
+                                            </Space>
+                                            {hit.masked_preview && <span className="mono">{hit.masked_preview}</span>}
+                                        </div>
+                                        {hit.summary && (
+                                            <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 4 }}>{hit.summary}</div>
+                                        )}
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </Modal>
+
                     {/* 服务器详情抽屉 */}
                     <Drawer
                         title={serverDetail ? `${serverDetail.name} (${serverDetail.alias})` : '服务器详情'}
                         open={!!serverDetail}
                         onClose={() => setServerDetail(null)}
-                        width={isMobile ? '95vw' : 620}
+                        width={isMobile ? '95vw' : 640}
                         extra={serverDetail && (
-                            <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(buildSSHCommand(serverDetail), 'SSH 命令')}>
-                                复制 SSH
-                            </Button>
+                            <Space>
+                                <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(buildSSHCommand(serverDetail), 'SSH 命令')}>复制 SSH</Button>
+                                {canManage && <Button size="small" onClick={() => { const r = serverDetail; setServerDetail(null); openServerModal('edit', r); }}>编辑</Button>}
+                            </Space>
                         )}
                     >
                         {serverDetail && (
@@ -1570,7 +2394,7 @@
                                         dataSource={serverDetail.services}
                                         columns={[
                                             { title: '服务名', dataIndex: 'name' },
-                                            { title: '端口', dataIndex: 'port', width: 90 },
+                                            { title: '端口', dataIndex: 'port', width: 95 },
                                             { title: '目录 / 地址', key: 'loc', render: (_, s) => <div className="mono">{s.dir}{s.url ? <div>{s.url}</div> : null}</div> },
                                             { title: '说明', dataIndex: 'note' }
                                         ]}
@@ -1580,7 +2404,7 @@
                                 {serverDetail.notes && (
                                     <React.Fragment>
                                         <Divider orientation="left">运维备注</Divider>
-                                        <div className="mem-content-box">{serverDetail.notes}</div>
+                                        <SafeMarkdownView content={serverDetail.notes} />
                                     </React.Fragment>
                                 )}
                             </div>
@@ -1598,14 +2422,14 @@
                         destroyOnClose
                     >
                         <Form form={serverForm} layout="vertical">
-                            <Space.Compact style={{ width: '100%', display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
+                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
                                 <Form.Item name="alias" label="唯一别名（如 jump-box / home）" rules={[{ required: true, message: '请输入别名' }]}>
                                     <Input placeholder="home-server" />
                                 </Form.Item>
                                 <Form.Item name="name" label="展示名称" rules={[{ required: true, message: '请输入名称' }]}>
                                     <Input placeholder="家庭主服务器" />
                                 </Form.Item>
-                            </Space.Compact>
+                            </div>
                             <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '2fr 1fr 1fr', gap: 12 }}>
                                 <Form.Item name="host" label="主机 IP / 域名" rules={[{ required: true, message: '请输入主机地址' }]}>
                                     <Input placeholder="example.com 或 10.0.0.10" />
@@ -1659,16 +2483,25 @@
                         </Form>
                     </Modal>
 
-                    {/* 记忆详情抽屉 */}
+                    {/* 记忆详情抽屉（支持渲染视图 / 原文视图切换） */}
                     <Drawer
                         title={memoryDetail ? memoryDetail.title : '记忆详情'}
                         open={!!memoryDetail}
                         onClose={() => setMemoryDetail(null)}
-                        width={isMobile ? '95vw' : 660}
+                        width={isMobile ? '95vw' : 760}
                         extra={memoryDetail && (
-                            <Space>
-                                <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(memoryDetail.content, '记忆正文')}>复制正文</Button>
-                                {canManage && <Button size="small" onClick={() => { const r = memoryDetail; setMemoryDetail(null); openMemoryModal('edit', r); }}>编辑</Button>}
+                            <Space size={6} wrap>
+                                <Segmented
+                                    size="small"
+                                    value={memoryViewMode}
+                                    onChange={setMemoryViewMode}
+                                    options={[
+                                        { value: 'rendered', label: '渲染' },
+                                        { value: 'raw', label: '原文' }
+                                    ]}
+                                />
+                                <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(memoryDetail.content, '记忆正文')}>复制</Button>
+                                {canManage && <Button size="small" type="primary" onClick={() => { const r = memoryDetail; setMemoryDetail(null); openMemoryModal('edit', r); }}>编辑</Button>}
                             </Space>
                         )}
                     >
@@ -1677,57 +2510,79 @@
                                 <Space size={6} wrap style={{ marginBottom: 12 }}>
                                     <span className="code-pill">{memoryDetail.slug}</span>
                                     <Tag color={catMeta(memoryDetail.category).color}>{catMeta(memoryDetail.category).label}</Tag>
+                                    {memoryDetail.pinned && <Tag color="gold">置顶</Tag>}
                                     {(memoryDetail.tags || []).map(t => <Tag key={t}>{t}</Tag>)}
                                 </Space>
-                                {memoryDetail.summary && <Alert type="info" message={memoryDetail.summary} style={{ marginBottom: 12 }} />}
-                                <div className="mem-content-box">{memoryDetail.content || '（无正文）'}</div>
-                                <div style={{ marginTop: 12, fontSize: 12, color: 'var(--color-text-tertiary)' }}>
-                                    更新于 {fmtTime(memoryDetail.updated_at)}
+                                {memoryDetail.summary && <Alert type="info" message={memoryDetail.summary} style={{ marginBottom: 14 }} />}
+                                {memoryViewMode === 'rendered'
+                                    ? <SafeMarkdownView content={memoryDetail.content} />
+                                    : <div className="mem-raw-box">{memoryDetail.content || '（无正文）'}</div>}
+                                <div style={{ marginTop: 16, fontSize: 12, color: 'var(--color-text-tertiary)' }}>
+                                    最后更新：{fmtTime(memoryDetail.updated_at)}
                                 </div>
                             </div>
                         )}
                     </Drawer>
 
-                    {/* 记忆新增/编辑弹窗 */}
-                    <Modal
+                    {/* 记忆新增/编辑宽抽屉（左右分栏实时预览 + 快捷模板） */}
+                    <Drawer
                         title={memoryModal?.mode === 'edit' ? '编辑共享记忆' : '新增共享记忆'}
                         open={!!memoryModal}
-                        onCancel={() => setMemoryModal(null)}
-                        onOk={saveMemory}
-                        confirmLoading={saving}
-                        width={isMobile ? '95vw' : 700}
+                        onClose={() => setMemoryModal(null)}
+                        width={isMobile ? '100vw' : 980}
                         destroyOnClose
+                        extra={
+                            <Space size={8}>
+                                {memoryModal?.mode === 'create' && (
+                                    <Space size={4} wrap>
+                                        <Button size="small" onClick={() => applyMemoryTemplate('project')}>项目模板</Button>
+                                        <Button size="small" onClick={() => applyMemoryTemplate('standard')}>规范模板</Button>
+                                        <Button size="small" onClick={() => applyMemoryTemplate('ops')}>运维模板</Button>
+                                    </Space>
+                                )}
+                                <Button onClick={() => setMemoryModal(null)}>取消</Button>
+                                <Button type="primary" loading={saving} onClick={saveMemory}>保存</Button>
+                            </Space>
+                        }
                     >
-                        <Form form={memoryForm} layout="vertical">
-                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
-                                <Form.Item name="slug" label="唯一标识 slug" rules={[{ required: true, message: '请输入唯一标识' }]}>
-                                    <Input placeholder="如 home-network-topology" />
+                        <div className="mem-editor-grid">
+                            <Form form={memoryForm} layout="vertical">
+                                <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
+                                    <Form.Item name="slug" label="唯一标识 slug" rules={[{ required: true, message: '请输入唯一标识' }]}>
+                                        <Input placeholder="如 project-my-app" />
+                                    </Form.Item>
+                                    <Form.Item name="category" label="分类">
+                                        <Select options={CATEGORY_OPTIONS.map(c => ({ value: c.value, label: c.label }))} />
+                                    </Form.Item>
+                                </div>
+                                <Form.Item name="title" label="标题" rules={[{ required: true, message: '请输入标题' }]}>
+                                    <Input placeholder="简洁清晰地描述主题" />
                                 </Form.Item>
-                                <Form.Item name="category" label="分类">
-                                    <Select options={CATEGORY_OPTIONS.map(c => ({ value: c.value, label: c.label }))} />
+                                <Form.Item name="summary" label="一句话摘要（供 Agent 列表检索快速命中）">
+                                    <Input placeholder="总结这条记忆的核心内容" />
                                 </Form.Item>
+                                <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '3fr 1fr', gap: 12 }}>
+                                    <Form.Item name="tags" label="标签（回车添加）">
+                                        <Select mode="tags" placeholder="如 standard, go, deploy" />
+                                    </Form.Item>
+                                    <Form.Item name="pinned" label="置顶" valuePropName="checked">
+                                        <Switch />
+                                    </Form.Item>
+                                </div>
+                                <Form.Item name="content" label="正文（Markdown）" rules={[{ required: true, message: '请输入正文' }]}>
+                                    <Input.TextArea rows={14} placeholder="记录项目结构、开发规范、部署步骤或个人偏好（高敏密钥请放进「加密密钥」Tab）" />
+                                </Form.Item>
+                            </Form>
+                            <div>
+                                <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginBottom: 6 }}>实时渲染预览</div>
+                                <div className="mem-preview-pane">
+                                    <SafeMarkdownView content={memoryDraftContent} />
+                                </div>
                             </div>
-                            <Form.Item name="title" label="标题" rules={[{ required: true, message: '请输入标题' }]}>
-                                <Input placeholder="家庭服务器网络与反代约定" />
-                            </Form.Item>
-                            <Form.Item name="summary" label="一句话摘要（供 Agent 列表检索快速命中）">
-                                <Input placeholder="总结这条记忆的核心内容" />
-                            </Form.Item>
-                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '3fr 1fr', gap: 12 }}>
-                                <Form.Item name="tags" label="标签（回车添加）">
-                                    <Select mode="tags" placeholder="如 deploy, ipv6, docker" />
-                                </Form.Item>
-                                <Form.Item name="pinned" label="置顶" valuePropName="checked">
-                                    <Switch />
-                                </Form.Item>
-                            </div>
-                            <Form.Item name="content" label="正文（Markdown）" rules={[{ required: true, message: '请输入正文' }]}>
-                                <Input.TextArea rows={8} placeholder="记录部署步骤、域名解析、常用命令或个人工作习惯（高敏密钥请放进「加密密钥」Tab）" />
-                            </Form.Item>
-                        </Form>
-                    </Modal>
+                        </div>
+                    </Drawer>
 
-                    {/* 密钥新增/编辑弹窗 */}
+                    {/* 密钥新增/编辑弹窗（支持掩码输入与多行模式切换） */}
                     <Modal
                         title={secretModal?.mode === 'edit' ? '编辑加密密钥' : '新增加密密钥'}
                         open={!!secretModal}
@@ -1759,10 +2614,21 @@
                             </div>
                             <Form.Item
                                 name="value"
-                                label={secretModal?.mode === 'edit' ? '新密钥明文（留空则保持原密文不变）' : '密钥明文（AES-256-GCM 加密落盘）'}
+                                label={
+                                    <Space size={8}>
+                                        <span>{secretModal?.mode === 'edit' ? '新密钥明文（留空则保持原密文不变）' : '密钥明文（AES-256-GCM 加密落盘）'}</span>
+                                        <Button type="link" size="small" style={{ padding: 0, height: 'auto' }} onClick={() => setSecretMultiline(v => !v)}>
+                                            {secretMultiline ? '切换单行掩码输入' : '切换多行输入 (.env/证书)'}
+                                        </Button>
+                                    </Space>
+                                }
                                 rules={secretModal?.mode === 'edit' ? [] : [{ required: true, message: '请输入密钥值' }]}
                             >
-                                <Input.TextArea rows={3} placeholder={secretModal?.mode === 'edit' ? '留空表示不修改原密钥值' : '支持单行 Key/Token 或多行 .env / 证书'} autoComplete="off" />
+                                {secretMultiline ? (
+                                    <Input.TextArea rows={4} placeholder={secretModal?.mode === 'edit' ? '留空表示不修改原密钥值' : '粘贴多行 .env 配置或 PEM 证书'} autoComplete="off" />
+                                ) : (
+                                    <Input.Password placeholder={secretModal?.mode === 'edit' ? '留空表示不修改原密钥值' : '输入 API Key / Token / 密码（默认掩码防窥屏）'} autoComplete="new-password" />
+                                )}
                             </Form.Item>
                             <Form.Item name="description" label="用途说明（非敏感，供检索识别）">
                                 <Input placeholder="例如：仅限本地测试调用 LLM 接口" />
@@ -1781,16 +2647,17 @@
                         </Form>
                     </Modal>
 
-                    {/* 明文查看弹窗（30s 自动隐藏） */}
+                    {/* 明文查看弹窗（30s 自动隐藏 + 支持复制纯值或 .env 片段） */}
                     <Modal
                         title={revealState ? `明文查看：${revealState.record.name}` : '明文查看'}
                         open={!!revealState}
                         onCancel={closeReveal}
                         footer={[
-                            <Button key="copy" type="primary" icon={<UIIcon name="CopyOutlined" />} onClick={() => revealState && copyText(revealState.value, '密钥明文')}>复制明文</Button>,
+                            <Button key="env" icon={<UIIcon name="CodeOutlined" />} onClick={() => revealState && copyText(buildEnvSnippet(revealState.record, revealState.value), '.env 片段')}>复制 .env 格式</Button>,
+                            <Button key="copy" type="primary" icon={<UIIcon name="CopyOutlined" />} onClick={() => revealState && copyText(revealState.value, '密钥明文')}>复制纯值</Button>,
                             <Button key="close" onClick={closeReveal}>立即隐藏</Button>
                         ]}
-                        width={isMobile ? '95vw' : 580}
+                        width={isMobile ? '95vw' : 600}
                     >
                         {revealState && (
                             <div>
@@ -1811,6 +2678,75 @@
                             </div>
                         )}
                     </Modal>
+
+                    {/* Agent Token 权限可视化预览抽屉 */}
+                    <Drawer
+                        title={tokenPreview.data ? `权限预览：${tokenPreview.data.token.name}` : '令牌权限预览'}
+                        open={tokenPreview.open}
+                        onClose={() => setTokenPreview({ open: false, loading: false, data: null })}
+                        width={isMobile ? '95vw' : 640}
+                    >
+                        {tokenPreview.loading ? (
+                            <div style={{ textAlign: 'center', padding: 36 }}><Spin tip="按四重闸门实时计算中..." /></div>
+                        ) : tokenPreview.data && (
+                            <div>
+                                {!tokenPreview.data.active && (
+                                    <Alert type="error" showIcon style={{ marginBottom: 12 }} message={`当前令牌未生效：${tokenPreview.data.inactive_reason}`} />
+                                )}
+                                <Descriptions bordered size="small" column={1}>
+                                    <Descriptions.Item label="生效状态">
+                                        {tokenPreview.data.active ? <Badge status="success" text="生效中" /> : <Badge status="error" text={tokenPreview.data.inactive_reason || '未生效'} />}
+                                    </Descriptions.Item>
+                                    <Descriptions.Item label={`可见 MCP 工具 (${(tokenPreview.data.tools || []).length})`}>
+                                        <Space size={[4, 4]} wrap>
+                                            {(tokenPreview.data.tools || []).map(t => <Tag color="blue" key={t}>{t}</Tag>)}
+                                        </Space>
+                                    </Descriptions.Item>
+                                    <Descriptions.Item label="资产与记忆读取">
+                                        <Space size={8} wrap>
+                                            <Tag color={tokenPreview.data.can_read_servers ? 'green' : 'default'}>
+                                                服务器资产：{tokenPreview.data.can_read_servers ? `可读 (${tokenPreview.data.servers_count} 台)` : '禁止'}
+                                            </Tag>
+                                            <Tag color={tokenPreview.data.can_read_memories ? 'green' : 'default'}>
+                                                共享记忆：{tokenPreview.data.can_read_memories ? `可读 (${tokenPreview.data.memories_count} 条)` : '禁止'}
+                                            </Tag>
+                                        </Space>
+                                    </Descriptions.Item>
+                                </Descriptions>
+
+                                <Divider orientation="left">
+                                    实际可读取的密钥（{tokenPreview.data.accessible_secrets.length} / {tokenPreview.data.total_secrets}）
+                                </Divider>
+                                {tokenPreview.data.accessible_secrets.length === 0 ? (
+                                    <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该令牌当前无法读取任何密钥明文" />
+                                ) : (
+                                    <Table
+                                        rowKey="id"
+                                        size="small"
+                                        pagination={false}
+                                        dataSource={tokenPreview.data.accessible_secrets}
+                                        columns={[
+                                            { title: '名称', dataIndex: 'name', render: v => <span className="code-pill">{v}</span> },
+                                            { title: '环境', dataIndex: 'env', width: 85, render: v => <Tag color={envMeta(v).color}>{v}</Tag> },
+                                            { title: '脱敏预览', dataIndex: 'masked_preview', render: v => <span className="mono">{v}</span> },
+                                            { title: '标签', dataIndex: 'tags', render: ts => <Space size={4} wrap>{(ts || []).map(t => <Tag key={t}>{t}</Tag>)}</Space> }
+                                        ]}
+                                    />
+                                )}
+
+                                {Object.keys(tokenPreview.data.blocked_by_reason || {}).length > 0 && (
+                                    <React.Fragment>
+                                        <Divider orientation="left">已安全拦截的密钥分布</Divider>
+                                        <Space size={[6, 6]} wrap>
+                                            {Object.entries(tokenPreview.data.blocked_by_reason).map(([reason, cnt]) => (
+                                                <Tag key={reason}>{BLOCK_REASON_LABELS[reason] || reason}：{cnt} 条</Tag>
+                                            ))}
+                                        </Space>
+                                    </React.Fragment>
+                                )}
+                            </div>
+                        )}
+                    </Drawer>
 
                     {/* 签发 / 编辑 Agent Token 弹窗 */}
                     <Modal
@@ -1867,7 +2803,7 @@
                         open={!!issuedWizard}
                         onCancel={() => setIssuedWizard(null)}
                         footer={[<Button key="ok" type="primary" onClick={() => setIssuedWizard(null)}>我已保存，关闭窗口</Button>]}
-                        width={isMobile ? '95vw' : 700}
+                        width={isMobile ? '95vw' : 720}
                     >
                         {issuedWizard && (
                             <div>
@@ -1886,7 +2822,7 @@
                                     items={[
                                         {
                                             key: 'ag',
-                                            label: 'Antigravity (mcp_config.json)',
+                                            label: 'Antigravity',
                                             children: (
                                                 <div>
                                                     <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(wizardSnippets.antigravity, 'Antigravity 配置')}>复制配置</Button>
@@ -1906,11 +2842,21 @@
                                         },
                                         {
                                             key: 'http',
-                                            label: 'Cursor / Claude Code (Streamable HTTP)',
+                                            label: 'Streamable HTTP',
                                             children: (
                                                 <div>
-                                                    <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(wizardSnippets.http, 'Streamable HTTP 配置')}>复制配置</Button>
+                                                    <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(wizardSnippets.http, 'HTTP 配置')}>复制配置</Button>
                                                     <pre className="snippet-pre">{wizardSnippets.http}</pre>
+                                                </div>
+                                            )
+                                        },
+                                        {
+                                            key: 'rule',
+                                            label: '跨 Agent 全局规则',
+                                            children: (
+                                                <div>
+                                                    <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(wizardSnippets.rule, '全局规则')}>复制规则</Button>
+                                                    <pre className="snippet-pre" style={{ whiteSpace: 'pre-wrap' }}>{wizardSnippets.rule}</pre>
                                                 </div>
                                             )
                                         }
@@ -1926,31 +2872,56 @@
                         open={guideOpen}
                         onCancel={() => setGuideOpen(false)}
                         footer={[<Button key="close" type="primary" onClick={() => setGuideOpen(false)}>知道了</Button>]}
-                        width={isMobile ? '95vw' : 700}
+                        width={isMobile ? '95vw' : 720}
                     >
                         <Alert
                             type="info"
                             showIcon
                             style={{ marginBottom: 12 }}
-                            message="在「Agent 令牌与审计」中为每个 Agent 签发专属令牌后，将对应配置填入客户端即可共享同一份家庭服务器数据。"
+                            message="在「Agent 令牌与审计」中为每个 Agent 签发专属令牌后，将对应配置填入客户端，再贴上全局规则即可让所有 Agent 共享同一份家庭服务器记忆与分级密钥。"
                         />
                         <Tabs
                             size="small"
                             items={[
                                 {
                                     key: 'ag',
-                                    label: 'Antigravity (~/.gemini/config/mcp_config.json)',
-                                    children: <pre className="snippet-pre">{guideSnippets.antigravity}</pre>
+                                    label: 'Antigravity (mcp_config.json)',
+                                    children: (
+                                        <div>
+                                            <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(guideSnippets.antigravity, 'Antigravity 模板')}>复制模板</Button>
+                                            <pre className="snippet-pre">{guideSnippets.antigravity}</pre>
+                                        </div>
+                                    )
                                 },
                                 {
                                     key: 'codex',
-                                    label: 'Codex (~/.codex/config.toml)',
-                                    children: <pre className="snippet-pre">{guideSnippets.codex}</pre>
+                                    label: 'Codex (config.toml)',
+                                    children: (
+                                        <div>
+                                            <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(guideSnippets.codex, 'Codex 模板')}>复制模板</Button>
+                                            <pre className="snippet-pre">{guideSnippets.codex}</pre>
+                                        </div>
+                                    )
                                 },
                                 {
                                     key: 'http',
-                                    label: '通用 Streamable HTTP 客户端',
-                                    children: <pre className="snippet-pre">{guideSnippets.http}</pre>
+                                    label: 'Cursor / Claude Code (HTTP)',
+                                    children: (
+                                        <div>
+                                            <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(guideSnippets.http, 'HTTP 模板')}>复制模板</Button>
+                                            <pre className="snippet-pre">{guideSnippets.http}</pre>
+                                        </div>
+                                    )
+                                },
+                                {
+                                    key: 'rule',
+                                    label: '跨 Agent 全局规则',
+                                    children: (
+                                        <div>
+                                            <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(guideSnippets.rule, '全局规则')}>复制规则</Button>
+                                            <pre className="snippet-pre" style={{ whiteSpace: 'pre-wrap' }}>{guideSnippets.rule}</pre>
+                                        </div>
+                                    )
                                 }
                             ]}
                         />

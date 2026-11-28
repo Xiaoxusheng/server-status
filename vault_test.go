@@ -409,7 +409,7 @@ func TestVaultMCPProtocolSecurityAndTools(t *testing.T) {
 	}
 
 	// 8. 审计流水不得包含任何密钥明文
-	logs, err := st.ListAccessLogs("", "", "", 50)
+	logs, err := st.ListAccessLogs("", "", "", "", 50)
 	if err != nil || len(logs) == 0 {
 		t.Fatalf("expected audit logs recorded, err=%v len=%d", err, len(logs))
 	}
@@ -496,5 +496,81 @@ func TestVaultWebAPIRBACAndCSRF(t *testing.T) {
 	}
 	if okRevealRec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("expected Cache-Control: no-store on reveal")
+	}
+}
+
+func TestVaultWebSearchAndTokenPreview(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	_, _ = st.CreateServer(VaultServer{Alias: "home-box", Name: "家庭主节点", Host: "203.0.113.10"})
+	_, _ = st.CreateMemory(VaultMemory{Slug: "go-std", Title: "Go 后端规范", Category: "project", Content: "分层架构"})
+	_, _ = st.CreateSecret(VaultSecretInput{
+		Name: "llm_dev_key", Title: "LLM 开发密钥", Env: "dev", Tags: []string{"llm"},
+		Value: "sk-dev-never-in-search-123456", AgentReadable: true,
+	})
+	_, _ = st.CreateSecret(VaultSecretInput{
+		Name: "db_prod_pass", Title: "生产库密码", Env: "prod", Tags: []string{"db"},
+		Value: "prod-never-in-preview-987654", AgentReadable: true,
+	})
+	_, _ = st.CreateSecret(VaultSecretInput{
+		Name: "dev_closed_key", Title: "未开放开发密钥", Env: "dev", Tags: []string{"llm"},
+		Value: "closed-never-in-preview-555555", AgentReadable: false,
+	})
+	tok, _, err := st.CreateToken(VaultTokenInput{
+		Name:        "agent-dev",
+		Scopes:      []string{"server:read", "memory:read", "secret:read"},
+		AllowedEnvs: []string{"dev"},
+		AllowedTags: []string{"llm"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken failed: %v", err)
+	}
+
+	viewerSess := newTestSession("viewer")
+
+	// 1. Web 全局搜索：跨类型命中且绝不泄露任何密钥明文
+	searchRec := httptest.NewRecorder()
+	mux.ServeHTTP(searchRec, secureReq(viewerSess, http.MethodGet, "/api/vault/search?q=dev", "", false))
+	if searchRec.Code != http.StatusOK {
+		t.Fatalf("web search expected 200, got %d", searchRec.Code)
+	}
+	body := searchRec.Body.String()
+	if !strings.Contains(body, "llm_dev_key") || !strings.Contains(body, "dev_closed_key") {
+		t.Fatalf("web search should return matching secret metadata: %s", body)
+	}
+	if strings.Contains(body, "sk-dev-never-in-search-123456") || strings.Contains(body, "closed-never-in-preview-555555") {
+		t.Fatalf("web search leaked secret plaintext!")
+	}
+
+	// 2. Token 权限预览：精确命中 llm_dev_key，且将 prod / closed 计入 blocked_by_reason，不含明文
+	prevRec := httptest.NewRecorder()
+	mux.ServeHTTP(prevRec, secureReq(viewerSess, http.MethodGet, "/api/vault/tokens/"+tok.ID+"/preview", "", false))
+	if prevRec.Code != http.StatusOK {
+		t.Fatalf("token preview expected 200, got %d %s", prevRec.Code, prevRec.Body.String())
+	}
+	prevBody := prevRec.Body.String()
+	if strings.Contains(prevBody, "sk-dev-never-in-search-123456") || strings.Contains(prevBody, "prod-never-in-preview-987654") {
+		t.Fatalf("token preview leaked secret plaintext!")
+	}
+	var envResp struct {
+		Code int               `json:"code"`
+		Data VaultTokenPreview `json:"data"`
+	}
+	if err := json.Unmarshal(prevRec.Body.Bytes(), &envResp); err != nil {
+		t.Fatalf("unmarshal preview failed: %v", err)
+	}
+	if !envResp.Data.Active || len(envResp.Data.AccessibleSecrets) != 1 || envResp.Data.AccessibleSecrets[0].Name != "llm_dev_key" {
+		t.Fatalf("unexpected accessible secrets: %+v", envResp.Data.AccessibleSecrets)
+	}
+	if envResp.Data.BlockedByReason["env_not_allowed"] != 1 || envResp.Data.BlockedByReason["agent_readable_disabled"] != 1 {
+		t.Fatalf("unexpected blocked summary: %+v", envResp.Data.BlockedByReason)
+	}
+
+	// 3. 审计日志关键词搜索
+	st.RecordAccessLog("agent_token", "agent-dev", "203.0.113.5", "mcp.get_secret", "secret", "db_prod_pass", "deny", "env_not_allowed", false)
+	auditRec := httptest.NewRecorder()
+	mux.ServeHTTP(auditRec, secureReq(viewerSess, http.MethodGet, "/api/vault/audit?q=db_prod_pass", "", false))
+	if auditRec.Code != http.StatusOK || !strings.Contains(auditRec.Body.String(), "db_prod_pass") {
+		t.Fatalf("audit keyword query failed: code=%d body=%s", auditRec.Code, auditRec.Body.String())
 	}
 }
