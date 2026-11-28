@@ -36,12 +36,21 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/vault/servers/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpdateServerHandler))))
 	mux.HandleFunc("DELETE /api/vault/servers/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteServerHandler))))
 
-	// 跨 Agent 共享记忆 CRUD
+	// 跨 Agent 共享记忆 CRUD 与历史版本回滚
 	mux.HandleFunc("GET /api/vault/memories", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListMemoriesHandler))))
 	mux.HandleFunc("GET /api/vault/memories/{id}", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultGetMemoryHandler))))
 	mux.HandleFunc("POST /api/vault/memories", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultCreateMemoryHandler))))
 	mux.HandleFunc("PUT /api/vault/memories/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpdateMemoryHandler))))
 	mux.HandleFunc("DELETE /api/vault/memories/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteMemoryHandler))))
+	mux.HandleFunc("GET /api/vault/memories/{id}/revisions", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListMemoryRevisionsHandler))))
+	mux.HandleFunc("POST /api/vault/memories/{id}/revisions/{rev_id}/rollback", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultRollbackMemoryRevisionHandler))))
+
+	// 跨 Agent 任务接力棒（Task Handoff）
+	mux.HandleFunc("GET /api/vault/handoffs", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListHandoffsHandler))))
+	mux.HandleFunc("POST /api/vault/handoffs", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpsertHandoffHandler))))
+	mux.HandleFunc("PUT /api/vault/handoffs/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpdateHandoffHandler))))
+	mux.HandleFunc("POST /api/vault/handoffs/{id}/status", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpdateHandoffStatusHandler))))
+	mux.HandleFunc("DELETE /api/vault/handoffs/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteHandoffHandler))))
 
 	// 加密密钥 CRUD 与显式明文查看
 	mux.HandleFunc("GET /api/vault/secrets", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListSecretsHandler))))
@@ -327,12 +336,12 @@ func vaultUpdateMemoryHandler(w http.ResponseWriter, r *http.Request) {
 	if !vaultDecodeJSON(w, r, &in) {
 		return
 	}
-	item, err := vaultStore.UpdateMemory(id, in)
+	user, ip := vaultWebActor(r)
+	item, err := vaultStore.UpdateMemoryWithActor(id, in, "web_user", user, "web.update")
 	if err != nil {
 		vaultWriteStoreError(w, err)
 		return
 	}
-	user, ip := vaultWebActor(r)
 	vaultStore.RecordAccessLog("web_user", user, ip, "memory.update", "memory", item.Slug, "allow", "", true)
 	writeJSON(w, http.StatusOK, "更新记忆成功", item)
 }
@@ -350,6 +359,149 @@ func vaultDeleteMemoryHandler(w http.ResponseWriter, r *http.Request) {
 	user, ip := vaultWebActor(r)
 	vaultStore.RecordAccessLog("web_user", user, ip, "memory.delete", "memory", deleted.Slug, "allow", "", true)
 	writeJSON(w, http.StatusOK, "删除记忆成功", map[string]string{"id": deleted.ID})
+}
+
+func vaultListMemoryRevisionsHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	limit := 20
+	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 {
+		limit = n
+	}
+	items, err := vaultStore.ListMemoryRevisions(r.PathValue("id"), limit)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", items)
+}
+
+func vaultRollbackMemoryRevisionHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	user, ip := vaultWebActor(r)
+	restored, fromVer, err := vaultStore.RollbackMemoryRevision(r.PathValue("id"), r.PathValue("rev_id"), user)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	vaultStore.RecordAccessLog("web_user", user, ip, "memory.rollback", "memory", restored.Slug, "allow", fmt.Sprintf("to=v%d", fromVer), true)
+	writeJSON(w, http.StatusOK, fmt.Sprintf("已回滚到历史版本 v%d（回滚前内容也已自动快照）", fromVer), map[string]interface{}{
+		"memory":                   restored,
+		"rolled_back_from_version": fromVer,
+	})
+}
+
+// ==================== 跨 Agent 任务接力棒 ====================
+
+func vaultListHandoffsHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	q := r.URL.Query()
+	status := strings.ToLower(strings.TrimSpace(q.Get("status")))
+	if status == "all" {
+		status = ""
+	}
+	limit := 0
+	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 {
+		limit = n
+	}
+	items, err := vaultStore.ListHandoffs(status, q.Get("q"), limit)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", items)
+}
+
+func vaultUpsertHandoffHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var in VaultHandoff
+	if !vaultDecodeJSON(w, r, &in) {
+		return
+	}
+	user, ip := vaultWebActor(r)
+	if strings.TrimSpace(in.SourceAgent) == "" {
+		in.SourceAgent = "web:" + user
+	}
+	item, op, err := vaultStore.UpsertHandoff(in)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	vaultStore.RecordAccessLog("web_user", user, ip, "handoff."+op, "handoff", item.Project, "allow", "status="+item.Status, true)
+	msg := "创建任务接力棒成功"
+	if op == "update" {
+		msg = "更新任务接力棒成功"
+	}
+	writeJSON(w, http.StatusOK, msg, item)
+}
+
+func vaultUpdateHandoffHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var in VaultHandoff
+	if !vaultDecodeJSON(w, r, &in) {
+		return
+	}
+	user, ip := vaultWebActor(r)
+	if strings.TrimSpace(in.SourceAgent) == "" {
+		in.SourceAgent = "web:" + user
+	}
+	item, err := vaultStore.UpdateHandoffByID(r.PathValue("id"), in)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	vaultStore.RecordAccessLog("web_user", user, ip, "handoff.update", "handoff", item.Project, "allow", "status="+item.Status, true)
+	writeJSON(w, http.StatusOK, "更新任务接力棒成功", item)
+}
+
+func vaultUpdateHandoffStatusHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var body struct {
+		Status string `json:"status"`
+	}
+	if !vaultDecodeJSON(w, r, &body) {
+		return
+	}
+	item, err := vaultStore.UpdateHandoffStatus(r.PathValue("id"), body.Status)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "handoff.status", "handoff", item.Project, "allow", "status="+item.Status, true)
+	writeJSON(w, http.StatusOK, "已更新接力状态", item)
+}
+
+func vaultDeleteHandoffHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	deleted, err := vaultStore.DeleteHandoff(r.PathValue("id"))
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "handoff.delete", "handoff", deleted.Project, "allow", "", true)
+	writeJSON(w, http.StatusOK, "删除任务接力棒成功", map[string]string{"id": deleted.ID})
 }
 
 // ==================== 加密密钥 ====================

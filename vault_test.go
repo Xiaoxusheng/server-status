@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -657,5 +658,268 @@ func TestVaultMCPMemoryWriteGuardrails(t *testing.T) {
 	prev, err := st.PreviewTokenAccess(rwTok.ID)
 	if err != nil || !prev.CanWriteMemories {
 		t.Fatalf("expected CanWriteMemories=true in preview, got %+v err=%v", prev, err)
+	}
+}
+
+func TestVaultMemoryRevisionsAndRollback(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	mem, err := st.CreateMemory(VaultMemory{
+		Slug:     "deploy-guide",
+		Title:    "部署规范 v0",
+		Category: "project",
+		Tags:     []string{"deploy"},
+		Summary:  "初始摘要",
+		Content:  "第一版正文",
+		Pinned:   true,
+	})
+	if err != nil {
+		t.Fatalf("CreateMemory failed: %v", err)
+	}
+
+	// 1. Web 编辑 -> 生成 v1 快照（保存「第一版正文」）
+	_, err = st.UpdateMemoryWithActor(mem.ID, VaultMemory{
+		Slug:     mem.Slug,
+		Title:    "部署规范 v1",
+		Category: "project",
+		Tags:     []string{"deploy"},
+		Summary:  "更新摘要",
+		Content:  "第二版正文",
+		Pinned:   true,
+	}, "web_user", "admin", "web.update")
+	if err != nil {
+		t.Fatalf("UpdateMemoryWithActor failed: %v", err)
+	}
+
+	// 2. Agent 追加 -> 生成 v2 快照（保存「第二版正文」，记录 agent_token）
+	_, op, err := st.UpsertMemoryByAgent(VaultMemory{
+		Slug:    mem.Slug,
+		Content: "第三版追加段落",
+	}, true, "codex-agent", "补充灰度检查")
+	if err != nil || op != "append" {
+		t.Fatalf("UpsertMemoryByAgent append failed: op=%s err=%v", op, err)
+	}
+
+	// 3. Web API 查看历史列表：viewer 可读，按版本号倒序返回 v2, v1
+	viewerSess := newTestSession("viewer")
+	listRec := httptest.NewRecorder()
+	mux.ServeHTTP(listRec, secureReq(viewerSess, http.MethodGet, "/api/vault/memories/"+mem.ID+"/revisions", "", false))
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list revisions expected 200, got %d %s", listRec.Code, listRec.Body.String())
+	}
+	var listResp struct {
+		Code int                   `json:"code"`
+		Data []VaultMemoryRevision `json:"data"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal revisions failed: %v", err)
+	}
+	if len(listResp.Data) != 2 || listResp.Data[0].Version != 2 || listResp.Data[1].Version != 1 {
+		t.Fatalf("unexpected revisions: %+v", listResp.Data)
+	}
+	if listResp.Data[0].ActorType != "agent_token" || listResp.Data[0].ActorName != "codex-agent" {
+		t.Fatalf("expected agent actor on v2 snapshot, got %+v", listResp.Data[0])
+	}
+	v1Rev := listResp.Data[1]
+
+	// 4. viewer 无权回滚 -> 403；admin 无 CSRF -> 403
+	denyRec := httptest.NewRecorder()
+	mux.ServeHTTP(denyRec, secureReq(viewerSess, http.MethodPost, "/api/vault/memories/"+mem.ID+"/revisions/"+v1Rev.ID+"/rollback", "", true))
+	if denyRec.Code != http.StatusForbidden {
+		t.Fatalf("viewer rollback expected 403, got %d", denyRec.Code)
+	}
+	adminSess := newTestSession("admin")
+	noCSRFRec := httptest.NewRecorder()
+	mux.ServeHTTP(noCSRFRec, secureReq(adminSess, http.MethodPost, "/api/vault/memories/"+mem.ID+"/revisions/"+v1Rev.ID+"/rollback", "", false))
+	if noCSRFRec.Code != http.StatusForbidden {
+		t.Fatalf("admin rollback without CSRF expected 403, got %d", noCSRFRec.Code)
+	}
+
+	// 5. admin 带 CSRF 回滚到 v1 -> 恢复「第一版正文」且回滚前内容自动存为 v3（回滚可逆）
+	rbRec := httptest.NewRecorder()
+	mux.ServeHTTP(rbRec, secureReq(adminSess, http.MethodPost, "/api/vault/memories/"+mem.ID+"/revisions/"+v1Rev.ID+"/rollback", "", true))
+	if rbRec.Code != http.StatusOK {
+		t.Fatalf("admin rollback expected 200, got %d %s", rbRec.Code, rbRec.Body.String())
+	}
+	restored, err := st.GetMemoryBySlugOrID(mem.ID)
+	if err != nil || restored.Content != "第一版正文" || !restored.Pinned {
+		t.Fatalf("unexpected restored memory: %+v err=%v", restored, err)
+	}
+	revsAfter, err := st.ListMemoryRevisions(mem.ID, 20)
+	if err != nil || len(revsAfter) != 3 || revsAfter[0].Version != 3 || !strings.Contains(revsAfter[0].Content, "第三版追加段落") {
+		t.Fatalf("rollback should snapshot pre-rollback content as v3: %+v err=%v", revsAfter, err)
+	}
+
+	// 6. 超过 20 个版本时自动滚动裁剪，仅保留最新 20 版
+	for i := 0; i < 23; i++ {
+		_, err := st.UpdateMemoryWithActor(mem.ID, VaultMemory{
+			Slug:     mem.Slug,
+			Title:    mem.Title,
+			Category: "project",
+			Content:  "iter-content-" + strconv.Itoa(i),
+			Pinned:   true,
+		}, "web_user", "admin", "iter")
+		if err != nil {
+			t.Fatalf("iter update %d failed: %v", i, err)
+		}
+	}
+	pruned, err := st.ListMemoryRevisions(mem.ID, 50)
+	if err != nil || len(pruned) != vaultMaxRevisionsPerMem {
+		t.Fatalf("expected pruned length %d, got %d err=%v", vaultMaxRevisionsPerMem, len(pruned), err)
+	}
+	if pruned[0].Version != 26 || pruned[len(pruned)-1].Version != 7 {
+		t.Fatalf("expected versions 26..7, got %d..%d", pruned[0].Version, pruned[len(pruned)-1].Version)
+	}
+}
+
+func TestVaultHandoffsCRUDAndMCP(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	_, roToken, err := st.CreateToken(VaultTokenInput{
+		Name:   "ro-handoff-agent",
+		Scopes: []string{"memory:read"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken ro failed: %v", err)
+	}
+	_, rwToken, err := st.CreateToken(VaultTokenInput{
+		Name:   "rw-handoff-agent",
+		Scopes: []string{"memory:read", "memory:write"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken rw failed: %v", err)
+	}
+
+	// 1. 只读令牌可见 list_handoffs/get_handoff，不可见/不可调 save_handoff
+	roList := mcpCall(t, mux, roToken, "", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	if !strings.Contains(roList.Body.String(), `"list_handoffs"`) || !strings.Contains(roList.Body.String(), `"get_handoff"`) {
+		t.Fatalf("ro token should see list_handoffs/get_handoff: %s", roList.Body.String())
+	}
+	if strings.Contains(roList.Body.String(), `"save_handoff"`) {
+		t.Fatalf("ro token must not see save_handoff: %s", roList.Body.String())
+	}
+	roSave := mcpCall(t, mux, roToken, "", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"save_handoff","arguments":{"project":"demo-app","summary":"unauth"}}}`)
+	if !strings.Contains(roSave.Body.String(), `"isError":true`) {
+		t.Fatalf("ro token save_handoff must fail: %s", roSave.Body.String())
+	}
+
+	// 2. 写入令牌通过 save_handoff 创建接力棒（自动填充 source_agent）
+	save1 := mcpCall(t, mux, rwToken, "", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"save_handoff","arguments":{"project":"demo-app","title":"订单回调幂等","branch":"feat/order-idempotent","summary":"后端已完成","done":["迁移表结构","补充单测"],"next_steps":["联调前端下单"],"touched_files":["backend/order.go"]}}}`)
+	if save1.Code != http.StatusOK || strings.Contains(save1.Body.String(), `"isError":true`) {
+		t.Fatalf("save_handoff create failed: %s", save1.Body.String())
+	}
+	h1, err := st.GetHandoff("demo-app")
+	if err != nil || h1.SourceAgent != "rw-handoff-agent" || h1.Branch != "feat/order-idempotent" || len(h1.Done) != 2 {
+		t.Fatalf("unexpected handoff after create: %+v err=%v", h1, err)
+	}
+
+	// 3. 局部更新（只改 status 和 blockers）：未传字段必须保持原值不被清空
+	save2 := mcpCall(t, mux, rwToken, "", `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"save_handoff","arguments":{"project":"demo-app","status":"blocked","blockers":["等待测试环境域名解析"]}}}`)
+	if save2.Code != http.StatusOK || strings.Contains(save2.Body.String(), `"isError":true`) {
+		t.Fatalf("save_handoff partial update failed: %s", save2.Body.String())
+	}
+	h2, err := st.GetHandoff("demo-app")
+	if err != nil || h2.Status != "blocked" || h2.Branch != "feat/order-idempotent" || len(h2.Done) != 2 || len(h2.Blockers) != 1 {
+		t.Fatalf("partial save_handoff did not preserve untouched fields: %+v err=%v", h2, err)
+	}
+
+	// 4. 拦截私钥内容写入接力棒备注
+	pkHandoff := mcpCall(t, mux, rwToken, "", `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"save_handoff","arguments":{"project":"bad-proj","notes":"-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"}}}`)
+	if !strings.Contains(pkHandoff.Body.String(), `"isError":true`) {
+		t.Fatalf("private key in handoff notes must be blocked: %s", pkHandoff.Body.String())
+	}
+
+	// 5. 再建一条已完成接力单：active 过滤应只返回 blocked 项，all 按 blocked > done 排序
+	_, _, err = st.UpsertHandoff(VaultHandoff{Project: "finished-app", Title: "已完结项目", Status: "done"})
+	if err != nil {
+		t.Fatalf("UpsertHandoff done failed: %v", err)
+	}
+	activeList := mcpCall(t, mux, roToken, "", `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_handoffs","arguments":{}}}`)
+	if !strings.Contains(activeList.Body.String(), "demo-app") || strings.Contains(activeList.Body.String(), "finished-app") {
+		t.Fatalf("default active list_handoffs mismatch: %s", activeList.Body.String())
+	}
+	getRec := mcpCall(t, mux, roToken, "", `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_handoff","arguments":{"project":"demo-app"}}}`)
+	if !strings.Contains(getRec.Body.String(), "等待测试环境域名解析") {
+		t.Fatalf("get_handoff failed: %s", getRec.Body.String())
+	}
+
+	// 6. Web 全局搜索与 Web API 状态切换/删除
+	adminSess := newTestSession("admin")
+	searchRec := httptest.NewRecorder()
+	mux.ServeHTTP(searchRec, secureReq(adminSess, http.MethodGet, "/api/vault/search?q=demo-app", "", false))
+	if searchRec.Code != http.StatusOK || !strings.Contains(searchRec.Body.String(), `"type":"handoff"`) {
+		t.Fatalf("web search should include handoff hit: code=%d body=%s", searchRec.Code, searchRec.Body.String())
+	}
+	statusRec := httptest.NewRecorder()
+	mux.ServeHTTP(statusRec, secureReq(adminSess, http.MethodPost, "/api/vault/handoffs/"+h2.ID+"/status", `{"status":"done"}`, true))
+	if statusRec.Code != http.StatusOK {
+		t.Fatalf("update handoff status expected 200, got %d %s", statusRec.Code, statusRec.Body.String())
+	}
+	delRec := httptest.NewRecorder()
+	mux.ServeHTTP(delRec, secureReq(adminSess, http.MethodDelete, "/api/vault/handoffs/"+h2.ID, "", true))
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("delete handoff expected 200, got %d %s", delRec.Code, delRec.Body.String())
+	}
+}
+
+func TestVaultMCPOpsReadAndLogScrubbing(t *testing.T) {
+	// 1. 验证容器日志脱敏正则不遗漏常见敏感格式
+	rawLog := "starting app\nDB_PASSWORD=SuperSecretPass123\napi_key: 'sk-live-9876543210'\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456.sig\ndsn=postgres://appuser:p4ssw0rd!@db.example.com:5432/mydb?sslmode=disable\nok"
+	scrubbed := vaultScrubLogSecrets(rawLog)
+	for _, secret := range []string{"SuperSecretPass123", "sk-live-9876543210", "eyJhbGciOiJIUzI1NiJ9", "p4ssw0rd!"} {
+		if strings.Contains(scrubbed, secret) {
+			t.Fatalf("vaultScrubLogSecrets leaked %q in: %s", secret, scrubbed)
+		}
+	}
+	if !strings.Contains(scrubbed, "[REDACTED]") || !strings.Contains(scrubbed, "db.example.com:5432/mydb") {
+		t.Fatalf("unexpected scrubbed output: %s", scrubbed)
+	}
+
+	// 2. 验证 ops:read 权限隔离与工具调用
+	st, mux := setupVaultTestEnv(t)
+	_, noOpsToken, err := st.CreateToken(VaultTokenInput{
+		Name:   "no-ops-agent",
+		Scopes: []string{"server:read", "memory:read"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken no-ops failed: %v", err)
+	}
+	opsTok, opsToken, err := st.CreateToken(VaultTokenInput{
+		Name:   "ops-copilot-agent",
+		Scopes: []string{"server:read", "ops:read"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken ops failed: %v", err)
+	}
+
+	noOpsList := mcpCall(t, mux, noOpsToken, "", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	for _, toolName := range []string{`"server_health"`, `"docker_status"`, `"ports_and_services"`, `"recent_alerts"`} {
+		if strings.Contains(noOpsList.Body.String(), toolName) {
+			t.Fatalf("token without ops:read must not see %s", toolName)
+		}
+	}
+	denyHealth := mcpCall(t, mux, noOpsToken, "", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"server_health","arguments":{}}}`)
+	if !strings.Contains(denyHealth.Body.String(), `"isError":true`) {
+		t.Fatalf("server_health without ops:read must fail: %s", denyHealth.Body.String())
+	}
+
+	opsList := mcpCall(t, mux, opsToken, "", `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
+	for _, toolName := range []string{`"server_health"`, `"docker_status"`, `"ports_and_services"`, `"recent_alerts"`} {
+		if !strings.Contains(opsList.Body.String(), toolName) {
+			t.Fatalf("ops:read token should see %s: %s", toolName, opsList.Body.String())
+		}
+	}
+	prev, err := st.PreviewTokenAccess(opsTok.ID)
+	if err != nil || !prev.CanReadOps {
+		t.Fatalf("expected CanReadOps=true in preview, got %+v err=%v", prev, err)
+	}
+
+	healthRec := mcpCall(t, mux, opsToken, "", `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"server_health","arguments":{}}}`)
+	if healthRec.Code != http.StatusOK || strings.Contains(healthRec.Body.String(), `"isError":true`) || !strings.Contains(healthRec.Body.String(), "cpu_usage_pct") {
+		t.Fatalf("server_health failed: %s", healthRec.Body.String())
+	}
+	alertsRec := mcpCall(t, mux, opsToken, "", `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"recent_alerts","arguments":{"limit":5}}}`)
+	if alertsRec.Code != http.StatusOK || strings.Contains(alertsRec.Body.String(), `"isError":true`) || !strings.Contains(alertsRec.Body.String(), "alerts_count") {
+		t.Fatalf("recent_alerts failed: %s", alertsRec.Body.String())
 	}
 }

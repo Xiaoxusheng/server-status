@@ -35,30 +35,33 @@ import (
 // ==================== 常量与枚举白名单 ====================
 
 const (
-	vaultMaxNameLen      = 80
-	vaultMaxTitleLen     = 160
-	vaultMaxSummaryLen   = 500
-	vaultMaxContentBytes = 128 * 1024
-	vaultMaxSecretBytes  = 64 * 1024
-	vaultMaxTags         = 20
-	vaultMaxServices     = 50
-	vaultMaxAuditRows    = 5000
-	vaultTokenPrefixTag  = "svt_"
+	vaultMaxNameLen         = 80
+	vaultMaxTitleLen        = 160
+	vaultMaxSummaryLen      = 500
+	vaultMaxContentBytes    = 128 * 1024
+	vaultMaxSecretBytes     = 64 * 1024
+	vaultMaxTags            = 20
+	vaultMaxServices        = 50
+	vaultMaxHandoffItems    = 30
+	vaultMaxRevisionsPerMem = 20
+	vaultMaxAuditRows       = 5000
+	vaultTokenPrefixTag     = "svt_"
 )
 
 var (
-	vaultErrNotFound    = errors.New("记录不存在")
-	vaultErrConflict    = errors.New("标识已存在")
-	vaultErrInvalidArg  = errors.New("参数无效")
-	vaultErrTokenAuth   = errors.New("令牌无效或已过期")
-	vaultIdentifierRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,79}$`)
-	vaultValidCategory  = map[string]bool{"server": true, "project": true, "network": true, "account": true, "command": true, "preference": true, "note": true}
-	vaultValidSecType   = map[string]bool{"api_key": true, "token": true, "db_dsn": true, "password": true, "env_bundle": true, "cert": true, "other": true}
-	vaultValidEnv       = map[string]bool{"dev": true, "test": true, "staging": true, "prod": true, "personal": true}
-	vaultValidAuthMeth  = map[string]bool{"key": true, "password": true, "ref": true, "other": true}
-	vaultValidScope     = map[string]bool{"server:read": true, "memory:read": true, "memory:write": true, "secret:read": true}
-	vaultPrivateKeyRe   = regexp.MustCompile(`(?i)-----\s*BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY\s*-----`)
-	vaultDefaultEncrypt = "server_status_user_data_encryption_key_2024"
+	vaultErrNotFound      = errors.New("记录不存在")
+	vaultErrConflict      = errors.New("标识已存在")
+	vaultErrInvalidArg    = errors.New("参数无效")
+	vaultErrTokenAuth     = errors.New("令牌无效或已过期")
+	vaultIdentifierRe     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,79}$`)
+	vaultValidCategory    = map[string]bool{"server": true, "project": true, "network": true, "account": true, "command": true, "preference": true, "note": true}
+	vaultValidSecType     = map[string]bool{"api_key": true, "token": true, "db_dsn": true, "password": true, "env_bundle": true, "cert": true, "other": true}
+	vaultValidEnv         = map[string]bool{"dev": true, "test": true, "staging": true, "prod": true, "personal": true}
+	vaultValidAuthMeth    = map[string]bool{"key": true, "password": true, "ref": true, "other": true}
+	vaultValidScope       = map[string]bool{"server:read": true, "memory:read": true, "memory:write": true, "secret:read": true, "ops:read": true}
+	vaultValidHandoffStat = map[string]bool{"in_progress": true, "blocked": true, "ready_for_review": true, "done": true, "archived": true}
+	vaultPrivateKeyRe     = regexp.MustCompile(`(?i)-----\s*BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY\s*-----`)
+	vaultDefaultEncrypt   = "server_status_user_data_encryption_key_2024"
 )
 
 // ==================== 数据模型 ====================
@@ -102,6 +105,41 @@ type VaultMemory struct {
 	Pinned    bool     `json:"pinned"`
 	CreatedAt string   `json:"created_at"`
 	UpdatedAt string   `json:"updated_at"`
+}
+
+// VaultMemoryRevision 共享记忆历史版本快照（每次更新前自动留档，支持 Diff 与一键回滚）
+type VaultMemoryRevision struct {
+	ID         string   `json:"id"`
+	MemoryID   string   `json:"memory_id"`
+	Slug       string   `json:"slug"`
+	Version    int      `json:"version"`
+	Title      string   `json:"title"`
+	Category   string   `json:"category"`
+	Tags       []string `json:"tags"`
+	Summary    string   `json:"summary,omitempty"`
+	Content    string   `json:"content"`
+	ActorType  string   `json:"actor_type"`
+	ActorName  string   `json:"actor_name"`
+	ChangeNote string   `json:"change_note,omitempty"`
+	CreatedAt  string   `json:"created_at"`
+}
+
+// VaultHandoff 跨 Agent 项目任务接力棒（按 project 唯一记录当前进度与待办）
+type VaultHandoff struct {
+	ID           string   `json:"id"`
+	Project      string   `json:"project"`
+	Title        string   `json:"title"`
+	Status       string   `json:"status"` // in_progress / blocked / ready_for_review / done / archived
+	Branch       string   `json:"branch,omitempty"`
+	SourceAgent  string   `json:"source_agent,omitempty"`
+	Summary      string   `json:"summary,omitempty"`
+	Done         []string `json:"done"`
+	NextSteps    []string `json:"next_steps"`
+	Blockers     []string `json:"blockers"`
+	TouchedFiles []string `json:"touched_files"`
+	Notes        string   `json:"notes,omitempty"`
+	CreatedAt    string   `json:"created_at"`
+	UpdatedAt    string   `json:"updated_at"`
 }
 
 // VaultSecret 加密密钥元信息（永远不包含明文）
@@ -189,6 +227,7 @@ type VaultAccessLog struct {
 type VaultSummary struct {
 	ServersCount              int  `json:"servers_count"`
 	MemoriesCount             int  `json:"memories_count"`
+	ActiveHandoffsCount       int  `json:"active_handoffs_count"`
 	SecretsCount              int  `json:"secrets_count"`
 	AgentReadableSecretsCount int  `json:"agent_readable_secrets_count"`
 	ExpiringSecretsCount      int  `json:"expiring_secrets_count"`
@@ -361,6 +400,40 @@ func (s *VaultStore) migrate() error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_vault_access_logs_time ON vault_access_logs(created_at DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_vault_access_logs_actor ON vault_access_logs(actor_name, created_at DESC);`,
+		`CREATE TABLE IF NOT EXISTS vault_memory_revisions (
+			id TEXT PRIMARY KEY,
+			memory_id TEXT NOT NULL,
+			slug TEXT NOT NULL,
+			version INTEGER NOT NULL,
+			title TEXT NOT NULL,
+			category TEXT NOT NULL,
+			tags_json TEXT NOT NULL DEFAULT '[]',
+			summary TEXT NOT NULL DEFAULT '',
+			content TEXT NOT NULL DEFAULT '',
+			actor_type TEXT NOT NULL DEFAULT 'web_user',
+			actor_name TEXT NOT NULL DEFAULT '',
+			change_note TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			FOREIGN KEY(memory_id) REFERENCES vault_memories(id) ON DELETE CASCADE
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_mem_rev_mid ON vault_memory_revisions(memory_id, version DESC);`,
+		`CREATE TABLE IF NOT EXISTS vault_handoffs (
+			id TEXT PRIMARY KEY,
+			project TEXT NOT NULL UNIQUE,
+			title TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'in_progress',
+			branch TEXT NOT NULL DEFAULT '',
+			source_agent TEXT NOT NULL DEFAULT '',
+			summary TEXT NOT NULL DEFAULT '',
+			done_json TEXT NOT NULL DEFAULT '[]',
+			next_steps_json TEXT NOT NULL DEFAULT '[]',
+			blockers_json TEXT NOT NULL DEFAULT '[]',
+			touched_files_json TEXT NOT NULL DEFAULT '[]',
+			notes TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_handoffs_status ON vault_handoffs(status, updated_at DESC);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -948,8 +1021,13 @@ func (s *VaultStore) CreateMemory(in VaultMemory) (*VaultMemory, error) {
 	return &in, nil
 }
 
-// UpdateMemory 更新记忆
+// UpdateMemory 更新记忆（兼容旧调用方，默认记为 web_user 更新并自动留存历史快照）
 func (s *VaultStore) UpdateMemory(id string, in VaultMemory) (*VaultMemory, error) {
+	return s.UpdateMemoryWithActor(id, in, "web_user", "", "web.update")
+}
+
+// UpdateMemoryWithActor 更新记忆并在覆盖前自动将旧版本写入 vault_memory_revisions（单条保留最近 20 版）
+func (s *VaultStore) UpdateMemoryWithActor(id string, in VaultMemory, actorType, actorName, changeNote string) (*VaultMemory, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil, vaultErrInvalidArg
@@ -957,20 +1035,65 @@ func (s *VaultStore) UpdateMemory(id string, in VaultMemory) (*VaultMemory, erro
 	if err := normalizeVaultMemory(&in); err != nil {
 		return nil, err
 	}
+	existing, err := s.GetMemoryBySlugOrID(id)
+	if err != nil {
+		return nil, err
+	}
 	now := vaultNowUTC()
 	pinned := 0
 	if in.Pinned {
 		pinned = 1
 	}
+	if actorType == "" {
+		actorType = "web_user"
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, err := s.db.Exec(`
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	// 1. 仅当内容/标题/摘要/分类/标签发生实际变化时才写快照，避免无意义重复版本
+	changed := existing.Title != in.Title ||
+		existing.Category != in.Category ||
+		existing.Summary != in.Summary ||
+		existing.Content != in.Content ||
+		vaultMarshalJSON(existing.Tags, "[]") != vaultMarshalJSON(in.Tags, "[]")
+	if changed {
+		var maxVer int
+		_ = tx.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM vault_memory_revisions WHERE memory_id = ?`, existing.ID).Scan(&maxVer)
+		if _, err := tx.Exec(`
+			INSERT INTO vault_memory_revisions (
+				id, memory_id, slug, version, title, category, tags_json, summary, content,
+				actor_type, actor_name, change_note, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			vaultRandomID("mrev"), existing.ID, existing.Slug, maxVer+1,
+			existing.Title, existing.Category, vaultMarshalJSON(existing.Tags, "[]"),
+			existing.Summary, existing.Content,
+			actorType, actorName, changeNote, now,
+		); err != nil {
+			return nil, err
+		}
+		_, _ = tx.Exec(`
+			DELETE FROM vault_memory_revisions
+			WHERE memory_id = ? AND id NOT IN (
+				SELECT id FROM vault_memory_revisions WHERE memory_id = ? ORDER BY version DESC LIMIT ?
+			)`, existing.ID, existing.ID, vaultMaxRevisionsPerMem)
+	}
+
+	res, err := tx.Exec(`
 		UPDATE vault_memories
 		SET slug = ?, title = ?, category = ?, tags_json = ?, summary = ?, content = ?, pinned = ?, updated_at = ?
 		WHERE id = ?`,
 		in.Slug, in.Title, in.Category, vaultMarshalJSON(in.Tags, "[]"),
-		in.Summary, in.Content, pinned, now, id,
+		in.Summary, in.Content, pinned, now, existing.ID,
 	)
 	if err != nil {
 		if vaultIsUniqueErr(err) {
@@ -981,7 +1104,89 @@ func (s *VaultStore) UpdateMemory(id string, in VaultMemory) (*VaultMemory, erro
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, vaultErrNotFound
 	}
-	return s.GetMemoryBySlugOrID(id)
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	tx = nil
+	return s.GetMemoryBySlugOrID(existing.ID)
+}
+
+// ListMemoryRevisions 列出单条记忆的历史版本快照（按版本号倒序）
+func (s *VaultStore) ListMemoryRevisions(memoryIDOrSlug string, limit int) ([]VaultMemoryRevision, error) {
+	mem, err := s.GetMemoryBySlugOrID(memoryIDOrSlug)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > vaultMaxRevisionsPerMem {
+		limit = vaultMaxRevisionsPerMem
+	}
+	rows, err := s.db.Query(`
+		SELECT id, memory_id, slug, version, title, category, tags_json, summary, content,
+		       actor_type, actor_name, change_note, created_at
+		FROM vault_memory_revisions
+		WHERE memory_id = ?
+		ORDER BY version DESC
+		LIMIT ?`, mem.ID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]VaultMemoryRevision, 0, limit)
+	for rows.Next() {
+		var rev VaultMemoryRevision
+		var tagsJSON string
+		if err := rows.Scan(
+			&rev.ID, &rev.MemoryID, &rev.Slug, &rev.Version, &rev.Title, &rev.Category,
+			&tagsJSON, &rev.Summary, &rev.Content, &rev.ActorType, &rev.ActorName,
+			&rev.ChangeNote, &rev.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		rev.Tags = vaultUnmarshalStringSlice(tagsJSON)
+		out = append(out, rev)
+	}
+	return out, rows.Err()
+}
+
+// RollbackMemoryRevision 将记忆回滚到指定历史版本（回滚前会自动把当前版本存为新快照，确保回滚本身也可逆）
+func (s *VaultStore) RollbackMemoryRevision(memoryIDOrSlug, revisionID, actorName string) (*VaultMemory, int, error) {
+	mem, err := s.GetMemoryBySlugOrID(memoryIDOrSlug)
+	if err != nil {
+		return nil, 0, err
+	}
+	var rev VaultMemoryRevision
+	var tagsJSON string
+	err = s.db.QueryRow(`
+		SELECT id, memory_id, slug, version, title, category, tags_json, summary, content,
+		       actor_type, actor_name, change_note, created_at
+		FROM vault_memory_revisions
+		WHERE id = ? AND memory_id = ?
+		LIMIT 1`, strings.TrimSpace(revisionID), mem.ID).Scan(
+		&rev.ID, &rev.MemoryID, &rev.Slug, &rev.Version, &rev.Title, &rev.Category,
+		&tagsJSON, &rev.Summary, &rev.Content, &rev.ActorType, &rev.ActorName,
+		&rev.ChangeNote, &rev.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, 0, vaultErrNotFound
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	rev.Tags = vaultUnmarshalStringSlice(tagsJSON)
+
+	restored, err := s.UpdateMemoryWithActor(mem.ID, VaultMemory{
+		Slug:     mem.Slug,
+		Title:    rev.Title,
+		Category: rev.Category,
+		Tags:     rev.Tags,
+		Summary:  rev.Summary,
+		Content:  rev.Content,
+		Pinned:   mem.Pinned,
+	}, "web_user", actorName, fmt.Sprintf("rollback to v%d", rev.Version))
+	if err != nil {
+		return nil, 0, err
+	}
+	return restored, rev.Version, nil
 }
 
 // vaultContainsPrivateKey 拦截明显的 PEM 私钥内容，避免 Agent 误将高危私钥写入普通明文记忆
@@ -992,10 +1197,10 @@ func vaultContainsPrivateKey(text string) bool {
 // UpsertMemoryByAgent 供持有 memory:write 权限的 Agent 创建、更新或追加普通共享记忆。
 // 安全与防误覆盖规则：
 //   - 新建记忆强制 pinned=false（仅管理员在 Web 端可置顶）；
-//   - 更新/追加已有记忆时保留原有 pinned 状态，未传字段沿用原值；
+//   - 更新/追加已有记忆时保留原有 pinned 状态并自动留存旧版快照，未传字段沿用原值；
 //   - appendMode=true 在原正文末尾安全追加段落，避免覆写丢失历史记录；
 //   - 拦截 PEM 私钥等高危凭据，严禁写入普通记忆表。
-func (s *VaultStore) UpsertMemoryByAgent(in VaultMemory, appendMode bool) (*VaultMemory, string, error) {
+func (s *VaultStore) UpsertMemoryByAgent(in VaultMemory, appendMode bool, actorName, changeNote string) (*VaultMemory, string, error) {
 	slug, err := vaultValidateIdentifier(in.Slug, "标识 slug")
 	if err != nil {
 		return nil, "", err
@@ -1057,11 +1262,315 @@ func (s *VaultStore) UpsertMemoryByAgent(in VaultMemory, appendMode bool) (*Vaul
 	// 始终保持管理员原有的 pinned 设置，防止 Agent 篡改置顶状态
 	merged.Pinned = existing.Pinned
 
-	updated, uerr := s.UpdateMemory(existing.ID, merged)
+	note := "agent." + op
+	if strings.TrimSpace(changeNote) != "" {
+		note += ": " + strings.TrimSpace(changeNote)
+	}
+	updated, uerr := s.UpdateMemoryWithActor(existing.ID, merged, "agent_token", actorName, note)
 	if uerr != nil {
 		return nil, "", uerr
 	}
 	return updated, op, nil
+}
+
+// ==================== 跨 Agent 任务接力棒（Task Handoff）====================
+
+func vaultNormalizeStringList(items []string, maxCount, maxItemLen int) []string {
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		if utf8.RuneCountInString(t) > maxItemLen {
+			t = string([]rune(t)[:maxItemLen])
+		}
+		out = append(out, t)
+		if len(out) >= maxCount {
+			break
+		}
+	}
+	return out
+}
+
+func normalizeVaultHandoff(in *VaultHandoff) error {
+	proj, err := vaultValidateIdentifier(in.Project, "项目标识 project")
+	if err != nil {
+		return err
+	}
+	in.Project = proj
+	in.Title = strings.TrimSpace(in.Title)
+	if in.Title == "" {
+		in.Title = in.Project + " 任务接力"
+	}
+	if utf8.RuneCountInString(in.Title) > vaultMaxTitleLen {
+		return fmt.Errorf("%w: 标题过长", vaultErrInvalidArg)
+	}
+	in.Status = strings.ToLower(strings.TrimSpace(in.Status))
+	if in.Status == "" {
+		in.Status = "in_progress"
+	}
+	if !vaultValidHandoffStat[in.Status] {
+		return fmt.Errorf("%w: 不支持的接力状态（可选 in_progress/blocked/ready_for_review/done/archived）", vaultErrInvalidArg)
+	}
+	in.Branch = strings.TrimSpace(in.Branch)
+	if len(in.Branch) > 120 {
+		in.Branch = in.Branch[:120]
+	}
+	in.SourceAgent = strings.TrimSpace(in.SourceAgent)
+	if len(in.SourceAgent) > 80 {
+		in.SourceAgent = in.SourceAgent[:80]
+	}
+	in.Summary = strings.TrimSpace(in.Summary)
+	if utf8.RuneCountInString(in.Summary) > vaultMaxSummaryLen {
+		return fmt.Errorf("%w: 摘要过长", vaultErrInvalidArg)
+	}
+	in.Done = vaultNormalizeStringList(in.Done, vaultMaxHandoffItems, 300)
+	in.NextSteps = vaultNormalizeStringList(in.NextSteps, vaultMaxHandoffItems, 300)
+	in.Blockers = vaultNormalizeStringList(in.Blockers, vaultMaxHandoffItems, 300)
+	in.TouchedFiles = vaultNormalizeStringList(in.TouchedFiles, vaultMaxHandoffItems, 260)
+	in.Notes = strings.TrimSpace(in.Notes)
+	if len(in.Notes) > vaultMaxContentBytes {
+		return fmt.Errorf("%w: 备注超过 128KB 限制", vaultErrInvalidArg)
+	}
+	if vaultContainsPrivateKey(in.Summary) || vaultContainsPrivateKey(in.Notes) {
+		return fmt.Errorf("%w: 检测到私钥内容，禁止写入任务接力棒", vaultErrInvalidArg)
+	}
+	return nil
+}
+
+func scanVaultHandoff(scan func(dest ...interface{}) error) (*VaultHandoff, error) {
+	var h VaultHandoff
+	var doneJSON, nextJSON, blockJSON, filesJSON string
+	if err := scan(
+		&h.ID, &h.Project, &h.Title, &h.Status, &h.Branch, &h.SourceAgent,
+		&h.Summary, &doneJSON, &nextJSON, &blockJSON, &filesJSON,
+		&h.Notes, &h.CreatedAt, &h.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	h.Done = vaultUnmarshalStringSlice(doneJSON)
+	h.NextSteps = vaultUnmarshalStringSlice(nextJSON)
+	h.Blockers = vaultUnmarshalStringSlice(blockJSON)
+	h.TouchedFiles = vaultUnmarshalStringSlice(filesJSON)
+	return &h, nil
+}
+
+// ListHandoffs 列出项目接力棒（进行中/阻塞/待验收优先，再按更新时间倒序）
+func (s *VaultStore) ListHandoffs(status, query string, limit int) ([]VaultHandoff, error) {
+	rows, err := s.db.Query(`
+		SELECT id, project, title, status, branch, source_agent, summary,
+		       done_json, next_steps_json, blockers_json, touched_files_json,
+		       notes, created_at, updated_at
+		FROM vault_handoffs
+		ORDER BY
+			CASE status
+				WHEN 'blocked' THEN 0
+				WHEN 'in_progress' THEN 1
+				WHEN 'ready_for_review' THEN 2
+				WHEN 'done' THEN 3
+				ELSE 4
+			END ASC,
+			updated_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	status = strings.ToLower(strings.TrimSpace(status))
+	q := strings.ToLower(strings.TrimSpace(query))
+	out := make([]VaultHandoff, 0, 16)
+	for rows.Next() {
+		h, err := scanVaultHandoff(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		if status == "active" {
+			if h.Status == "done" || h.Status == "archived" {
+				continue
+			}
+		} else if status != "" && h.Status != status {
+			continue
+		}
+		if q != "" && !vaultHandoffMatches(h, q) {
+			continue
+		}
+		out = append(out, *h)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, rows.Err()
+}
+
+func vaultHandoffMatches(h *VaultHandoff, q string) bool {
+	if strings.Contains(strings.ToLower(h.Project), q) ||
+		strings.Contains(strings.ToLower(h.Title), q) ||
+		strings.Contains(strings.ToLower(h.Branch), q) ||
+		strings.Contains(strings.ToLower(h.SourceAgent), q) ||
+		strings.Contains(strings.ToLower(h.Summary), q) ||
+		strings.Contains(strings.ToLower(h.Notes), q) {
+		return true
+	}
+	for _, list := range [][]string{h.Done, h.NextSteps, h.Blockers, h.TouchedFiles} {
+		for _, item := range list {
+			if strings.Contains(strings.ToLower(item), q) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// GetHandoff 按 project 或 id 查询单条接力棒
+func (s *VaultStore) GetHandoff(key string) (*VaultHandoff, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nil, vaultErrInvalidArg
+	}
+	row := s.db.QueryRow(`
+		SELECT id, project, title, status, branch, source_agent, summary,
+		       done_json, next_steps_json, blockers_json, touched_files_json,
+		       notes, created_at, updated_at
+		FROM vault_handoffs
+		WHERE project = ? OR id = ?
+		LIMIT 1`, key, key)
+	h, err := scanVaultHandoff(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, vaultErrNotFound
+	}
+	return h, err
+}
+
+// UpsertHandoff 新增或按 project 更新跨 Agent 任务接力棒
+func (s *VaultStore) UpsertHandoff(in VaultHandoff) (*VaultHandoff, string, error) {
+	if err := normalizeVaultHandoff(&in); err != nil {
+		return nil, "", err
+	}
+	now := vaultNowUTC()
+	existing, err := s.GetHandoff(in.Project)
+	if errors.Is(err, vaultErrNotFound) {
+		in.ID = vaultRandomID("hnd")
+		in.CreatedAt = now
+		in.UpdatedAt = now
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		_, ierr := s.db.Exec(`
+			INSERT INTO vault_handoffs (
+				id, project, title, status, branch, source_agent, summary,
+				done_json, next_steps_json, blockers_json, touched_files_json,
+				notes, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			in.ID, in.Project, in.Title, in.Status, in.Branch, in.SourceAgent, in.Summary,
+			vaultMarshalJSON(in.Done, "[]"),
+			vaultMarshalJSON(in.NextSteps, "[]"),
+			vaultMarshalJSON(in.Blockers, "[]"),
+			vaultMarshalJSON(in.TouchedFiles, "[]"),
+			in.Notes, in.CreatedAt, in.UpdatedAt,
+		)
+		if ierr != nil {
+			return nil, "", ierr
+		}
+		return &in, "create", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+
+	s.mu.Lock()
+	_, uerr := s.db.Exec(`
+		UPDATE vault_handoffs
+		SET title = ?, status = ?, branch = ?, source_agent = ?, summary = ?,
+		    done_json = ?, next_steps_json = ?, blockers_json = ?, touched_files_json = ?,
+		    notes = ?, updated_at = ?
+		WHERE id = ?`,
+		in.Title, in.Status, in.Branch, in.SourceAgent, in.Summary,
+		vaultMarshalJSON(in.Done, "[]"),
+		vaultMarshalJSON(in.NextSteps, "[]"),
+		vaultMarshalJSON(in.Blockers, "[]"),
+		vaultMarshalJSON(in.TouchedFiles, "[]"),
+		in.Notes, now, existing.ID,
+	)
+	s.mu.Unlock()
+	if uerr != nil {
+		return nil, "", uerr
+	}
+	updated, gerr := s.GetHandoff(existing.ID)
+	return updated, "update", gerr
+}
+
+// UpdateHandoffByID 按 ID 更新接力棒
+func (s *VaultStore) UpdateHandoffByID(id string, in VaultHandoff) (*VaultHandoff, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, vaultErrInvalidArg
+	}
+	if err := normalizeVaultHandoff(&in); err != nil {
+		return nil, err
+	}
+	now := vaultNowUTC()
+	s.mu.Lock()
+	res, err := s.db.Exec(`
+		UPDATE vault_handoffs
+		SET project = ?, title = ?, status = ?, branch = ?, source_agent = ?, summary = ?,
+		    done_json = ?, next_steps_json = ?, blockers_json = ?, touched_files_json = ?,
+		    notes = ?, updated_at = ?
+		WHERE id = ?`,
+		in.Project, in.Title, in.Status, in.Branch, in.SourceAgent, in.Summary,
+		vaultMarshalJSON(in.Done, "[]"),
+		vaultMarshalJSON(in.NextSteps, "[]"),
+		vaultMarshalJSON(in.Blockers, "[]"),
+		vaultMarshalJSON(in.TouchedFiles, "[]"),
+		in.Notes, now, id,
+	)
+	s.mu.Unlock()
+	if err != nil {
+		if vaultIsUniqueErr(err) {
+			return nil, fmt.Errorf("%w: 项目 %s 已有接力单", vaultErrConflict, in.Project)
+		}
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, vaultErrNotFound
+	}
+	return s.GetHandoff(id)
+}
+
+// UpdateHandoffStatus 快捷变更接力状态
+func (s *VaultStore) UpdateHandoffStatus(idOrProject, status string) (*VaultHandoff, error) {
+	status = strings.ToLower(strings.TrimSpace(status))
+	if !vaultValidHandoffStat[status] {
+		return nil, fmt.Errorf("%w: 不支持的接力状态", vaultErrInvalidArg)
+	}
+	existing, err := s.GetHandoff(idOrProject)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	_, err = s.db.Exec(`UPDATE vault_handoffs SET status = ?, updated_at = ? WHERE id = ?`, status, vaultNowUTC(), existing.ID)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return s.GetHandoff(existing.ID)
+}
+
+// DeleteHandoff 删除接力棒
+func (s *VaultStore) DeleteHandoff(idOrProject string) (*VaultHandoff, error) {
+	existing, err := s.GetHandoff(idOrProject)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	res, err := s.db.Exec(`DELETE FROM vault_handoffs WHERE id = ?`, existing.ID)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, vaultErrNotFound
+	}
+	return existing, nil
 }
 
 // DeleteMemory 删除记忆
@@ -1876,6 +2385,43 @@ func (s *VaultStore) Search(tok *VaultToken, query, targetType, tag string, limi
 		}
 	}
 
+	if (targetType == "all" || targetType == "handoff") && tok.HasScope("memory:read") {
+		handoffs, err := s.ListHandoffs("", q, 0)
+		if err != nil {
+			return nil, err
+		}
+		for _, h := range handoffs {
+			if tag != "" {
+				continue
+			}
+			score := 10
+			if h.Status == "blocked" || h.Status == "in_progress" || h.Status == "ready_for_review" {
+				score += 18
+			}
+			if q != "" && strings.ToLower(h.Project) == q {
+				score += 100
+			} else if q != "" && strings.Contains(strings.ToLower(h.Project), q) {
+				score += 50
+			} else if q != "" && strings.Contains(strings.ToLower(h.Title), q) {
+				score += 35
+			}
+			summary := h.Summary
+			if summary == "" && len(h.NextSteps) > 0 {
+				summary = "下一步：" + h.NextSteps[0]
+			}
+			hits = append(hits, VaultSearchHit{
+				Type:      "handoff",
+				ID:        h.ID,
+				Key:       h.Project,
+				Title:     h.Title,
+				Category:  h.Status,
+				Summary:   summary,
+				UpdatedAt: h.UpdatedAt,
+				Score:     score,
+			})
+		}
+	}
+
 	if (targetType == "all" || targetType == "secret") && tok.HasScope("secret:read") {
 		secrets, err := s.ListSecrets("", "", tag, q, false)
 		if err != nil {
@@ -2004,6 +2550,38 @@ func (s *VaultStore) SearchAllForWeb(query string, limit int) ([]VaultSearchHit,
 		})
 	}
 
+	handoffs, err := s.ListHandoffs("", q, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range handoffs {
+		score := 10
+		if h.Status == "blocked" || h.Status == "in_progress" || h.Status == "ready_for_review" {
+			score += 18
+		}
+		if q != "" && strings.ToLower(h.Project) == q {
+			score += 100
+		} else if q != "" && strings.Contains(strings.ToLower(h.Project), q) {
+			score += 50
+		} else if q != "" && strings.Contains(strings.ToLower(h.Title), q) {
+			score += 35
+		}
+		summary := h.Summary
+		if summary == "" && len(h.NextSteps) > 0 {
+			summary = "下一步：" + h.NextSteps[0]
+		}
+		hits = append(hits, VaultSearchHit{
+			Type:      "handoff",
+			ID:        h.ID,
+			Key:       h.Project,
+			Title:     h.Title,
+			Category:  h.Status,
+			Summary:   summary,
+			UpdatedAt: h.UpdatedAt,
+			Score:     score,
+		})
+	}
+
 	secrets, err := s.ListSecrets("", "", "", q, false)
 	if err != nil {
 		return nil, err
@@ -2057,6 +2635,7 @@ type VaultTokenPreview struct {
 	ServersCount      int            `json:"servers_count"`
 	CanReadMemories   bool           `json:"can_read_memories"`
 	CanWriteMemories  bool           `json:"can_write_memories"`
+	CanReadOps        bool           `json:"can_read_ops"`
 	MemoriesCount     int            `json:"memories_count"`
 	AccessibleSecrets []VaultSecret  `json:"accessible_secrets"`
 	BlockedByReason   map[string]int `json:"blocked_by_reason"`
@@ -2076,6 +2655,7 @@ func (s *VaultStore) PreviewTokenAccess(tokenID string) (*VaultTokenPreview, err
 		CanReadServers:    tok.HasScope("server:read"),
 		CanReadMemories:   tok.HasScope("memory:read"),
 		CanWriteMemories:  tok.HasScope("memory:write"),
+		CanReadOps:        tok.HasScope("ops:read"),
 		AccessibleSecrets: []VaultSecret{},
 		BlockedByReason:   map[string]int{},
 	}
@@ -2215,6 +2795,7 @@ func (s *VaultStore) Summary() (*VaultSummary, error) {
 	}
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_servers`).Scan(&sum.ServersCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memories`).Scan(&sum.MemoriesCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_handoffs WHERE status NOT IN ('done', 'archived')`).Scan(&sum.ActiveHandoffsCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_secrets`).Scan(&sum.SecretsCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_secrets WHERE agent_readable = 1`).Scan(&sum.AgentReadableSecretsCount)
 

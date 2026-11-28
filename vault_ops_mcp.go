@@ -1,0 +1,417 @@
+package main
+
+// ==================== 家里服务器只读运维副驾驶（MCP Scope: ops:read）====================
+//
+// 复用 server-status 现有的实时监控、Docker 容器列表缓存、端口/服务缓存以及告警/安全中心数据库，
+// 为授权了 ops:read 的 Agent 提供只读运维可观测能力：
+//   - server_health: 本机 CPU / 内存 / 磁盘 / 负载 / 运行时间 / 活跃告警摘要
+//   - docker_status: Docker 容器运行状态、资源占用及可选脱敏日志尾（限单容器、限行数、强脱敏）
+//   - ports_and_services: 实时监听端口与 systemd 服务状态（防新项目端口冲突）
+//   - recent_alerts: 告警中心触发事件与安全中心未解决发现项
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var (
+	vaultDockerNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+	// 对容器日志中可能出现的常见凭证键值对（含 DB_PASSWORD/OPENAI_API_KEY 等带前缀变量名）、Bearer Token 与数据库连接串密码做保守脱敏
+	vaultLogKVSecretRe = regexp.MustCompile(`(?i)(\b[A-Za-z0-9_]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret)\b\s*[:=]\s*["']?)([^\s"',;}{]+)`)
+	vaultLogBearerRe   = regexp.MustCompile(`(?i)(Bearer\s+)([A-Za-z0-9._~+/-]{8,}=*)`)
+	vaultLogDSNRe      = regexp.MustCompile(`(?i)((?:postgres|postgresql|mysql|redis|mongodb|amqp)://[^:\s/@]+:)([^@\s]+)(@)`)
+)
+
+// vaultScrubLogSecrets 脱敏容器日志中的常见敏感字段，避免运维排障时误把环境变量或连接串密码透给大模型
+func vaultScrubLogSecrets(raw string) string {
+	s := vaultLogKVSecretRe.ReplaceAllString(raw, "${1}[REDACTED]")
+	s = vaultLogBearerRe.ReplaceAllString(s, "${1}[REDACTED]")
+	s = vaultLogDSNRe.ReplaceAllString(s, "${1}[REDACTED]${3}")
+	return s
+}
+
+func buildMCPOpsToolsForToken(tok *VaultToken) []mcpToolDef {
+	if !tok.HasScope("ops:read") {
+		return nil
+	}
+	return []mcpToolDef{
+		{
+			Name:        "server_health",
+			Description: "查看本机实时运行健康摘要：CPU、内存、磁盘、系统负载、运行时长、Docker 引擎状态与活跃告警计数（只读）。",
+			InputSchema: map[string]interface{}{
+				"type":       "object",
+				"properties": map[string]interface{}{},
+			},
+		},
+		{
+			Name:        "docker_status",
+			Description: "查看本机 Docker 容器实时状态、端口映射、资源占用与异常标记；指定精确容器名且 include_logs=true 时可附带脱敏后的末尾日志（只读）。",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"name":          map[string]interface{}{"type": "string", "description": "按容器名过滤（子串匹配；拉日志时需精确命中单容器）"},
+					"only_abnormal": map[string]interface{}{"type": "boolean", "description": "为 true 时仅返回非 running 或异常状态容器"},
+					"include_logs":  map[string]interface{}{"type": "boolean", "description": "为 true 且指定单容器时返回自动脱敏的末尾日志"},
+					"tail":          map[string]interface{}{"type": "integer", "description": "日志尾行数（默认 40，上限 120）"},
+				},
+			},
+		},
+		{
+			Name:        "ports_and_services",
+			Description: "查询本机当前监听端口（含暴露面/进程/关联服务）与 systemd 服务状态，适合排查服务宕机或规划新项目端口避免冲突（只读）。",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"query":            map[string]interface{}{"type": "string", "description": "按端口、进程名或服务名搜索"},
+					"port":             map[string]interface{}{"type": "integer", "description": "按精确端口号查询是否已被占用"},
+					"exposure":         map[string]interface{}{"type": "string", "enum": []string{"public", "private", "local"}, "description": "按端口暴露范围过滤"},
+					"include_services": map[string]interface{}{"type": "boolean", "description": "是否附带 systemd 服务摘要（默认 true）"},
+				},
+			},
+		},
+		{
+			Name:        "recent_alerts",
+			Description: "查看告警中心最近触发事件以及安全中心未解决（open）的风险发现（只读）。",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"status": map[string]interface{}{"type": "string", "enum": []string{"all", "firing", "resolved"}, "description": "告警事件状态过滤，默认 all"},
+					"limit":  map[string]interface{}{"type": "integer", "description": "每类返回上限（默认 15，最大 50）"},
+				},
+			},
+		},
+	}
+}
+
+func execMCPServerHealth(tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("ops:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.server_health", "ops", "host", "deny", "missing_scope_ops_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 ops:read 权限"}, true)
+	}
+
+	st, err := getServerStatus("")
+	if err != nil || st == nil {
+		return mcpToolJSON(map[string]string{"error": "采集主机状态失败"}, true)
+	}
+	dockerHealth := checkDockerHealth()
+
+	firingAlerts := 0
+	openFindings := 0
+	if opsStore != nil {
+		if evs, e := opsStore.ListAlertEvents(50, "firing"); e == nil {
+			firingAlerts = len(evs)
+		}
+		if _, total, e := opsStore.ListFindings(FindingFilter{Status: []string{"open"}, Limit: 1}); e == nil {
+			openFindings = total
+		}
+	}
+
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.server_health", "ops", "host", "allow", "", false)
+	return mcpToolJSON(map[string]interface{}{
+		"hostname":            st.Hostname,
+		"os":                  st.OS,
+		"platform":            st.Platform,
+		"kernel":              st.KernelVersion,
+		"arch":                st.Architecture,
+		"uptime":              st.Uptime,
+		"cpu_usage_pct":       math.Round(st.CPUUsage*10) / 10,
+		"memory_usage_pct":    math.Round(st.MemoryUsage*10) / 10,
+		"memory_total_gb":     math.Round((float64(st.MemoryTotal)/(1024*1024*1024))*100) / 100,
+		"disk_usage_pct":      math.Round(st.DiskUsage*10) / 10,
+		"disk_total_gb":       math.Round((float64(st.DiskTotal)/(1024*1024*1024))*100) / 100,
+		"load":                map[string]float64{"1m": st.Load1, "5m": st.Load5, "15m": st.Load15},
+		"disks":               st.Disks,
+		"docker":              dockerHealth,
+		"firing_alerts_count": firingAlerts,
+		"open_findings_count": openFindings,
+		"server_status_ver":   st.Version,
+		"checked_at":          vaultNowUTC(),
+	}, false)
+}
+
+func getVaultDockerContainers(ctx context.Context) ([]dockerContainer, error) {
+	dockerListCache.Lock()
+	if dockerListCache.containers != nil && time.Since(dockerListCache.ts) < dockerListCacheStale {
+		cached := append([]dockerContainer(nil), dockerListCache.containers...)
+		needRefresh := time.Since(dockerListCache.ts) >= dockerListCacheTTL && !dockerListCache.refreshing
+		if needRefresh {
+			dockerListCache.refreshing = true
+		}
+		dockerListCache.Unlock()
+		if needRefresh {
+			go refreshDockerListCache()
+		}
+		return cached, nil
+	}
+	dockerListCache.Unlock()
+	return collectDockerContainers(ctx)
+}
+
+func execMCPDockerStatus(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("ops:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.docker_status", "ops", "docker", "deny", "missing_scope_ops_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 ops:read 权限"}, true)
+	}
+	var args struct {
+		Name         string `json:"name"`
+		OnlyAbnormal bool   `json:"only_abnormal"`
+		IncludeLogs  bool   `json:"include_logs"`
+		Tail         int    `json:"tail"`
+	}
+	_ = json.Unmarshal(raw, &args)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	containers, err := getVaultDockerContainers(ctx)
+	if err != nil {
+		return mcpToolJSON(map[string]string{"error": "获取 Docker 容器列表失败: " + err.Error()}, true)
+	}
+
+	nameFilter := strings.ToLower(strings.TrimSpace(args.Name))
+	filtered := make([]dockerContainer, 0, len(containers))
+	runningCount := 0
+	abnormalCount := 0
+	for _, c := range containers {
+		if c.State == "running" {
+			runningCount++
+		}
+		if c.Abnormal || c.State != "running" {
+			abnormalCount++
+		}
+		if args.OnlyAbnormal && !c.Abnormal && c.State == "running" {
+			continue
+		}
+		if nameFilter != "" && !strings.Contains(strings.ToLower(c.Name), nameFilter) && !strings.Contains(strings.ToLower(c.Image), nameFilter) {
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+
+	resp := map[string]interface{}{
+		"total_containers": len(containers),
+		"running_count":    runningCount,
+		"non_running":      abnormalCount,
+		"matched_count":    len(filtered),
+		"containers":       filtered,
+	}
+
+	target := "*"
+	if nameFilter != "" {
+		target = nameFilter
+	}
+	if args.IncludeLogs {
+		tail := args.Tail
+		if tail <= 0 {
+			tail = 40
+		}
+		if tail > 120 {
+			tail = 120
+		}
+		var targetContainer string
+		if len(filtered) == 1 {
+			targetContainer = filtered[0].Name
+		} else if nameFilter != "" {
+			for _, c := range filtered {
+				if strings.EqualFold(c.Name, nameFilter) {
+					targetContainer = c.Name
+					break
+				}
+			}
+		}
+		if targetContainer == "" {
+			resp["logs_note"] = "include_logs=true 需精确匹配到单个容器（当前匹配 " + strconv.Itoa(len(filtered)) + " 个）"
+		} else if !vaultDockerNameRe.MatchString(targetContainer) {
+			resp["logs_note"] = "容器名称格式不受支持"
+		} else {
+			lctx, lcancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer lcancel()
+			out, lerr := exec.CommandContext(lctx, "docker", "logs", "--tail", strconv.Itoa(tail), targetContainer).CombinedOutput()
+			if lerr != nil && len(out) == 0 {
+				resp["logs_note"] = "读取日志失败"
+			} else {
+				logText := vaultScrubLogSecrets(string(out))
+				if len(logText) > 24*1024 {
+					logText = logText[len(logText)-24*1024:]
+				}
+				resp["logs_container"] = targetContainer
+				resp["logs_tail"] = tail
+				resp["logs"] = logText
+				target = targetContainer + "(logs)"
+			}
+		}
+	}
+
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.docker_status", "ops", target, "allow", fmt.Sprintf("matched=%d", len(filtered)), false)
+	return mcpToolJSON(resp, false)
+}
+
+func execMCPPortsAndServices(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("ops:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.ports_and_services", "ops", "ports", "deny", "missing_scope_ops_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 ops:read 权限"}, true)
+	}
+	var args struct {
+		Query           string `json:"query"`
+		Port            int    `json:"port"`
+		Exposure        string `json:"exposure"`
+		IncludeServices *bool  `json:"include_services"`
+	}
+	_ = json.Unmarshal(raw, &args)
+	includeServices := true
+	if args.IncludeServices != nil {
+		includeServices = *args.IncludeServices
+	}
+
+	ports, ok := getCachedPortsStale()
+	if !ok {
+		if scanned, err := scanListeningPorts(); err == nil {
+			ports = scanned
+		}
+	}
+
+	q := strings.ToLower(strings.TrimSpace(args.Query))
+	expFilter := strings.ToLower(strings.TrimSpace(args.Exposure))
+
+	type safePort struct {
+		Port        uint32 `json:"port"`
+		Protocol    string `json:"protocol"`
+		Address     string `json:"address"`
+		Process     string `json:"process"`
+		Service     string `json:"service,omitempty"`
+		Exposure    string `json:"exposure"`
+		Status      string `json:"status"`
+		Connections int    `json:"connections"`
+	}
+	matchedPorts := make([]safePort, 0, len(ports))
+	for _, p := range ports {
+		if args.Port > 0 && int(p.Port) != args.Port {
+			continue
+		}
+		if expFilter != "" && !strings.EqualFold(p.Exposure, expFilter) {
+			continue
+		}
+		if q != "" &&
+			!strings.Contains(strconv.Itoa(int(p.Port)), q) &&
+			!strings.Contains(strings.ToLower(p.Process), q) &&
+			!strings.Contains(strings.ToLower(p.Service), q) &&
+			!strings.Contains(strings.ToLower(p.Address), q) {
+			continue
+		}
+		// 刻意不透出 p.Command（进程启动命令行参数可能包含临时令牌）
+		matchedPorts = append(matchedPorts, safePort{
+			Port: p.Port, Protocol: p.Protocol, Address: p.Address,
+			Process: p.Process, Service: p.Service, Exposure: p.Exposure,
+			Status: p.Status, Connections: p.Connections,
+		})
+	}
+
+	resp := map[string]interface{}{
+		"ports_count": len(matchedPorts),
+		"ports":       matchedPorts,
+	}
+	if args.Port > 0 {
+		resp["port_in_use"] = len(matchedPorts) > 0
+	}
+
+	if includeServices {
+		svcs, sok := getCachedServicesStale()
+		if !sok {
+			if collected, err := collectServicesStatus(); err == nil {
+				svcs = collected
+			}
+		}
+		type safeSvc struct {
+			Name        string  `json:"name"`
+			DisplayName string  `json:"display_name,omitempty"`
+			Status      string  `json:"status"`
+			Enabled     bool    `json:"enabled"`
+			MemoryMB    float64 `json:"memory_mb"`
+		}
+		matchedSvcs := make([]safeSvc, 0, 32)
+		for _, s := range svcs {
+			if s == nil {
+				continue
+			}
+			if q != "" &&
+				!strings.Contains(strings.ToLower(s.Name), q) &&
+				!strings.Contains(strings.ToLower(s.DisplayName), q) &&
+				!strings.Contains(strings.ToLower(s.Description), q) {
+				continue
+			}
+			// 无关键词时只返回 RUNNING/FAILED 的核心服务，避免把 80 个系统静态 unit 灌进上下文
+			if q == "" && s.Status != "RUNNING" && s.Status != "FAILED" {
+				continue
+			}
+			matchedSvcs = append(matchedSvcs, safeSvc{
+				Name: s.Name, DisplayName: s.DisplayName, Status: s.Status,
+				Enabled: s.Enabled, MemoryMB: math.Round(s.MemoryMB*10) / 10,
+			})
+			if len(matchedSvcs) >= 60 {
+				break
+			}
+		}
+		resp["services_count"] = len(matchedSvcs)
+		resp["services"] = matchedSvcs
+	}
+
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.ports_and_services", "ops", fmt.Sprintf("q=%s port=%d", q, args.Port), "allow", fmt.Sprintf("ports=%d", len(matchedPorts)), false)
+	return mcpToolJSON(resp, false)
+}
+
+func execMCPRecentAlerts(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("ops:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.recent_alerts", "ops", "alerts", "deny", "missing_scope_ops_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 ops:read 权限"}, true)
+	}
+	var args struct {
+		Status string `json:"status"`
+		Limit  int    `json:"limit"`
+	}
+	_ = json.Unmarshal(raw, &args)
+	limit := args.Limit
+	if limit <= 0 {
+		limit = 15
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	status := strings.ToLower(strings.TrimSpace(args.Status))
+	if status == "all" {
+		status = ""
+	}
+
+	var alerts []AlertEvent
+	var findings []SecurityFinding
+	totalOpenFindings := 0
+	if opsStore != nil {
+		if evs, err := opsStore.ListAlertEvents(limit, status); err == nil {
+			alerts = evs
+		}
+		if fs, total, err := opsStore.ListFindings(FindingFilter{Status: []string{"open"}, Limit: limit}); err == nil {
+			findings = fs
+			totalOpenFindings = total
+		}
+	}
+	if alerts == nil {
+		alerts = []AlertEvent{}
+	}
+	if findings == nil {
+		findings = []SecurityFinding{}
+	}
+
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.recent_alerts", "ops", "alerts", "allow", fmt.Sprintf("alerts=%d findings=%d", len(alerts), totalOpenFindings), false)
+	return mcpToolJSON(map[string]interface{}{
+		"alerts_count":        len(alerts),
+		"alerts":              alerts,
+		"open_findings_total": totalOpenFindings,
+		"open_findings":       findings,
+	}, false)
+}

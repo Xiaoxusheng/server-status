@@ -433,11 +433,98 @@
             flex-wrap: wrap;
         }
 
+        .rev-grid {
+            display: grid;
+            grid-template-columns: 230px 1fr;
+            gap: 14px;
+            align-items: start;
+        }
+
+        .rev-list {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            max-height: 70vh;
+            overflow-y: auto;
+            padding-right: 2px;
+        }
+
+        .rev-item {
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-sm);
+            padding: 8px 10px;
+            cursor: pointer;
+            background: var(--color-surface);
+            transition: border-color 0.15s ease, background 0.15s ease;
+        }
+
+        .rev-item:hover {
+            border-color: var(--color-primary);
+        }
+
+        .rev-item.active {
+            border-color: var(--color-primary);
+            background: var(--hover);
+        }
+
+        .diff-box {
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-sm);
+            background: var(--color-bg);
+            max-height: 54vh;
+            overflow: auto;
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 12px;
+            line-height: 1.55;
+        }
+
+        .diff-line {
+            padding: 1px 10px;
+            white-space: pre-wrap;
+            word-break: break-word;
+            display: flex;
+            gap: 8px;
+        }
+
+        .diff-sign {
+            width: 14px;
+            flex-shrink: 0;
+            user-select: none;
+            font-weight: 600;
+        }
+
+        .diff-add {
+            background: rgba(82, 196, 26, 0.14);
+        }
+
+        .diff-add .diff-sign {
+            color: #52c41a;
+        }
+
+        .diff-del {
+            background: rgba(255, 77, 79, 0.14);
+        }
+
+        .diff-del .diff-sign {
+            color: #ff4d4f;
+        }
+
+        .handoff-list {
+            margin: 4px 0 0;
+            padding-left: 18px;
+            line-height: 1.7;
+        }
+
+        .handoff-list li {
+            margin: 3px 0;
+        }
+
         @media (max-width: 960px) {
             .summary-strip {
                 grid-template-columns: repeat(2, minmax(0, 1fr));
             }
-            .mem-editor-grid {
+            .mem-editor-grid,
+            .rev-grid {
                 grid-template-columns: 1fr;
             }
         }
@@ -570,11 +657,23 @@
 
         const fmtTime = (s) => s ? new Date(s).toLocaleString('zh-CN', { hour12: false }) : '-';
 
-        const VALID_TABS = ['servers', 'memories', 'secrets', 'tokens'];
+        const VALID_TABS = ['servers', 'memories', 'handoffs', 'secrets', 'tokens'];
         const readTabFromHash = () => {
             const h = (window.location.hash || '').replace(/^#/, '').trim();
             return VALID_TABS.includes(h) ? h : 'servers';
         };
+
+        const HANDOFF_STATUS_OPTIONS = [
+            { value: 'in_progress', label: '进行中', color: 'processing' },
+            { value: 'blocked', label: '阻塞中', color: 'error' },
+            { value: 'ready_for_review', label: '待验收', color: 'warning' },
+            { value: 'done', label: '已完成', color: 'success' },
+            { value: 'archived', label: '已归档', color: 'default' }
+        ];
+        const handoffMeta = (st) => HANDOFF_STATUS_OPTIONS.find(x => x.value === st) || { label: st || '-', color: 'default' };
+        const buildHandoffPrompt = (project) => `请调用 home-vault 的 get_handoff(project="${project}") 接手当前进度继续推进`;
+        const parseLines = (text) => String(text || '').split('\n').map(x => x.trim()).filter(Boolean);
+        const formatLines = (arr) => Array.isArray(arr) ? arr.join('\n') : '';
 
         const CATEGORY_OPTIONS = [
             { value: 'server', label: '服务器运维', color: 'blue' },
@@ -606,9 +705,10 @@
 
         const SCOPE_OPTIONS = [
             { value: 'server:read', label: '读取服务器资产 (server:read)' },
-            { value: 'memory:read', label: '读取共享记忆 (memory:read)' },
-            { value: 'memory:write', label: '写入/追加共享记忆 (memory:write，禁删、不碰密钥库)' },
-            { value: 'secret:read', label: '按需读取授权密钥 (secret:read)' }
+            { value: 'memory:read', label: '读取共享记忆与接力棒 (memory:read)' },
+            { value: 'memory:write', label: '写入/追加记忆与任务接力棒 (memory:write，禁删、不碰密钥库)' },
+            { value: 'secret:read', label: '按需读取授权密钥 (secret:read)' },
+            { value: 'ops:read', label: '只读运维副驾驶 (ops:read：资源/Docker/端口/告警，不暴露密钥)' }
         ];
 
         const BLOCK_REASON_LABELS = {
@@ -694,7 +794,7 @@
             return Object.entries(meta).map(([k, v]) => `${k}=${v}`).join('\n');
         };
 
-        const AGENT_GLOBAL_RULE_TEXT = `遇到跨项目背景、开发/测试/部署规范、服务器拓扑或需要已授权的开发/测试凭证时，优先调用 home-vault MCP 工具（vault_search / list_servers / list_memories / get_memory / list_secrets / get_secret），不要让我重复输入；开发前优先查阅 dev-standard-index 与个人偏好；当沉淀出新的跨项目重要结论、踩坑记录或我要求记住信息时，调用 upsert_memory 写回共享记忆（增量补充已有条目优先传 append=true，严禁写入密码或密钥）；若某条密钥未开放给 Agent，请提示我前往管理面板手动查看或临时放行。`;
+        const AGENT_GLOBAL_RULE_TEXT = `遇到跨项目背景、开发/测试/部署规范、服务器拓扑或需要已授权的开发/测试凭证时，优先调用 home-vault MCP 工具（vault_search / list_servers / list_memories / get_memory / list_secrets / get_secret），不要让我重复输入；跨 Agent 接力或阶段暂停时，使用 list_handoffs / get_handoff / save_handoff 交接任务上下文；开发前优先查阅 dev-standard-index 与个人偏好；沉淀新结论或我要求记住信息时调用 upsert_memory（已有条目优先 append=true，严禁写入密钥/私钥）；排查家里服务器健康、Docker 容器或监听端口冲突时，可调用 server_health / docker_status / ports_and_services / recent_alerts（只读）。`;
 
         const buildClientSnippets = (mcpUrl, plainToken) => {
             const tok = plainToken || 'svt_你的专属令牌';
@@ -902,6 +1002,75 @@
             );
         }
 
+        // 纯 React 行级 Diff 视图（对比「当前线上内容」->「目标历史版本」，绿色=回滚后恢复，红色=回滚后移除）
+        function computeLineDiff(fromText, toText) {
+            const a = String(fromText || '').replace(/\r\n/g, '\n').split('\n');
+            const b = String(toText || '').replace(/\r\n/g, '\n').split('\n');
+            if (a.length * b.length > 250000) {
+                return [
+                    ...a.map(line => ({ type: 'del', text: line })),
+                    ...b.map(line => ({ type: 'add', text: line }))
+                ];
+            }
+            const n = a.length;
+            const m = b.length;
+            const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+            for (let i = n - 1; i >= 0; i--) {
+                for (let j = m - 1; j >= 0; j--) {
+                    if (a[i] === b[j]) dp[i][j] = dp[i + 1][j + 1] + 1;
+                    else dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+                }
+            }
+            const out = [];
+            let i = 0, j = 0;
+            while (i < n && j < m) {
+                if (a[i] === b[j]) {
+                    out.push({ type: 'ctx', text: a[i] });
+                    i++; j++;
+                } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+                    out.push({ type: 'del', text: a[i] });
+                    i++;
+                } else {
+                    out.push({ type: 'add', text: b[j] });
+                    j++;
+                }
+            }
+            while (i < n) out.push({ type: 'del', text: a[i++] });
+            while (j < m) out.push({ type: 'add', text: b[j++] });
+            return out;
+        }
+
+        function SimpleLineDiff({ currentText, targetText }) {
+            const lines = useMemo(() => computeLineDiff(currentText, targetText), [currentText, targetText]);
+            const stats = useMemo(() => {
+                let added = 0, removed = 0;
+                lines.forEach(l => {
+                    if (l.type === 'add') added++;
+                    else if (l.type === 'del') removed++;
+                });
+                return { added, removed };
+            }, [lines]);
+
+            if (stats.added === 0 && stats.removed === 0) {
+                return <Alert type="success" showIcon message="该历史版本与当前线上正文完全一致" />;
+            }
+            return (
+                <div>
+                    <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginBottom: 8 }}>
+                        回滚变更预览：<Tag color="success">+{stats.added} 行恢复</Tag> <Tag color="error">-{stats.removed} 行移除</Tag>
+                    </div>
+                    <div className="diff-box">
+                        {lines.map((l, idx) => (
+                            <div key={idx} className={`diff-line ${l.type === 'add' ? 'diff-add' : l.type === 'del' ? 'diff-del' : ''}`}>
+                                <span className="diff-sign">{l.type === 'add' ? '+' : l.type === 'del' ? '-' : ' '}</span>
+                                <span style={{ flex: 1 }}>{l.text || ' '}</span>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            );
+        }
+
         function App() {
             const [auth, setAuth] = useState({ loading: true, ok: false, user: null });
             const [isDark, setIsDark] = useState(() => localStorage.getItem('theme') === 'dark');
@@ -933,6 +1102,12 @@
             const [memoryCategory, setMemoryCategory] = useState(undefined);
             const [memoryTag, setMemoryTag] = useState(undefined);
 
+            const [handoffs, setHandoffs] = useState([]);
+            const [handoffsLoading, setHandoffsLoading] = useState(false);
+            const [handoffStatus, setHandoffStatus] = useState('active');
+            const [handoffQuery, setHandoffQuery] = useState('');
+            const debouncedHandoffQuery = useDebouncedValue(handoffQuery, 300);
+
             const [secrets, setSecrets] = useState([]);
             const [secretsLoading, setSecretsLoading] = useState(false);
             const [secretQuery, setSecretQuery] = useState('');
@@ -960,6 +1135,14 @@
             const [memoryViewMode, setMemoryViewMode] = useState('rendered');
             const [memoryForm] = Form.useForm();
             const memoryDraftContent = Form.useWatch('content', memoryForm);
+
+            const [revDrawer, setRevDrawer] = useState({
+                open: false, loading: false, memory: null, items: [], selected: null, viewMode: 'diff', rollingBack: false
+            });
+
+            const [handoffDetail, setHandoffDetail] = useState(null);
+            const [handoffModal, setHandoffModal] = useState(null);
+            const [handoffForm] = Form.useForm();
 
             const [secretModal, setSecretModal] = useState(null);
             const [secretMultiline, setSecretMultiline] = useState(false);
@@ -1088,6 +1271,21 @@
                 }
             }, [debouncedMemoryQuery, memoryCategory, memoryTag]);
 
+            const loadHandoffs = useCallback(async () => {
+                setHandoffsLoading(true);
+                try {
+                    const qs = new URLSearchParams();
+                    if (handoffStatus && handoffStatus !== 'all') qs.set('status', handoffStatus);
+                    if (debouncedHandoffQuery.trim()) qs.set('q', debouncedHandoffQuery.trim());
+                    const data = await api('/api/vault/handoffs' + (qs.toString() ? '?' + qs.toString() : ''));
+                    setHandoffs(Array.isArray(data) ? data : []);
+                } catch (e) {
+                    message.error(e.message);
+                } finally {
+                    setHandoffsLoading(false);
+                }
+            }, [handoffStatus, debouncedHandoffQuery]);
+
             const loadSecrets = useCallback(async () => {
                 setSecretsLoading(true);
                 try {
@@ -1129,13 +1327,15 @@
                 loadSummary();
                 loadServers();
                 loadMemories();
+                loadHandoffs();
                 loadSecrets();
                 loadTokensAndAudit();
-            }, [loadSummary, loadServers, loadMemories, loadSecrets, loadTokensAndAudit]);
+            }, [loadSummary, loadServers, loadMemories, loadHandoffs, loadSecrets, loadTokensAndAudit]);
 
             useEffect(() => { if (auth.ok && canView) loadSummary(); }, [auth.ok, canView, loadSummary]);
             useEffect(() => { if (auth.ok && canView) loadServers(); }, [auth.ok, canView, loadServers]);
             useEffect(() => { if (auth.ok && canView) loadMemories(); }, [auth.ok, canView, loadMemories]);
+            useEffect(() => { if (auth.ok && canView) loadHandoffs(); }, [auth.ok, canView, loadHandoffs]);
             useEffect(() => { if (auth.ok && canView) loadSecrets(); }, [auth.ok, canView, loadSecrets]);
             useEffect(() => { if (auth.ok && canView) loadTokensAndAudit(); }, [auth.ok, canView, loadTokensAndAudit]);
 
@@ -1189,6 +1389,14 @@
                         setMemoryDetail(full);
                     } catch (e) {
                         setMemoryQuery(hit.key);
+                    }
+                } else if (hit.type === 'handoff') {
+                    switchTab('handoffs');
+                    const found = handoffs.find(h => h.id === hit.id || h.project === hit.key);
+                    if (found) setHandoffDetail(found);
+                    else {
+                        setHandoffStatus('all');
+                        setHandoffQuery(hit.key);
                     }
                 } else if (hit.type === 'secret') {
                     switchTab('secrets');
@@ -1316,6 +1524,143 @@
                     message.success('记忆条目已删除');
                     loadSummary();
                     loadMemories();
+                } catch (e) {
+                    message.error(e.message);
+                }
+            };
+
+            const openMemoryRevisions = async (mem) => {
+                if (!mem) return;
+                setRevDrawer({ open: true, loading: true, memory: mem, items: [], selected: null, viewMode: 'diff', rollingBack: false });
+                try {
+                    const [latestMem, revs] = await Promise.all([
+                        api('/api/vault/memories/' + mem.id),
+                        api('/api/vault/memories/' + mem.id + '/revisions')
+                    ]);
+                    const list = Array.isArray(revs) ? revs : [];
+                    setRevDrawer({
+                        open: true,
+                        loading: false,
+                        memory: latestMem || mem,
+                        items: list,
+                        selected: list.length > 0 ? list[0] : null,
+                        viewMode: 'diff',
+                        rollingBack: false
+                    });
+                } catch (e) {
+                    setRevDrawer(prev => ({ ...prev, loading: false }));
+                    message.error(e.message);
+                }
+            };
+
+            const rollbackMemoryRevision = async (mem, rev) => {
+                if (!mem || !rev) return;
+                setRevDrawer(prev => ({ ...prev, rollingBack: true }));
+                try {
+                    const res = await api(`/api/vault/memories/${mem.id}/revisions/${rev.id}/rollback`, 'POST');
+                    const updatedMem = res && res.memory ? res.memory : mem;
+                    message.success(`已回滚到历史版本 v${rev.version}（回滚前内容已自动留存快照）`);
+                    if (memoryDetail && memoryDetail.id === updatedMem.id) {
+                        setMemoryDetail(updatedMem);
+                    }
+                    loadSummary();
+                    loadMemories();
+                    loadTokensAndAudit();
+                    const revs = await api('/api/vault/memories/' + updatedMem.id + '/revisions');
+                    const list = Array.isArray(revs) ? revs : [];
+                    setRevDrawer(prev => ({
+                        ...prev,
+                        memory: updatedMem,
+                        items: list,
+                        selected: list.length > 0 ? list[0] : null,
+                        rollingBack: false
+                    }));
+                } catch (e) {
+                    setRevDrawer(prev => ({ ...prev, rollingBack: false }));
+                    message.error(e.message);
+                }
+            };
+
+            const openHandoffModal = (mode, record) => {
+                setHandoffModal({ mode, record });
+                if (mode === 'edit' && record) {
+                    handoffForm.setFieldsValue({
+                        project: record.project,
+                        title: record.title,
+                        status: record.status || 'in_progress',
+                        branch: record.branch || '',
+                        source_agent: record.source_agent || '',
+                        summary: record.summary || '',
+                        done_text: formatLines(record.done),
+                        next_steps_text: formatLines(record.next_steps),
+                        blockers_text: formatLines(record.blockers),
+                        touched_files_text: formatLines(record.touched_files),
+                        notes: record.notes || ''
+                    });
+                } else {
+                    handoffForm.resetFields();
+                    handoffForm.setFieldsValue({
+                        status: 'in_progress',
+                        source_agent: auth.user ? ('web:' + auth.user.username) : ''
+                    });
+                }
+            };
+
+            const saveHandoff = async () => {
+                try {
+                    const vals = await handoffForm.validateFields();
+                    setSaving(true);
+                    const payload = {
+                        project: vals.project,
+                        title: vals.title,
+                        status: vals.status,
+                        branch: vals.branch || '',
+                        source_agent: vals.source_agent || '',
+                        summary: vals.summary || '',
+                        done: parseLines(vals.done_text),
+                        next_steps: parseLines(vals.next_steps_text),
+                        blockers: parseLines(vals.blockers_text),
+                        touched_files: parseLines(vals.touched_files_text),
+                        notes: vals.notes || ''
+                    };
+                    let saved;
+                    if (handoffModal.mode === 'edit') {
+                        saved = await api('/api/vault/handoffs/' + handoffModal.record.id, 'PUT', payload);
+                        message.success('任务接力棒已更新');
+                    } else {
+                        saved = await api('/api/vault/handoffs', 'POST', payload);
+                        message.success('任务接力棒已保存');
+                    }
+                    setHandoffModal(null);
+                    if (handoffDetail && saved && handoffDetail.id === saved.id) setHandoffDetail(saved);
+                    loadSummary();
+                    loadHandoffs();
+                } catch (e) {
+                    if (e && e.message) message.error(e.message);
+                } finally {
+                    setSaving(false);
+                }
+            };
+
+            const updateHandoffStatus = async (record, nextStatus) => {
+                try {
+                    const updated = await api(`/api/vault/handoffs/${record.id}/status`, 'POST', { status: nextStatus });
+                    message.success(`状态已更新为「${handoffMeta(nextStatus).label}」`);
+                    if (handoffDetail && handoffDetail.id === record.id) setHandoffDetail(updated);
+                    loadSummary();
+                    loadHandoffs();
+                } catch (e) {
+                    message.error(e.message);
+                }
+            };
+
+            const deleteHandoff = async (id) => {
+                try {
+                    await api('/api/vault/handoffs/' + id, 'DELETE');
+                    message.success('任务接力棒已删除');
+                    if (handoffDetail && handoffDetail.id === id) setHandoffDetail(null);
+                    loadSummary();
+                    loadHandoffs();
                 } catch (e) {
                     message.error(e.message);
                 }
@@ -1599,13 +1944,86 @@
                 {
                     title: '操作',
                     key: 'act',
-                    width: 160,
+                    width: 210,
                     render: (_, r) => (
                         <Space size={4}>
                             <Button size="small" onClick={() => { setMemoryViewMode('rendered'); setMemoryDetail(r); }}>查看</Button>
+                            <Tooltip title="查看历史快照与一键回滚">
+                                <Button size="small" icon={<UIIcon name="HistoryOutlined" />} onClick={() => openMemoryRevisions(r)} />
+                            </Tooltip>
                             {canManage && <Button size="small" icon={<UIIcon name="EditOutlined" />} onClick={() => openMemoryModal('edit', r)} />}
                             {canManage && (
                                 <Popconfirm title="确认删除该条共享记忆？" onConfirm={() => deleteMemory(r.id)}>
+                                    <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} />
+                                </Popconfirm>
+                            )}
+                        </Space>
+                    )
+                }
+            ];
+
+            const handoffColumns = [
+                {
+                    title: '项目 / 接力任务',
+                    key: 'project',
+                    render: (_, r) => (
+                        <div>
+                            <Space size={6} wrap>
+                                <span className="code-pill">{r.project}</span>
+                                <Tag color={handoffMeta(r.status).color}>{handoffMeta(r.status).label}</Tag>
+                                <a onClick={() => setHandoffDetail(r)} style={{ fontWeight: 600 }}>{r.title}</a>
+                            </Space>
+                            {r.summary && <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 4 }}>{r.summary}</div>}
+                        </div>
+                    )
+                },
+                {
+                    title: '分支 / 来源 Agent',
+                    key: 'meta',
+                    width: 200,
+                    render: (_, r) => (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                            {r.branch ? <span className="mono">{r.branch}</span> : <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>未标分支</span>}
+                            {r.source_agent && <Tag color="purple" style={{ width: 'fit-content' }}>{r.source_agent}</Tag>}
+                        </div>
+                    )
+                },
+                {
+                    title: '清单进度',
+                    key: 'progress',
+                    width: 195,
+                    render: (_, r) => (
+                        <Space size={[4, 4]} wrap>
+                            <Tag color="green">完成 {(r.done || []).length}</Tag>
+                            <Tag color="blue">下一步 {(r.next_steps || []).length}</Tag>
+                            {(r.blockers || []).length > 0 && <Tag color="red">阻塞 {r.blockers.length}</Tag>}
+                        </Space>
+                    )
+                },
+                {
+                    title: '更新时间',
+                    dataIndex: 'updated_at',
+                    width: 160,
+                    render: v => <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>{fmtTime(v)}</span>
+                },
+                {
+                    title: '操作',
+                    key: 'act',
+                    width: 280,
+                    render: (_, r) => (
+                        <Space size={4} wrap>
+                            <Tooltip title="复制给下一个 Agent 的一句接力口令">
+                                <Button size="small" type="primary" ghost icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(buildHandoffPrompt(r.project), '接力口令')}>接力口令</Button>
+                            </Tooltip>
+                            <Button size="small" onClick={() => setHandoffDetail(r)}>详情</Button>
+                            {canManage && r.status !== 'done' && (
+                                <Tooltip title="标记为已完成">
+                                    <Button size="small" icon={<UIIcon name="CheckOutlined" />} onClick={() => updateHandoffStatus(r, 'done')} />
+                                </Tooltip>
+                            )}
+                            {canManage && <Button size="small" icon={<UIIcon name="EditOutlined" />} onClick={() => openHandoffModal('edit', r)} />}
+                            {canManage && (
+                                <Popconfirm title="确认删除该条任务接力棒？" onConfirm={() => deleteHandoff(r.id)}>
                                     <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} />
                                 </Popconfirm>
                             )}
@@ -1895,7 +2313,12 @@
                                     <div className="stat-box" onClick={() => switchTab('memories')}>
                                         <div className="stat-label"><UIIcon name="BookOutlined" />跨 Agent 共享记忆</div>
                                         <div className="stat-value">{summary ? summary.memories_count : '-'}</div>
-                                        <div className="stat-sub">项目档案、规范、个人偏好</div>
+                                        <div className="stat-sub">
+                                            <span>项目档案、规范与偏好</span>
+                                            <span className="stat-link" onClick={(e) => { e.stopPropagation(); switchTab('handoffs'); }}>
+                                                活跃接力：{summary ? (summary.active_handoffs_count || 0) : '-'}
+                                            </span>
+                                        </div>
                                     </div>
                                     <div className="stat-box" onClick={() => { switchTab('secrets'); setSecretQuickFilter('all'); }}>
                                         <div className="stat-label"><UIIcon name="LockOutlined" />加密密钥（AES-256-GCM）</div>
@@ -2070,7 +2493,10 @@
                                                                             {r.summary && <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>{r.summary}</div>}
                                                                             <Space size={[4, 4]} wrap>{(r.tags || []).map(t => <Tag key={t}>{t}</Tag>)}</Space>
                                                                             <div className="m-card-foot">
-                                                                                <Button size="small" onClick={() => { setMemoryViewMode('rendered'); setMemoryDetail(r); }}>阅读</Button>
+                                                                                <Space size={6}>
+                                                                                    <Button size="small" onClick={() => { setMemoryViewMode('rendered'); setMemoryDetail(r); }}>阅读</Button>
+                                                                                    <Button size="small" icon={<UIIcon name="HistoryOutlined" />} onClick={() => openMemoryRevisions(r)}>历史</Button>
+                                                                                </Space>
                                                                                 {canManage && (
                                                                                     <Space size={6}>
                                                                                         <Button size="small" icon={<UIIcon name="EditOutlined" />} onClick={() => openMemoryModal('edit', r)} />
@@ -2094,6 +2520,99 @@
                                                                 scroll={{ x: 760 }}
                                                                 pagination={{ pageSize: 15, hideOnSinglePage: true }}
                                                                 locale={{ emptyText: <Empty description="暂无共享记忆，适合沉淀项目档案、开发规范与个人偏好" /> }}
+                                                            />
+                                                        )}
+                                                    </div>
+                                                )
+                                            },
+                                            {
+                                                key: 'handoffs',
+                                                label: `任务接力 (${handoffs.length})`,
+                                                children: (
+                                                    <div>
+                                                        <div className="toolbar">
+                                                            <div className="toolbar-filters">
+                                                                <Segmented
+                                                                    size="small"
+                                                                    value={handoffStatus}
+                                                                    onChange={setHandoffStatus}
+                                                                    options={[
+                                                                        { value: 'active', label: '活跃' },
+                                                                        { value: 'all', label: '全部' },
+                                                                        { value: 'in_progress', label: '进行中' },
+                                                                        { value: 'blocked', label: '阻塞' },
+                                                                        { value: 'ready_for_review', label: '待验收' },
+                                                                        { value: 'done', label: '已完成' }
+                                                                    ]}
+                                                                />
+                                                                <Input
+                                                                    allowClear
+                                                                    prefix={<UIIcon name="SearchOutlined" />}
+                                                                    placeholder="搜索项目名、标题、分支或摘要..."
+                                                                    style={{ width: isMobile ? '100%' : 240 }}
+                                                                    value={handoffQuery}
+                                                                    onChange={e => setHandoffQuery(e.target.value)}
+                                                                />
+                                                            </div>
+                                                            {canManage && (
+                                                                <Button type="primary" icon={<UIIcon name="PlusOutlined" />} onClick={() => openHandoffModal('create')}>
+                                                                    新建接力棒
+                                                                </Button>
+                                                            )}
+                                                        </div>
+                                                        <Alert
+                                                            type="info"
+                                                            showIcon
+                                                            style={{ marginBottom: 12 }}
+                                                            message="跨 Agent 无缝接力：一个 Agent 做到一半调用 save_handoff 保存当前进度后，点「接力口令」复制一句话发给另一个 Agent（Antigravity / Codex / WorkBuddy / ZCode），对方即刻接手继续干。"
+                                                        />
+                                                        {isMobile ? (
+                                                            handoffsLoading ? <div style={{ textAlign: 'center', padding: 24 }}><Spin /></div> :
+                                                            handoffs.length === 0 ? <Empty description="暂无匹配的任务接力棒" /> : (
+                                                                <div className="m-card-list">
+                                                                    {handoffs.map(r => (
+                                                                        <div className="m-card" key={r.id}>
+                                                                            <Space size={6} wrap>
+                                                                                <span className="code-pill">{r.project}</span>
+                                                                                <Tag color={handoffMeta(r.status).color}>{handoffMeta(r.status).label}</Tag>
+                                                                                {r.source_agent && <Tag color="purple">{r.source_agent}</Tag>}
+                                                                            </Space>
+                                                                            <strong onClick={() => setHandoffDetail(r)}>{r.title}</strong>
+                                                                            {r.branch && <div className="mono">分支：{r.branch}</div>}
+                                                                            {r.summary && <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>{r.summary}</div>}
+                                                                            <Space size={[4, 4]} wrap>
+                                                                                <Tag color="green">完成 {(r.done || []).length}</Tag>
+                                                                                <Tag color="blue">下一步 {(r.next_steps || []).length}</Tag>
+                                                                                {(r.blockers || []).length > 0 && <Tag color="red">阻塞 {r.blockers.length}</Tag>}
+                                                                            </Space>
+                                                                            <div className="m-card-foot">
+                                                                                <Space size={6}>
+                                                                                    <Button size="small" type="primary" ghost icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(buildHandoffPrompt(r.project), '接力口令')}>接力口令</Button>
+                                                                                    <Button size="small" onClick={() => setHandoffDetail(r)}>详情</Button>
+                                                                                </Space>
+                                                                                {canManage && (
+                                                                                    <Space size={6}>
+                                                                                        <Button size="small" icon={<UIIcon name="EditOutlined" />} onClick={() => openHandoffModal('edit', r)} />
+                                                                                        <Popconfirm title="确认删除该接力棒？" onConfirm={() => deleteHandoff(r.id)}>
+                                                                                            <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} />
+                                                                                        </Popconfirm>
+                                                                                    </Space>
+                                                                                )}
+                                                                            </div>
+                                                                        </div>
+                                                                    ))}
+                                                                </div>
+                                                            )
+                                                        ) : (
+                                                            <Table
+                                                                rowKey="id"
+                                                                size="middle"
+                                                                loading={handoffsLoading}
+                                                                dataSource={handoffs}
+                                                                columns={handoffColumns}
+                                                                scroll={{ x: 860 }}
+                                                                pagination={{ pageSize: 12, hideOnSinglePage: true }}
+                                                                locale={{ emptyText: <Empty description="暂无活跃任务接力棒，可由 Agent 调用 save_handoff 自动生成或在此手动新建" /> }}
                                                             />
                                                         )}
                                                     </div>
@@ -2310,7 +2829,7 @@
 
                     {/* Ctrl+K 全局跨库检索弹窗 */}
                     <Modal
-                        title="全局跨库检索（服务器 / 共享记忆 / 脱敏密钥）"
+                        title="全局跨库检索（服务器 / 共享记忆 / 任务接力 / 脱敏密钥）"
                         open={globalSearchOpen}
                         onCancel={() => setGlobalSearchOpen(false)}
                         footer={null}
@@ -2337,11 +2856,14 @@
                                     <div className="search-hit" key={`${hit.type}_${hit.id}`} onClick={() => openGlobalHit(hit)}>
                                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                                             <Space size={6} wrap>
-                                                <Tag color={hit.type === 'server' ? 'blue' : hit.type === 'memory' ? 'geekblue' : 'orange'}>
-                                                    {hit.type === 'server' ? '服务器' : hit.type === 'memory' ? '记忆' : '密钥'}
+                                                <Tag color={hit.type === 'server' ? 'blue' : hit.type === 'memory' ? 'geekblue' : hit.type === 'handoff' ? 'cyan' : 'orange'}>
+                                                    {hit.type === 'server' ? '服务器' : hit.type === 'memory' ? '记忆' : hit.type === 'handoff' ? '接力' : '密钥'}
                                                 </Tag>
                                                 <span className="code-pill">{hit.key}</span>
                                                 <strong>{hit.title}</strong>
+                                                {hit.type === 'handoff' && hit.category && (
+                                                    <Tag color={handoffMeta(hit.category).color}>{handoffMeta(hit.category).label}</Tag>
+                                                )}
                                                 {hit.env && <Tag color={envMeta(hit.env).color}>{hit.env}</Tag>}
                                                 {hit.type === 'secret' && (
                                                     <Tag color={hit.agent_readable ? 'success' : 'default'}>{hit.agent_readable ? 'Agent可读' : '仅Web'}</Tag>
@@ -2501,6 +3023,7 @@
                                         { value: 'raw', label: '原文' }
                                     ]}
                                 />
+                                <Button size="small" icon={<UIIcon name="HistoryOutlined" />} onClick={() => openMemoryRevisions(memoryDetail)}>历史版本</Button>
                                 <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(memoryDetail.content, '记忆正文')}>复制</Button>
                                 {canManage && <Button size="small" type="primary" onClick={() => { const r = memoryDetail; setMemoryDetail(null); openMemoryModal('edit', r); }}>编辑</Button>}
                             </Space>
@@ -2523,6 +3046,230 @@
                                 </div>
                             </div>
                         )}
+                    </Drawer>
+
+                    {/* 记忆历史版本与一键回滚抽屉 */}
+                    <Drawer
+                        title={revDrawer.memory ? `历史版本与回滚：${revDrawer.memory.title}` : '历史版本'}
+                        open={revDrawer.open}
+                        onClose={() => setRevDrawer(prev => ({ ...prev, open: false }))}
+                        width={isMobile ? '100vw' : 960}
+                        extra={revDrawer.selected && (
+                            <Space size={8} wrap>
+                                <Segmented
+                                    size="small"
+                                    value={revDrawer.viewMode}
+                                    onChange={v => setRevDrawer(prev => ({ ...prev, viewMode: v }))}
+                                    options={[
+                                        { value: 'diff', label: '回滚差异' },
+                                        { value: 'rendered', label: '历史渲染' },
+                                        { value: 'raw', label: '历史原文' }
+                                    ]}
+                                />
+                                {canManage && (
+                                    <Popconfirm
+                                        title={`确认将记忆回滚到历史版本 v${revDrawer.selected.version}？`}
+                                        description="回滚前系统会自动把当前线上内容存为最新快照，随时可以再次切回。"
+                                        onConfirm={() => rollbackMemoryRevision(revDrawer.memory, revDrawer.selected)}
+                                    >
+                                        <Button size="small" type="primary" danger loading={revDrawer.rollingBack} icon={<UIIcon name="RollbackOutlined" />}>
+                                            回滚到 v{revDrawer.selected.version}
+                                        </Button>
+                                    </Popconfirm>
+                                )}
+                            </Space>
+                        )}
+                    >
+                        {revDrawer.loading ? (
+                            <div style={{ textAlign: 'center', padding: 36 }}><Spin tip="加载历史快照中..." /></div>
+                        ) : revDrawer.items.length === 0 ? (
+                            <Empty description="该条记忆暂无历史修订快照（下次 Web 编辑或 Agent 调用 upsert_memory 更新时会自动留存最近 20 个版本）" />
+                        ) : (
+                            <div className="rev-grid">
+                                <div className="rev-list">
+                                    {revDrawer.items.map(rev => (
+                                        <div
+                                            key={rev.id}
+                                            className={`rev-item ${revDrawer.selected && revDrawer.selected.id === rev.id ? 'active' : ''}`}
+                                            onClick={() => setRevDrawer(prev => ({ ...prev, selected: rev }))}
+                                        >
+                                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                                                <Space size={4}>
+                                                    <Tag color="blue" style={{ margin: 0 }}>v{rev.version}</Tag>
+                                                    <Tag color={rev.actor_type === 'agent_token' ? 'purple' : 'default'} style={{ margin: 0 }}>
+                                                        {rev.actor_type === 'agent_token' ? 'Agent' : 'Web'}
+                                                    </Tag>
+                                                </Space>
+                                                <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>{fmtTime(rev.created_at).slice(5)}</span>
+                                            </div>
+                                            {rev.actor_name && <div className="mono" style={{ marginTop: 4, fontSize: 11 }}>{rev.actor_name}</div>}
+                                            {rev.change_note && <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 3 }}>{rev.change_note}</div>}
+                                        </div>
+                                    ))}
+                                </div>
+                                <div>
+                                    {revDrawer.selected && (
+                                        <div>
+                                            <Descriptions bordered size="small" column={isMobile ? 1 : 2} style={{ marginBottom: 12 }}>
+                                                <Descriptions.Item label="快照版本">v{revDrawer.selected.version}（保存于 {fmtTime(revDrawer.selected.created_at)}）</Descriptions.Item>
+                                                <Descriptions.Item label="修改来源">
+                                                    {revDrawer.selected.actor_type === 'agent_token' ? 'Agent 写入前快照' : 'Web 修改前快照'}
+                                                    {revDrawer.selected.actor_name ? ` · ${revDrawer.selected.actor_name}` : ''}
+                                                </Descriptions.Item>
+                                                <Descriptions.Item label="历史标题">{revDrawer.selected.title}</Descriptions.Item>
+                                                <Descriptions.Item label="变更说明">{revDrawer.selected.change_note || '-'}</Descriptions.Item>
+                                            </Descriptions>
+                                            {revDrawer.viewMode === 'diff' && (
+                                                <SimpleLineDiff
+                                                    currentText={revDrawer.memory ? revDrawer.memory.content : ''}
+                                                    targetText={revDrawer.selected.content}
+                                                />
+                                            )}
+                                            {revDrawer.viewMode === 'rendered' && <SafeMarkdownView content={revDrawer.selected.content} />}
+                                            {revDrawer.viewMode === 'raw' && <div className="mem-raw-box">{revDrawer.selected.content || '（无正文）'}</div>}
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+                    </Drawer>
+
+                    {/* 任务接力棒详情抽屉 */}
+                    <Drawer
+                        title={handoffDetail ? `${handoffDetail.title} (${handoffDetail.project})` : '任务接力详情'}
+                        open={!!handoffDetail}
+                        onClose={() => setHandoffDetail(null)}
+                        width={isMobile ? '95vw' : 700}
+                        extra={handoffDetail && (
+                            <Space size={6} wrap>
+                                <Button size="small" type="primary" ghost icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(buildHandoffPrompt(handoffDetail.project), '接力口令')}>
+                                    复制接力口令
+                                </Button>
+                                {canManage && (
+                                    <Select
+                                        size="small"
+                                        style={{ width: 100 }}
+                                        value={handoffDetail.status}
+                                        onChange={v => updateHandoffStatus(handoffDetail, v)}
+                                        options={HANDOFF_STATUS_OPTIONS.map(s => ({ value: s.value, label: s.label }))}
+                                    />
+                                )}
+                                {canManage && <Button size="small" type="primary" onClick={() => { const r = handoffDetail; openHandoffModal('edit', r); }}>编辑</Button>}
+                            </Space>
+                        )}
+                    >
+                        {handoffDetail && (
+                            <div>
+                                <Descriptions bordered size="small" column={isMobile ? 1 : 2} style={{ marginBottom: 14 }}>
+                                    <Descriptions.Item label="项目标识"><span className="code-pill">{handoffDetail.project}</span></Descriptions.Item>
+                                    <Descriptions.Item label="当前状态"><Tag color={handoffMeta(handoffDetail.status).color}>{handoffMeta(handoffDetail.status).label}</Tag></Descriptions.Item>
+                                    <Descriptions.Item label="Git 分支"><span className="mono">{handoffDetail.branch || '-'}</span></Descriptions.Item>
+                                    <Descriptions.Item label="交接来源">{handoffDetail.source_agent || '-'}</Descriptions.Item>
+                                    <Descriptions.Item label="最后更新" span={isMobile ? 1 : 2}>{fmtTime(handoffDetail.updated_at)}</Descriptions.Item>
+                                </Descriptions>
+
+                                {handoffDetail.summary && <Alert type="info" showIcon message={handoffDetail.summary} style={{ marginBottom: 14 }} />}
+
+                                {(handoffDetail.blockers || []).length > 0 && (
+                                    <Alert
+                                        type="error"
+                                        showIcon
+                                        style={{ marginBottom: 14 }}
+                                        message="当前阻塞 / 待确认决策"
+                                        description={<ul className="handoff-list">{handoffDetail.blockers.map((b, i) => <li key={i}>{b}</li>)}</ul>}
+                                    />
+                                )}
+
+                                <Divider orientation="left">下一步待办（{(handoffDetail.next_steps || []).length}）</Divider>
+                                {(handoffDetail.next_steps || []).length === 0 ? (
+                                    <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无下一步待办" />
+                                ) : (
+                                    <ol className="handoff-list">{handoffDetail.next_steps.map((it, i) => <li key={i}>{it}</li>)}</ol>
+                                )}
+
+                                <Divider orientation="left">已完成事项（{(handoffDetail.done || []).length}）</Divider>
+                                {(handoffDetail.done || []).length === 0 ? (
+                                    <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无已完成记录" />
+                                ) : (
+                                    <ul className="handoff-list">{handoffDetail.done.map((it, i) => <li key={i}>{it}</li>)}</ul>
+                                )}
+
+                                {(handoffDetail.touched_files || []).length > 0 && (
+                                    <React.Fragment>
+                                        <Divider orientation="left">关键改动文件（{handoffDetail.touched_files.length}）</Divider>
+                                        <Space size={[6, 6]} wrap>
+                                            {handoffDetail.touched_files.map((f, i) => <span className="code-pill" key={i}>{f}</span>)}
+                                        </Space>
+                                    </React.Fragment>
+                                )}
+
+                                {handoffDetail.notes && (
+                                    <React.Fragment>
+                                        <Divider orientation="left">补充交接备注</Divider>
+                                        <SafeMarkdownView content={handoffDetail.notes} />
+                                    </React.Fragment>
+                                )}
+                            </div>
+                        )}
+                    </Drawer>
+
+                    {/* 任务接力棒新增/编辑抽屉 */}
+                    <Drawer
+                        title={handoffModal?.mode === 'edit' ? '编辑任务接力棒' : '新建任务接力棒'}
+                        open={!!handoffModal}
+                        onClose={() => setHandoffModal(null)}
+                        width={isMobile ? '100vw' : 720}
+                        destroyOnClose
+                        extra={
+                            <Space>
+                                <Button onClick={() => setHandoffModal(null)}>取消</Button>
+                                <Button type="primary" loading={saving} onClick={saveHandoff}>保存</Button>
+                            </Space>
+                        }
+                    >
+                        <Form form={handoffForm} layout="vertical">
+                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
+                                <Form.Item name="project" label="项目标识 project（每个项目唯一）" rules={[{ required: true, message: '请输入项目标识' }]}>
+                                    <Input placeholder="如 server-status 或 my-app" />
+                                </Form.Item>
+                                <Form.Item name="status" label="接力状态">
+                                    <Select options={HANDOFF_STATUS_OPTIONS.map(s => ({ value: s.value, label: s.label }))} />
+                                </Form.Item>
+                            </div>
+                            <Form.Item name="title" label="当前任务标题" rules={[{ required: true, message: '请输入任务标题' }]}>
+                                <Input placeholder="例如：支付回调幂等改造与联调" />
+                            </Form.Item>
+                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
+                                <Form.Item name="branch" label="Git 分支（可选）">
+                                    <Input placeholder="如 feat/payment-idempotency" />
+                                </Form.Item>
+                                <Form.Item name="source_agent" label="交接来源（可选）">
+                                    <Input placeholder="如 antigravity-win / codex-win" />
+                                </Form.Item>
+                            </div>
+                            <Form.Item name="summary" label="一句话进展摘要">
+                                <Input placeholder="交代目前做到哪一步、最关键的背景是什么" />
+                            </Form.Item>
+                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
+                                <Form.Item name="done_text" label="已完成事项（每行一条）">
+                                    <Input.TextArea rows={4} placeholder={"完成数据库表迁移\n单测全部通过"} />
+                                </Form.Item>
+                                <Form.Item name="next_steps_text" label="下一步待办（每行一条，按顺序）">
+                                    <Input.TextArea rows={4} placeholder={"联调前端下单页\n部署测试环境验证"} />
+                                </Form.Item>
+                            </div>
+                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
+                                <Form.Item name="blockers_text" label="阻塞点 / 待确认（每行一条，无则留空）">
+                                    <Input.TextArea rows={3} placeholder="等待确认回调超时策略" />
+                                </Form.Item>
+                                <Form.Item name="touched_files_text" label="关键改动文件（每行一个路径）">
+                                    <Input.TextArea rows={3} placeholder={"backend/service/pay.go\nfrontend/src/pay.tsx"} />
+                                </Form.Item>
+                            </div>
+                            <Form.Item name="notes" label="补充备注（Markdown，严禁写明文密钥）">
+                                <Input.TextArea rows={4} placeholder="可附排查命令、测试命令或环境注意事项" />
+                            </Form.Item>
+                        </Form>
                     </Drawer>
 
                     {/* 记忆新增/编辑宽抽屉（左右分栏实时预览 + 快捷模板） */}
@@ -2712,7 +3459,10 @@
                                                 共享记忆读取：{tokenPreview.data.can_read_memories ? `可读 (${tokenPreview.data.memories_count} 条)` : '禁止'}
                                             </Tag>
                                             <Tag color={tokenPreview.data.can_write_memories ? 'purple' : 'default'}>
-                                                共享记忆写入：{tokenPreview.data.can_write_memories ? '允许 (upsert_memory，禁删)' : '只读'}
+                                                共享记忆写入：{tokenPreview.data.can_write_memories ? '允许 (upsert_memory / save_handoff，禁删)' : '只读'}
+                                            </Tag>
+                                            <Tag color={tokenPreview.data.can_read_ops ? 'cyan' : 'default'}>
+                                                实时运维副驾驶：{tokenPreview.data.can_read_ops ? '允许 (ops:read，只读)' : '未开放'}
                                             </Tag>
                                         </Space>
                                     </Descriptions.Item>

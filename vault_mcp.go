@@ -415,8 +415,14 @@ func handleMCPInitialize(req *mcpRequest, tok *VaultToken, clientIP string) *mcp
 	}
 
 	instructions := "这是用户的家庭服务器共享知识与密钥库（home-vault）。请优先使用 vault_search / list_servers / list_memories / list_secrets 检索元数据；仅在确实需要某条密钥值时再按名称调用 get_secret，且切勿将明文密钥写入代码仓库、提交记录或公开日志。"
+	if tok.HasScope("memory:read") {
+		instructions += "跨 Agent 切换开发同一项目时，优先调用 list_handoffs / get_handoff 读取最近的任务接力棒。"
+	}
 	if tok.HasScope("memory:write") {
-		instructions += "当前令牌已授权 memory:write：当沉淀出新的跨项目重要结论、踩坑记录或用户明确要求记住/同步信息时，可调用 upsert_memory 写回共享记忆（修改已有记忆优先传 append: true 避免覆盖旧内容，且严禁将密码、Token 或私钥写入普通记忆）。"
+		instructions += "当前令牌已授权 memory:write：沉淀跨项目重要结论或用户要求记住信息时可调用 upsert_memory 写回共享记忆（更新已有条目优先传 append: true，严禁写入密码、Token 或私钥）；阶段暂停或准备交接给其他 Agent 时可调用 save_handoff 更新项目接力棒。"
+	}
+	if tok.HasScope("ops:read") {
+		instructions += "当前令牌已授权 ops:read（只读运维副驾驶）：排查家庭服务器健康、Docker 容器异常、监听端口冲突或近期告警时，可直接调用 server_health / docker_status / ports_and_services / recent_alerts。"
 	}
 
 	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.initialize", "mcp", negotiated, "allow", "", false)
@@ -440,17 +446,17 @@ func handleMCPInitialize(req *mcpRequest, tok *VaultToken, clientIP string) *mcp
 // ==================== 工具定义（按 Token Scope 动态暴露）====================
 
 func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
-	tools := make([]mcpToolDef, 0, 7)
+	tools := make([]mcpToolDef, 0, 15)
 
 	if tok.HasScope("server:read") || tok.HasScope("memory:read") || tok.HasScope("secret:read") {
 		tools = append(tools, mcpToolDef{
 			Name:        "vault_search",
-			Description: "跨服务器资产、共享记忆与授权密钥元数据联合检索。密钥条目仅返回名称、环境、说明与脱敏预览，不返回明文。",
+			Description: "跨服务器资产、共享记忆、任务接力棒与授权密钥元数据联合检索。密钥条目仅返回名称、环境、说明与脱敏预览，不返回明文。",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
-					"query": map[string]interface{}{"type": "string", "description": "搜索关键词（支持别名、标题、标签、摘要、服务名等）"},
-					"type":  map[string]interface{}{"type": "string", "enum": []string{"all", "server", "memory", "secret"}, "description": "限定检索类型，默认 all"},
+					"query": map[string]interface{}{"type": "string", "description": "搜索关键词（支持别名、标题、标签、摘要、项目名、服务名等）"},
+					"type":  map[string]interface{}{"type": "string", "enum": []string{"all", "server", "memory", "handoff", "secret"}, "description": "限定检索类型，默认 all"},
 					"tag":   map[string]interface{}{"type": "string", "description": "按标签精确过滤"},
 					"limit": map[string]interface{}{"type": "integer", "description": "返回条数上限（1~30，默认 10）"},
 				},
@@ -512,28 +518,74 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 					"required": []string{"slug"},
 				},
 			},
+			mcpToolDef{
+				Name:        "list_handoffs",
+				Description: "列出跨 Agent 共享的项目任务接力棒摘要（阻塞/进行中/待验收优先），便于换 Agent 时立即接手上下文。",
+				InputSchema: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"status": map[string]interface{}{"type": "string", "enum": []string{"active", "all", "in_progress", "blocked", "ready_for_review", "done", "archived"}, "description": "按状态过滤，默认 active（仅未完成项）"},
+						"query":  map[string]interface{}{"type": "string", "description": "按项目名、标题、分支或摘要搜索"},
+						"limit":  map[string]interface{}{"type": "integer", "description": "返回上限（默认 20，最大 50）"},
+					},
+				},
+			},
+			mcpToolDef{
+				Name:        "get_handoff",
+				Description: "按项目标识（project）或 ID 读取完整任务接力棒，包括当前分支、已完成项、下一步清单、阻塞点、改动文件与交接备注。",
+				InputSchema: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"project": map[string]interface{}{"type": "string", "description": "项目标识（如 server-status / my-app）或接力单 ID"},
+					},
+					"required": []string{"project"},
+				},
+			},
 		)
 	}
 
 	if tok.HasScope("memory:write") {
-		tools = append(tools, mcpToolDef{
-			Name:        "upsert_memory",
-			Description: "新增、更新或追加一条跨 Agent 共享记忆（如新项目架构、排障结论、部署约定、个人偏好）。对已有条目增量补充时请优先传 append=true 以保留原内容；严禁写入任何密码、API Key、Token 或私钥。",
-			InputSchema: map[string]interface{}{
-				"type": "object",
-				"properties": map[string]interface{}{
-					"slug":     map[string]interface{}{"type": "string", "description": "唯一标识（仅字母/数字/._:/-，如 project-xxx 或 ops-nginx-fix）"},
-					"title":    map[string]interface{}{"type": "string", "description": "标题（新建时建议填写；更新/追加已有条目时留空则保留原标题）"},
-					"category": map[string]interface{}{"type": "string", "enum": []string{"server", "project", "network", "account", "command", "preference", "note"}, "description": "分类（默认 note，更新时留空保留原分类）"},
-					"tags":     map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "标签列表（append=true 时与原标签合并去重）"},
-					"summary":  map[string]interface{}{"type": "string", "description": "一句话摘要（供其他 Agent 快速检索命中）"},
-					"content":  map[string]interface{}{"type": "string", "description": "Markdown 正文内容（严禁包含密钥/私钥）"},
-					"append":   map[string]interface{}{"type": "boolean", "description": "为 true 时追加到已有记忆末尾而非整篇覆盖（推荐用于增量补充）"},
-					"reason":   map[string]interface{}{"type": "string", "description": "简短说明本次写入来源或原因（写入审计日志）"},
+		tools = append(tools,
+			mcpToolDef{
+				Name:        "upsert_memory",
+				Description: "新增、更新或追加一条跨 Agent 共享记忆（如新项目架构、排障结论、部署约定、个人偏好）。对已有条目增量补充时请优先传 append=true 以保留原内容；严禁写入任何密码、API Key、Token 或私钥。",
+				InputSchema: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"slug":     map[string]interface{}{"type": "string", "description": "唯一标识（仅字母/数字/._:/-，如 project-xxx 或 ops-nginx-fix）"},
+						"title":    map[string]interface{}{"type": "string", "description": "标题（新建时建议填写；更新/追加已有条目时留空则保留原标题）"},
+						"category": map[string]interface{}{"type": "string", "enum": []string{"server", "project", "network", "account", "command", "preference", "note"}, "description": "分类（默认 note，更新时留空保留原分类）"},
+						"tags":     map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "标签列表（append=true 时与原标签合并去重）"},
+						"summary":  map[string]interface{}{"type": "string", "description": "一句话摘要（供其他 Agent 快速检索命中）"},
+						"content":  map[string]interface{}{"type": "string", "description": "Markdown 正文内容（严禁包含密钥/私钥）"},
+						"append":   map[string]interface{}{"type": "boolean", "description": "为 true 时追加到已有记忆末尾而非整篇覆盖（推荐用于增量补充）"},
+						"reason":   map[string]interface{}{"type": "string", "description": "简短说明本次写入来源或原因（写入审计日志）"},
+					},
+					"required": []string{"slug", "content"},
 				},
-				"required": []string{"slug", "content"},
 			},
-		})
+			mcpToolDef{
+				Name:        "save_handoff",
+				Description: "创建或更新一个项目的跨 Agent 任务接力棒（按 project 唯一）。更新已有接力棒时未传的字段自动保留原值，可只更新状态或清单；严禁写入密钥或私钥。",
+				InputSchema: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"project":       map[string]interface{}{"type": "string", "description": "项目标识（仅字母/数字/._:/-，如 server-status）"},
+						"title":         map[string]interface{}{"type": "string", "description": "当前任务标题"},
+						"status":        map[string]interface{}{"type": "string", "enum": []string{"in_progress", "blocked", "ready_for_review", "done", "archived"}, "description": "接力状态（默认 in_progress）"},
+						"branch":        map[string]interface{}{"type": "string", "description": "当前 Git 分支名"},
+						"source_agent":  map[string]interface{}{"type": "string", "description": "交接来源 Agent 名称（留空自动填当前令牌名）"},
+						"summary":       map[string]interface{}{"type": "string", "description": "一句话进展摘要"},
+						"done":          map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "已完成事项清单"},
+						"next_steps":    map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "下一步待办清单（按优先顺序）"},
+						"blockers":      map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "当前阻塞项或待确认决策"},
+						"touched_files": map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "本阶段关键改动文件路径"},
+						"notes":         map[string]interface{}{"type": "string", "description": "补充 Markdown 交接说明（排查命令、环境前提等，严禁包含密钥）"},
+					},
+					"required": []string{"project"},
+				},
+			},
+		)
 	}
 
 	if tok.HasScope("secret:read") {
@@ -564,6 +616,10 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 				},
 			},
 		)
+	}
+
+	if tok.HasScope("ops:read") {
+		tools = append(tools, buildMCPOpsToolsForToken(tok)...)
 	}
 
 	return tools
@@ -597,10 +653,24 @@ func handleMCPToolCall(req *mcpRequest, tok *VaultToken, clientIP string) *mcpRe
 		result = execMCPGetMemory(params.Arguments, tok, clientIP)
 	case "upsert_memory":
 		result = execMCPUpsertMemory(params.Arguments, tok, clientIP)
+	case "list_handoffs":
+		result = execMCPListHandoffs(params.Arguments, tok, clientIP)
+	case "get_handoff":
+		result = execMCPGetHandoff(params.Arguments, tok, clientIP)
+	case "save_handoff":
+		result = execMCPSaveHandoff(params.Arguments, tok, clientIP)
 	case "list_secrets":
 		result = execMCPListSecrets(params.Arguments, tok, clientIP)
 	case "get_secret":
 		result = execMCPGetSecret(params.Arguments, tok, clientIP)
+	case "server_health":
+		result = execMCPServerHealth(tok, clientIP)
+	case "docker_status":
+		result = execMCPDockerStatus(params.Arguments, tok, clientIP)
+	case "ports_and_services":
+		result = execMCPPortsAndServices(params.Arguments, tok, clientIP)
+	case "recent_alerts":
+		result = execMCPRecentAlerts(params.Arguments, tok, clientIP)
 	default:
 		return &mcpResponse{
 			JSONRPC: "2.0", ID: req.ID,
@@ -791,7 +861,7 @@ func execMCPUpsertMemory(raw json.RawMessage, tok *VaultToken, clientIP string) 
 		Tags:     args.Tags,
 		Summary:  args.Summary,
 		Content:  args.Content,
-	}, args.Append)
+	}, args.Append, tok.Name, reasonNote)
 	if err != nil {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.upsert_memory", "memory", slug, "deny", "invalid_input", true)
 		return mcpToolJSON(map[string]string{"error": err.Error()}, true)
@@ -811,7 +881,157 @@ func execMCPUpsertMemory(raw json.RawMessage, tok *VaultToken, clientIP string) 
 		"tags":       mem.Tags,
 		"pinned":     mem.Pinned,
 		"updated_at": mem.UpdatedAt,
-		"message":    "已同步到家庭服务器共享记忆，所有接入 home-vault 的 Agent 立即可见",
+		"message":    "已同步到家庭服务器共享记忆（旧版本已自动留存快照），所有接入 home-vault 的 Agent 立即可见",
+	}, false)
+}
+
+func execMCPListHandoffs(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("memory:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_handoffs", "handoff", "*", "deny", "missing_scope_memory_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
+	}
+	var args struct {
+		Status string `json:"status"`
+		Query  string `json:"query"`
+		Limit  int    `json:"limit"`
+	}
+	_ = json.Unmarshal(raw, &args)
+	status := strings.ToLower(strings.TrimSpace(args.Status))
+	if status == "" {
+		status = "active"
+	}
+	if status == "all" {
+		status = ""
+	}
+	limit := args.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	items, err := vaultStore.ListHandoffs(status, args.Query, limit)
+	if err != nil {
+		return mcpToolJSON(map[string]string{"error": "查询任务接力棒列表失败"}, true)
+	}
+	type handoffBrief struct {
+		Project       string `json:"project"`
+		Title         string `json:"title"`
+		Status        string `json:"status"`
+		Branch        string `json:"branch,omitempty"`
+		SourceAgent   string `json:"source_agent,omitempty"`
+		Summary       string `json:"summary,omitempty"`
+		DoneCount     int    `json:"done_count"`
+		NextCount     int    `json:"next_steps_count"`
+		BlockersCount int    `json:"blockers_count"`
+		UpdatedAt     string `json:"updated_at"`
+	}
+	briefs := make([]handoffBrief, 0, len(items))
+	for _, h := range items {
+		briefs = append(briefs, handoffBrief{
+			Project: h.Project, Title: h.Title, Status: h.Status, Branch: h.Branch,
+			SourceAgent: h.SourceAgent, Summary: h.Summary,
+			DoneCount: len(h.Done), NextCount: len(h.NextSteps), BlockersCount: len(h.Blockers),
+			UpdatedAt: h.UpdatedAt,
+		})
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_handoffs", "handoff", "*", "allow", fmt.Sprintf("count=%d", len(briefs)), false)
+	return mcpToolJSON(map[string]interface{}{"count": len(briefs), "handoffs": briefs}, false)
+}
+
+func execMCPGetHandoff(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("memory:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_handoff", "handoff", "", "deny", "missing_scope_memory_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
+	}
+	var args struct {
+		Project string `json:"project"`
+	}
+	_ = json.Unmarshal(raw, &args)
+	key := strings.TrimSpace(args.Project)
+	if key == "" {
+		return mcpToolJSON(map[string]string{"error": "project 参数不能为空"}, true)
+	}
+	h, err := vaultStore.GetHandoff(key)
+	if err != nil {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_handoff", "handoff", key, "deny", "not_found", false)
+		return mcpToolJSON(map[string]string{"error": "未找到对应项目任务接力棒: " + key}, true)
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_handoff", "handoff", h.Project, "allow", "", false)
+	return mcpToolJSON(h, false)
+}
+
+func execMCPSaveHandoff(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	var args struct {
+		Project      string    `json:"project"`
+		Title        *string   `json:"title"`
+		Status       *string   `json:"status"`
+		Branch       *string   `json:"branch"`
+		SourceAgent  *string   `json:"source_agent"`
+		Summary      *string   `json:"summary"`
+		Done         *[]string `json:"done"`
+		NextSteps    *[]string `json:"next_steps"`
+		Blockers     *[]string `json:"blockers"`
+		TouchedFiles *[]string `json:"touched_files"`
+		Notes        *string   `json:"notes"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return mcpToolJSON(map[string]string{"error": "参数 JSON 格式无效"}, true)
+	}
+	project := strings.TrimSpace(args.Project)
+	if !tok.HasScope("memory:write") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.save_handoff", "handoff", project, "deny", "missing_scope_memory_write", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌未授予 memory:write 权限，无法写入任务接力棒"}, true)
+	}
+
+	var in VaultHandoff
+	if existing, err := vaultStore.GetHandoff(project); err == nil && existing != nil {
+		in = *existing
+	}
+	in.Project = project
+	if args.Title != nil && strings.TrimSpace(*args.Title) != "" {
+		in.Title = *args.Title
+	}
+	if args.Status != nil && strings.TrimSpace(*args.Status) != "" {
+		in.Status = *args.Status
+	}
+	if args.Branch != nil {
+		in.Branch = *args.Branch
+	}
+	if args.SourceAgent != nil && strings.TrimSpace(*args.SourceAgent) != "" {
+		in.SourceAgent = *args.SourceAgent
+	} else {
+		in.SourceAgent = tok.Name
+	}
+	if args.Summary != nil {
+		in.Summary = *args.Summary
+	}
+	if args.Done != nil {
+		in.Done = *args.Done
+	}
+	if args.NextSteps != nil {
+		in.NextSteps = *args.NextSteps
+	}
+	if args.Blockers != nil {
+		in.Blockers = *args.Blockers
+	}
+	if args.TouchedFiles != nil {
+		in.TouchedFiles = *args.TouchedFiles
+	}
+	if args.Notes != nil {
+		in.Notes = *args.Notes
+	}
+
+	saved, op, err := vaultStore.UpsertHandoff(in)
+	if err != nil {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.save_handoff", "handoff", project, "deny", "invalid_input", true)
+		return mcpToolJSON(map[string]string{"error": err.Error()}, true)
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.save_handoff", "handoff", saved.Project, "allow", fmt.Sprintf("op=%s status=%s", op, saved.Status), true)
+	return mcpToolJSON(map[string]interface{}{
+		"operation": op,
+		"handoff":   saved,
+		"next_hint": fmt.Sprintf("切换到其他 Agent 时，只需发送：请调用 home-vault 的 get_handoff(project=%q) 接手当前进度继续推进", saved.Project),
 	}, false)
 }
 
@@ -1108,7 +1328,7 @@ func runVaultCLI(args []string) int {
 			return 1
 		}
 		if existing, err := st.GetMemoryBySlugOrID(in.Slug); err == nil {
-			updated, uerr := st.UpdateMemory(existing.ID, in)
+			updated, uerr := st.UpdateMemoryWithActor(existing.ID, in, "web_user", "cli_root", "cli.upsert")
 			if uerr != nil {
 				fmt.Fprintf(os.Stderr, "更新记忆失败: %v\n", uerr)
 				return 1

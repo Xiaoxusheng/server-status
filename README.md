@@ -14,7 +14,7 @@
 - 🐙 **GitHub 项目展示**：服务端代理 GitHub 公开 API，项目卡片 / 详情 / README 与 Star 趋势，浏览器不直连 GitHub、Token 不下发前端
 - 🚀 **Trojan-Go 监控**：状态 / 在线用户 / 实时流量，用户增删改、限速与 IP 限额，用户档案跨重启持久化（可选功能，见 [TROJAN.md](TROJAN.md)）
 - 🔒 **隐藏私人空间**：普通界面完全无入口；手记 + 图片 + 定位 + 语音 + 卡片生成与加密分享（见下文）
-- 🔑 **Agent 知识密钥库 & MCP**：独立 `agent_vault.db` 管理服务器资产、跨 Agent 共享记忆与 AES-256-GCM 加密密钥；内置 Streamable HTTP MCP（`POST /mcp`）与 `mcp-bridge` 子命令，支持独立 Agent 令牌、四重密钥闸门与全量审计
+- 🔑 **Agent 知识密钥库 & MCP**：独立 `agent_vault.db` 管理服务器资产、跨 Agent 共享记忆（支持自动历史快照与一键回滚）、跨 Agent 任务接力棒（Task Handoff）与 AES-256-GCM 加密密钥；内置 Streamable HTTP MCP（`POST /mcp`）与 `mcp-bridge` 子命令，支持独立 Agent 令牌、四重密钥闸门、只读运维副驾驶（`ops:read`）与全量审计
 - 🛡️ **RBAC 权限**：用户 / 角色 / 权限三级管理，接口级细粒度控制
 - 🔐 **安全加固**：bcrypt、HMAC 签名、AES-GCM 落盘加密、CSRF、登录防爆破、TLS 1.2+、路径穿越防护
 - 📱 **响应式 + 暗黑模式**：桌面 / 移动端自适应
@@ -247,8 +247,8 @@ SERVER_STATUS_EXTRA_ORIGINS=<旧额外跨域来源，逗号分隔>
 | 令牌撤销 | `POST /revoke-download-token` | `token:revoke` 或令牌属主本人 |
 | IP 管理 | `GET /api/ip/blocked`、`POST /api/ip/block`、`POST /api/ip/whitelist` | `ip:manage` |
 | GitHub 项目 | `GET /api/github/profile`、`GET /api/github/repos`、`GET /api/github/overview`、`GET /api/github/repos/{owner}/{repo}`（含 `/readme`） | `github:view` |
-| Agent 知识密钥库 | `GET/POST/PUT/DELETE /api/vault/{servers,memories,secrets,tokens}`、`GET /api/vault/search`、`GET /api/vault/tokens/{id}/preview`、`POST /api/vault/secrets/{id}/reveal`、`GET /api/vault/audit` | `vault:view` / `vault:manage` |
-| Agent MCP 端点 | `POST /mcp`（Streamable HTTP JSON-RPC 2.0，支持只读检索与可选 `memory:write` 记忆写回，内置 `server-status mcp-bridge` 本地 stdio 桥接） | 独立 Agent Bearer Token |
+| Agent 知识密钥库 | `GET/POST/PUT/DELETE /api/vault/{servers,memories,handoffs,secrets,tokens}`、`GET /api/vault/memories/{id}/revisions`、`POST /api/vault/memories/{id}/revisions/{rev_id}/rollback`、`GET /api/vault/search`、`GET /api/vault/tokens/{id}/preview`、`POST /api/vault/secrets/{id}/reveal`、`GET /api/vault/audit` | `vault:view` / `vault:manage` |
+| Agent MCP 端点 | `POST /mcp`（Streamable HTTP JSON-RPC 2.0，支持跨资产检索、任务接力棒、可选 `memory:write` 记忆写回与 `ops:read` 只读运维副驾驶，内置 `server-status mcp-bridge` 本地 stdio 桥接） | 独立 Agent Bearer Token |
 | RBAC | `GET/POST/PUT/DELETE /api/rbac/roles`、`/api/rbac/users` | `role:manage` / `user:manage` |
 
 上传禁止可执行 / 脚本 / 网页类扩展名；下载令牌在校验时同时校验所属账号仍具备 `files:download` 权限，权限收回令牌立即失效。
