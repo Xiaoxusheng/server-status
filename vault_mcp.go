@@ -9,15 +9,12 @@ package main
 //    确保不支持远程自定义 Header 的任意 MCP 客户端都能零痛点接入。
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -68,7 +65,7 @@ func (l *vaultMCPFailLimiter) isLocked(ip string, now time.Time) bool {
 	return false
 }
 
-func (l *vaultMCPFailLimiter) recordFailure(ip string, now time.Time) {
+func (l *vaultMCPFailLimiter) recordFailure(ip string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if len(l.records) >= vaultMCPFailMapLimit {
@@ -88,8 +85,11 @@ func (l *vaultMCPFailLimiter) recordFailure(ip string, now time.Time) {
 	}
 	rec.count++
 	if rec.count >= vaultMCPFailMaxAttempts {
+		justLocked := rec.lockedUntil.IsZero() || now.After(rec.lockedUntil)
 		rec.lockedUntil = now.Add(vaultMCPFailLockout)
+		return justLocked
 	}
+	return false
 }
 
 func (l *vaultMCPFailLimiter) clear(ip string) {
@@ -152,6 +152,7 @@ func vaultMCPMiddleware(next http.HandlerFunc) http.HandlerFunc {
 				if vaultStore != nil {
 					vaultStore.RecordAccessLog("agent_token", "unknown", ip, "mcp.origin_block", "mcp", origin, "deny", "origin_not_allowed", true)
 				}
+				notifyVaultSecurityEvent("mcp.origin_block", "warning", ip+"|"+origin, "unknown", ip, origin, "origin_not_allowed", "")
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.WriteHeader(http.StatusForbidden)
 				_ = json.NewEncoder(w).Encode(map[string]string{"error": "origin_not_allowed"})
@@ -176,12 +177,18 @@ func vaultMCPMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		}
 		tok, reason, err := vaultStore.AuthenticateToken(rawToken, ip)
 		if err != nil {
-			mcpFailLimiter.recordFailure(ip, now)
+			justLocked := mcpFailLimiter.recordFailure(ip, now)
 			actor := "unknown"
 			if tok != nil && tok.Name != "" {
 				actor = tok.Name
 			}
 			vaultStore.RecordAccessLog("agent_token", actor, ip, "mcp.auth", "mcp", "/mcp", "deny", reason, true)
+			if justLocked {
+				notifyVaultSecurityEvent(
+					"mcp.auth_lockout", "critical", ip, actor, ip, "/mcp", reason,
+					fmt.Sprintf("5 分钟内连续认证失败达 %d 次，已触发 429 临时锁定", vaultMCPFailMaxAttempts),
+				)
+			}
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("WWW-Authenticate", `Bearer realm="home-vault-mcp"`)
 			w.WriteHeader(http.StatusUnauthorized)
@@ -393,7 +400,9 @@ func handleSingleMCPRequest(req *mcpRequest, tok *VaultToken, clientIP string) *
 	case "resources/list":
 		return &mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{"resources": []interface{}{}}}
 	case "prompts/list":
-		return &mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{"prompts": []interface{}{}}}
+		return handleMCPPromptsList(req, tok, clientIP)
+	case "prompts/get":
+		return handleMCPPromptsGet(req, tok, clientIP)
 	default:
 		return &mcpResponse{
 			JSONRPC: "2.0", ID: req.ID,
@@ -416,7 +425,7 @@ func handleMCPInitialize(req *mcpRequest, tok *VaultToken, clientIP string) *mcp
 
 	instructions := "这是用户的家庭服务器共享知识与密钥库（home-vault）。请优先使用 vault_search / list_servers / list_memories / list_secrets 检索元数据；仅在确实需要某条密钥值时再按名称调用 get_secret，且切勿将明文密钥写入代码仓库、提交记录或公开日志。"
 	if tok.HasScope("memory:read") {
-		instructions += "跨 Agent 切换开发同一项目时，优先调用 list_handoffs / get_handoff 读取最近的任务接力棒。"
+		instructions += "跨 Agent 切换开发同一项目时，优先调用 list_handoffs / get_handoff 读取最近的任务接力棒；执行代码审查、走查或发版总结等标准化流程时，可通过 MCP Prompts（prompts/list & prompts/get 或 list_prompts & get_prompt）复用团队模板。"
 	}
 	if tok.HasScope("memory:write") {
 		instructions += "当前令牌已授权 memory:write：沉淀跨项目重要结论或用户要求记住信息时可调用 upsert_memory 写回共享记忆（更新已有条目优先传 append: true，严禁写入密码、Token 或私钥）；阶段暂停或准备交接给其他 Agent 时可调用 save_handoff 更新项目接力棒。"
@@ -425,15 +434,20 @@ func handleMCPInitialize(req *mcpRequest, tok *VaultToken, clientIP string) *mcp
 		instructions += "当前令牌已授权 ops:read（只读运维副驾驶）：排查家庭服务器健康、Docker 容器异常、监听端口冲突或近期告警时，可直接调用 server_health / docker_status / ports_and_services / recent_alerts。"
 	}
 
+	caps := map[string]interface{}{
+		"tools": map[string]interface{}{"listChanged": false},
+	}
+	if tok.HasScope("memory:read") {
+		caps["prompts"] = map[string]interface{}{"listChanged": false}
+	}
+
 	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.initialize", "mcp", negotiated, "allow", "", false)
 	return &mcpResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,
 		Result: map[string]interface{}{
 			"protocolVersion": negotiated,
-			"capabilities": map[string]interface{}{
-				"tools": map[string]interface{}{"listChanged": false},
-			},
+			"capabilities":    caps,
 			"serverInfo": map[string]interface{}{
 				"name":    "home-vault",
 				"version": version,
@@ -446,17 +460,17 @@ func handleMCPInitialize(req *mcpRequest, tok *VaultToken, clientIP string) *mcp
 // ==================== 工具定义（按 Token Scope 动态暴露）====================
 
 func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
-	tools := make([]mcpToolDef, 0, 15)
+	tools := make([]mcpToolDef, 0, 17)
 
 	if tok.HasScope("server:read") || tok.HasScope("memory:read") || tok.HasScope("secret:read") {
 		tools = append(tools, mcpToolDef{
 			Name:        "vault_search",
-			Description: "跨服务器资产、共享记忆、任务接力棒与授权密钥元数据联合检索。密钥条目仅返回名称、环境、说明与脱敏预览，不返回明文。",
+			Description: "跨服务器资产、共享记忆、任务接力棒、Prompt 模板与授权密钥元数据联合检索。密钥条目仅返回名称、环境、说明与脱敏预览，不返回明文。",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
-					"query": map[string]interface{}{"type": "string", "description": "搜索关键词（支持别名、标题、标签、摘要、项目名、服务名等）"},
-					"type":  map[string]interface{}{"type": "string", "enum": []string{"all", "server", "memory", "handoff", "secret"}, "description": "限定检索类型，默认 all"},
+					"query": map[string]interface{}{"type": "string", "description": "搜索关键词（支持别名、标题、标签、摘要、项目名、模板名、服务名等）"},
+					"type":  map[string]interface{}{"type": "string", "enum": []string{"all", "server", "memory", "handoff", "prompt", "secret"}, "description": "限定检索类型，默认 all"},
 					"tag":   map[string]interface{}{"type": "string", "description": "按标签精确过滤"},
 					"limit": map[string]interface{}{"type": "integer", "description": "返回条数上限（1~30，默认 10）"},
 				},
@@ -539,6 +553,29 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 						"project": map[string]interface{}{"type": "string", "description": "项目标识（如 server-status / my-app）或接力单 ID"},
 					},
 					"required": []string{"project"},
+				},
+			},
+			mcpToolDef{
+				Name:        "list_prompts",
+				Description: "列出跨 Agent 共享的可复用 Prompt / 审查模板（与 MCP 原生 prompts/list 同源，方便未开放原生 Prompt 菜单的客户端直接调用）。",
+				InputSchema: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"category": map[string]interface{}{"type": "string", "enum": []string{"review", "debug", "release", "frontend", "backend", "ops", "general"}, "description": "按模板分类过滤"},
+						"query":    map[string]interface{}{"type": "string", "description": "按名称、标题或描述搜索"},
+					},
+				},
+			},
+			mcpToolDef{
+				Name:        "get_prompt",
+				Description: "按模板名获取并按传入 arguments 渲染单条共享 Prompt 模板（与 MCP 原生 prompts/get 同源）。",
+				InputSchema: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"name":      map[string]interface{}{"type": "string", "description": "模板唯一名称（如 pre-release-security-review）"},
+						"arguments": map[string]interface{}{"type": "object", "additionalProperties": map[string]interface{}{"type": "string"}, "description": "替换模板内 {{变量}} 的键值参数"},
+					},
+					"required": []string{"name"},
 				},
 			},
 		)
@@ -659,6 +696,10 @@ func handleMCPToolCall(req *mcpRequest, tok *VaultToken, clientIP string) *mcpRe
 		result = execMCPGetHandoff(params.Arguments, tok, clientIP)
 	case "save_handoff":
 		result = execMCPSaveHandoff(params.Arguments, tok, clientIP)
+	case "list_prompts":
+		result = execMCPListPrompts(params.Arguments, tok, clientIP)
+	case "get_prompt":
+		result = execMCPGetPrompt(params.Arguments, tok, clientIP)
 	case "list_secrets":
 		result = execMCPListSecrets(params.Arguments, tok, clientIP)
 	case "get_secret":
@@ -1035,6 +1076,164 @@ func execMCPSaveHandoff(raw json.RawMessage, tok *VaultToken, clientIP string) m
 	}, false)
 }
 
+// ==================== MCP 原生 Prompts 协议 & 工具兜底 ====================
+
+func handleMCPPromptsList(req *mcpRequest, tok *VaultToken, clientIP string) *mcpResponse {
+	if !tok.HasScope("memory:read") {
+		return &mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{"prompts": []interface{}{}}}
+	}
+	items, err := vaultStore.ListPrompts("", "", "", true)
+	if err != nil {
+		return &mcpResponse{JSONRPC: "2.0", ID: req.ID, Error: &mcpRPCError{Code: -32603, Message: "failed to list prompts"}}
+	}
+	type mcpPromptArgDef struct {
+		Name        string `json:"name"`
+		Description string `json:"description,omitempty"`
+		Required    bool   `json:"required,omitempty"`
+	}
+	type mcpPromptItem struct {
+		Name        string            `json:"name"`
+		Title       string            `json:"title,omitempty"`
+		Description string            `json:"description,omitempty"`
+		Arguments   []mcpPromptArgDef `json:"arguments,omitempty"`
+	}
+	out := make([]mcpPromptItem, 0, len(items))
+	for _, p := range items {
+		args := make([]mcpPromptArgDef, 0, len(p.Arguments))
+		for _, a := range p.Arguments {
+			args = append(args, mcpPromptArgDef{Name: a.Name, Description: a.Description, Required: a.Required})
+		}
+		desc := p.Description
+		if desc == "" {
+			desc = p.Title
+		}
+		out = append(out, mcpPromptItem{
+			Name:        p.Name,
+			Title:       p.Title,
+			Description: desc,
+			Arguments:   args,
+		})
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.prompts_list", "prompt", "*", "allow", fmt.Sprintf("count=%d", len(out)), false)
+	return &mcpResponse{
+		JSONRPC: "2.0",
+		ID:      req.ID,
+		Result:  map[string]interface{}{"prompts": out},
+	}
+}
+
+func handleMCPPromptsGet(req *mcpRequest, tok *VaultToken, clientIP string) *mcpResponse {
+	if !tok.HasScope("memory:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.prompts_get", "prompt", "", "deny", "missing_scope_memory_read", true)
+		return &mcpResponse{JSONRPC: "2.0", ID: req.ID, Error: &mcpRPCError{Code: -32602, Message: "missing scope memory:read"}}
+	}
+	var params struct {
+		Name      string            `json:"name"`
+		Arguments map[string]string `json:"arguments"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.Name) == "" {
+		return &mcpResponse{JSONRPC: "2.0", ID: req.ID, Error: &mcpRPCError{Code: -32602, Message: "invalid prompts/get params"}}
+	}
+	p, err := vaultStore.GetPromptByNameOrID(params.Name)
+	if err != nil || !p.Enabled {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.prompts_get", "prompt", params.Name, "deny", "not_found_or_disabled", false)
+		return &mcpResponse{JSONRPC: "2.0", ID: req.ID, Error: &mcpRPCError{Code: -32602, Message: "prompt not found or disabled: " + params.Name}}
+	}
+	rendered, err := RenderVaultPrompt(p, params.Arguments)
+	if err != nil {
+		return &mcpResponse{JSONRPC: "2.0", ID: req.ID, Error: &mcpRPCError{Code: -32602, Message: err.Error()}}
+	}
+	desc := p.Description
+	if desc == "" {
+		desc = p.Title
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.prompts_get", "prompt", p.Name, "allow", "", false)
+	return &mcpResponse{
+		JSONRPC: "2.0",
+		ID:      req.ID,
+		Result: map[string]interface{}{
+			"description": desc,
+			"messages": []map[string]interface{}{
+				{
+					"role": "user",
+					"content": map[string]interface{}{
+						"type": "text",
+						"text": rendered,
+					},
+				},
+			},
+		},
+	}
+}
+
+func execMCPListPrompts(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("memory:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_prompts", "prompt", "*", "deny", "missing_scope_memory_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
+	}
+	var args struct {
+		Category string `json:"category"`
+		Query    string `json:"query"`
+	}
+	_ = json.Unmarshal(raw, &args)
+	items, err := vaultStore.ListPrompts(args.Category, "", args.Query, true)
+	if err != nil {
+		return mcpToolJSON(map[string]string{"error": "查询 Prompt 模板列表失败"}, true)
+	}
+	type promptBrief struct {
+		Name        string           `json:"name"`
+		Title       string           `json:"title"`
+		Category    string           `json:"category"`
+		Description string           `json:"description,omitempty"`
+		Tags        []string         `json:"tags"`
+		Arguments   []VaultPromptArg `json:"arguments"`
+		UpdatedAt   string           `json:"updated_at"`
+	}
+	briefs := make([]promptBrief, 0, len(items))
+	for _, p := range items {
+		briefs = append(briefs, promptBrief{
+			Name: p.Name, Title: p.Title, Category: p.Category, Description: p.Description,
+			Tags: p.Tags, Arguments: p.Arguments, UpdatedAt: p.UpdatedAt,
+		})
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_prompts", "prompt", "*", "allow", fmt.Sprintf("count=%d", len(briefs)), false)
+	return mcpToolJSON(map[string]interface{}{"count": len(briefs), "prompts": briefs}, false)
+}
+
+func execMCPGetPrompt(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("memory:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_prompt", "prompt", "", "deny", "missing_scope_memory_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
+	}
+	var args struct {
+		Name      string            `json:"name"`
+		Arguments map[string]string `json:"arguments"`
+	}
+	_ = json.Unmarshal(raw, &args)
+	name := strings.TrimSpace(args.Name)
+	if name == "" {
+		return mcpToolJSON(map[string]string{"error": "name 参数不能为空"}, true)
+	}
+	p, err := vaultStore.GetPromptByNameOrID(name)
+	if err != nil || !p.Enabled {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_prompt", "prompt", name, "deny", "not_found_or_disabled", false)
+		return mcpToolJSON(map[string]string{"error": "未找到或已停用的 Prompt 模板: " + name}, true)
+	}
+	rendered, err := RenderVaultPrompt(p, args.Arguments)
+	if err != nil {
+		return mcpToolJSON(map[string]string{"error": err.Error()}, true)
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_prompt", "prompt", p.Name, "allow", "", false)
+	return mcpToolJSON(map[string]interface{}{
+		"name":        p.Name,
+		"title":       p.Title,
+		"category":    p.Category,
+		"description": p.Description,
+		"arguments":   p.Arguments,
+		"rendered":    rendered,
+	}, false)
+}
+
 func execMCPListSecrets(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	if !tok.HasScope("secret:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_secrets", "secret", "*", "deny", "missing_scope_secret_read", true)
@@ -1080,6 +1279,7 @@ func execMCPGetSecret(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 	}
 	if !tok.HasScope("secret:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_secret", "secret", name, "deny", "missing_scope_secret_read", true)
+		notifyVaultSecurityEvent("mcp.secret_denied", "warning", tok.Name+"|"+name+"|missing_scope", tok.Name, clientIP, name, "missing_scope_secret_read", reasonNote)
 		return mcpToolJSON(map[string]string{"error": "当前令牌未授予 secret:read 权限，禁止读取密钥"}, true)
 	}
 
@@ -1093,6 +1293,15 @@ func execMCPGetSecret(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 	allowed, denyReason := tok.CheckSecretAccess(meta)
 	if !allowed {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_secret", "secret", meta.Name, "deny", denyReason, true)
+		sev := "warning"
+		if meta.Env == "prod" || meta.Env == "personal" {
+			sev = "critical"
+		}
+		detail := "env=" + meta.Env
+		if reasonNote != "" {
+			detail += " · 声称用途=" + reasonNote
+		}
+		notifyVaultSecurityEvent("mcp.secret_denied", sev, tok.Name+"|"+meta.Name+"|"+denyReason, tok.Name, clientIP, meta.Name, denyReason, detail)
 		msg := "无权读取该密钥"
 		switch denyReason {
 		case "agent_readable_disabled":
@@ -1137,124 +1346,14 @@ func execMCPGetSecret(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 	}, false)
 }
 
-// ==================== 内置 Stdio Bridge 子命令（server-status mcp-bridge）====================
-
-// runVaultMCPBridge 将本机 stdin/stdout 的行分隔 JSON-RPC 转发至远程 Streamable HTTP /mcp 端点。
-// 配置环境变量：
-//   - VAULT_MCP_URL（默认 https://localhost:9000/mcp）
-//   - VAULT_MCP_TOKEN（必填，svt_ 开头的专属令牌）
-//   - VAULT_MCP_INSECURE（可选，设为 1 时跳过 TLS 证书校验，仅建议内网自签调试）
-func runVaultMCPBridge() int {
-	log.SetOutput(os.Stderr)
-	targetURL := strings.TrimSpace(os.Getenv("VAULT_MCP_URL"))
-	if targetURL == "" {
-		targetURL = "https://localhost:9000/mcp"
-	}
-	token := strings.TrimSpace(os.Getenv("VAULT_MCP_TOKEN"))
-	if token == "" {
-		log.Println("mcp-bridge error: 缺少环境变量 VAULT_MCP_TOKEN")
-		return 1
-	}
-
-	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: os.Getenv("VAULT_MCP_INSECURE") == "1",
-		},
-	}
-	client := &http.Client{
-		Timeout:   30 * time.Second,
-		Transport: transport,
-	}
-
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
-	writer := bufio.NewWriter(os.Stdout)
-
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-
-		// 提取请求 ID 以便网络错误时返回合法 JSON-RPC 错误而不是让客户端挂死
-		var meta struct {
-			ID json.RawMessage `json:"id,omitempty"`
-		}
-		_ = json.Unmarshal(line, &meta)
-
-		req, err := http.NewRequest(http.MethodPost, targetURL, bytes.NewReader(line))
-		if err != nil {
-			writeBridgeError(writer, meta.ID, -32603, "构造请求失败: "+err.Error())
-			continue
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		req.Header.Set("Authorization", "Bearer "+token)
-
-		resp, err := client.Do(req)
-		if err != nil {
-			writeBridgeError(writer, meta.ID, -32000, "连接家庭服务器失败: "+err.Error())
-			continue
-		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-		resp.Body.Close()
-		if readErr != nil {
-			writeBridgeError(writer, meta.ID, -32000, "读取响应失败: "+readErr.Error())
-			continue
-		}
-		if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent {
-			continue
-		}
-		if resp.StatusCode >= 400 {
-			writeBridgeError(writer, meta.ID, -32001, fmt.Sprintf("服务端返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
-			continue
-		}
-
-		// 压缩成单行 JSON 写入 stdout（MCP stdio 规范要求每条消息占一行，不能含裸换行）
-		var compact bytes.Buffer
-		if err := json.Compact(&compact, bytes.TrimSpace(body)); err != nil {
-			trimmed := bytes.TrimSpace(body)
-			if len(trimmed) == 0 {
-				continue
-			}
-			_, _ = writer.Write(trimmed)
-		} else {
-			_, _ = writer.Write(compact.Bytes())
-		}
-		_ = writer.WriteByte('\n')
-		_ = writer.Flush()
-	}
-	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
-		log.Printf("mcp-bridge stdin read error: %v", err)
-		return 1
-	}
-	return 0
-}
-
-func writeBridgeError(w *bufio.Writer, id json.RawMessage, code int, msg string) {
-	if len(id) == 0 || string(id) == "null" {
-		log.Printf("mcp-bridge notification error (%d): %s", code, msg)
-		return
-	}
-	b, _ := json.Marshal(mcpResponse{
-		JSONRPC: "2.0",
-		ID:      id,
-		Error:   &mcpRPCError{Code: code, Message: msg},
-	})
-	_, _ = w.Write(b)
-	_ = w.WriteByte('\n')
-	_ = w.Flush()
-}
-
 // ==================== 本机运维 CLI（server-status vault-cli）====================
 //
-// 仅限本机具有数据库目录权限（root）的管理员使用，用于无头环境签发 Agent Token 或批量导入服务器资产。
+// 仅限本机具有数据库目录权限（root）的管理员使用，用于无头环境签发 Agent Token 或批量导入服务器资产/记忆/模板。
 // 所有操作同样写入 VaultStore 与审计日志，不暴露任何 Web 密码。
 
 func runVaultCLI(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: server-status vault-cli <token-create|server-upsert|memory-upsert> ...")
+		fmt.Fprintln(os.Stderr, "用法: server-status vault-cli <token-create|server-upsert|memory-upsert|prompt-upsert> ...")
 		return 2
 	}
 	st, err := NewVaultStore(dataRoot() + string(os.PathSeparator) + "agent_vault.db")
@@ -1343,6 +1442,37 @@ func runVaultCLI(args []string) int {
 			return 1
 		}
 		st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "memory.create", "memory", created.Slug, "allow", "cli_upsert", true)
+		_ = json.NewEncoder(os.Stdout).Encode(created)
+		return 0
+
+	case "prompt-upsert":
+		raw, err := io.ReadAll(io.LimitReader(os.Stdin, vaultMaxWebBodyBytes))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "读取 stdin 失败: %v\n", err)
+			return 1
+		}
+		var in VaultPrompt
+		in.Enabled = true
+		if err := json.Unmarshal(raw, &in); err != nil {
+			fmt.Fprintf(os.Stderr, "解析 JSON 失败: %v\n", err)
+			return 1
+		}
+		if existing, err := st.GetPromptByNameOrID(in.Name); err == nil {
+			updated, uerr := st.UpdatePrompt(existing.ID, in)
+			if uerr != nil {
+				fmt.Fprintf(os.Stderr, "更新 Prompt 模板失败: %v\n", uerr)
+				return 1
+			}
+			st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "prompt.update", "prompt", updated.Name, "allow", "cli_upsert", true)
+			_ = json.NewEncoder(os.Stdout).Encode(updated)
+			return 0
+		}
+		created, err := st.CreatePrompt(in)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "创建 Prompt 模板失败: %v\n", err)
+			return 1
+		}
+		st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "prompt.create", "prompt", created.Name, "allow", "cli_upsert", true)
 		_ = json.NewEncoder(os.Stdout).Encode(created)
 		return 0
 

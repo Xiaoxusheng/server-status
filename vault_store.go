@@ -43,6 +43,7 @@ const (
 	vaultMaxTags            = 20
 	vaultMaxServices        = 50
 	vaultMaxHandoffItems    = 30
+	vaultMaxPromptArgs      = 12
 	vaultMaxRevisionsPerMem = 20
 	vaultMaxAuditRows       = 5000
 	vaultTokenPrefixTag     = "svt_"
@@ -54,7 +55,9 @@ var (
 	vaultErrInvalidArg    = errors.New("参数无效")
 	vaultErrTokenAuth     = errors.New("令牌无效或已过期")
 	vaultIdentifierRe     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,79}$`)
+	vaultPromptArgRe      = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_-]{0,47}$`)
 	vaultValidCategory    = map[string]bool{"server": true, "project": true, "network": true, "account": true, "command": true, "preference": true, "note": true}
+	vaultValidPromptCat   = map[string]bool{"review": true, "debug": true, "release": true, "frontend": true, "backend": true, "ops": true, "general": true}
 	vaultValidSecType     = map[string]bool{"api_key": true, "token": true, "db_dsn": true, "password": true, "env_bundle": true, "cert": true, "other": true}
 	vaultValidEnv         = map[string]bool{"dev": true, "test": true, "staging": true, "prod": true, "personal": true}
 	vaultValidAuthMeth    = map[string]bool{"key": true, "password": true, "ref": true, "other": true}
@@ -140,6 +143,28 @@ type VaultHandoff struct {
 	Notes        string   `json:"notes,omitempty"`
 	CreatedAt    string   `json:"created_at"`
 	UpdatedAt    string   `json:"updated_at"`
+}
+
+// VaultPromptArg MCP Prompt 模板参数定义
+type VaultPromptArg struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Required    bool   `json:"required"`
+}
+
+// VaultPrompt 跨 Agent 共享可复用 Prompt 模板（同时通过原生 MCP prompts/list & prompts/get 与工具暴露）
+type VaultPrompt struct {
+	ID          string           `json:"id"`
+	Name        string           `json:"name"`
+	Title       string           `json:"title"`
+	Category    string           `json:"category"`
+	Description string           `json:"description,omitempty"`
+	Tags        []string         `json:"tags"`
+	Arguments   []VaultPromptArg `json:"arguments"`
+	Template    string           `json:"template"`
+	Enabled     bool             `json:"enabled"`
+	CreatedAt   string           `json:"created_at"`
+	UpdatedAt   string           `json:"updated_at"`
 }
 
 // VaultSecret 加密密钥元信息（永远不包含明文）
@@ -228,12 +253,14 @@ type VaultSummary struct {
 	ServersCount              int  `json:"servers_count"`
 	MemoriesCount             int  `json:"memories_count"`
 	ActiveHandoffsCount       int  `json:"active_handoffs_count"`
+	PromptsCount              int  `json:"prompts_count"`
 	SecretsCount              int  `json:"secrets_count"`
 	AgentReadableSecretsCount int  `json:"agent_readable_secrets_count"`
 	ExpiringSecretsCount      int  `json:"expiring_secrets_count"`
 	ActiveTokensCount         int  `json:"active_tokens_count"`
 	RecentDenyCount           int  `json:"recent_deny_count"`
 	EncryptKeyConfigured      bool `json:"encrypt_key_configured"`
+	AlertEmailConfigured      bool `json:"alert_email_configured"`
 }
 
 // VaultSearchHit 跨类型检索命中结果（绝不包含密钥明文）
@@ -434,6 +461,20 @@ func (s *VaultStore) migrate() error {
 			updated_at TEXT NOT NULL
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_vault_handoffs_status ON vault_handoffs(status, updated_at DESC);`,
+		`CREATE TABLE IF NOT EXISTS vault_prompts (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL UNIQUE,
+			title TEXT NOT NULL,
+			category TEXT NOT NULL DEFAULT 'general',
+			description TEXT NOT NULL DEFAULT '',
+			tags_json TEXT NOT NULL DEFAULT '[]',
+			arguments_json TEXT NOT NULL DEFAULT '[]',
+			template TEXT NOT NULL DEFAULT '',
+			enabled INTEGER NOT NULL DEFAULT 1,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_prompts_enabled ON vault_prompts(enabled, category, name);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -1573,6 +1614,308 @@ func (s *VaultStore) DeleteHandoff(idOrProject string) (*VaultHandoff, error) {
 	return existing, nil
 }
 
+// ==================== MCP Prompts 模板中心 CRUD ====================
+
+func normalizeVaultPrompt(in *VaultPrompt) error {
+	name, err := vaultValidateIdentifier(in.Name, "模板标识 name")
+	if err != nil {
+		return err
+	}
+	in.Name = name
+	in.Title = strings.TrimSpace(in.Title)
+	if in.Title == "" {
+		in.Title = in.Name
+	}
+	if utf8.RuneCountInString(in.Title) > vaultMaxTitleLen {
+		return fmt.Errorf("%w: 标题过长", vaultErrInvalidArg)
+	}
+	in.Category = strings.ToLower(strings.TrimSpace(in.Category))
+	if in.Category == "" {
+		in.Category = "general"
+	}
+	if !vaultValidPromptCat[in.Category] {
+		return fmt.Errorf("%w: 不支持的模板分类", vaultErrInvalidArg)
+	}
+	in.Description = strings.TrimSpace(in.Description)
+	if utf8.RuneCountInString(in.Description) > vaultMaxSummaryLen {
+		return fmt.Errorf("%w: 描述过长", vaultErrInvalidArg)
+	}
+	in.Tags = vaultNormalizeTags(in.Tags)
+
+	seenArg := make(map[string]struct{}, len(in.Arguments))
+	cleanArgs := make([]VaultPromptArg, 0, len(in.Arguments))
+	for _, a := range in.Arguments {
+		an := strings.TrimSpace(a.Name)
+		if an == "" {
+			continue
+		}
+		if !vaultPromptArgRe.MatchString(an) {
+			return fmt.Errorf("%w: 参数名 %q 仅允许字母/数字/下划线/连字符且以字母或下划线开头", vaultErrInvalidArg, an)
+		}
+		if _, dup := seenArg[an]; dup {
+			continue
+		}
+		seenArg[an] = struct{}{}
+		desc := strings.TrimSpace(a.Description)
+		if utf8.RuneCountInString(desc) > 200 {
+			desc = string([]rune(desc)[:200])
+		}
+		cleanArgs = append(cleanArgs, VaultPromptArg{
+			Name:        an,
+			Description: desc,
+			Required:    a.Required,
+		})
+		if len(cleanArgs) >= vaultMaxPromptArgs {
+			break
+		}
+	}
+	in.Arguments = cleanArgs
+
+	in.Template = strings.TrimSpace(in.Template)
+	if in.Template == "" {
+		return fmt.Errorf("%w: Prompt 模板正文不能为空", vaultErrInvalidArg)
+	}
+	if len(in.Template) > vaultMaxContentBytes {
+		return fmt.Errorf("%w: Prompt 模板正文超过 128KB 限制", vaultErrInvalidArg)
+	}
+	if vaultContainsPrivateKey(in.Template) {
+		return fmt.Errorf("%w: 检测到私钥内容，禁止写入 Prompt 模板", vaultErrInvalidArg)
+	}
+	return nil
+}
+
+func scanVaultPrompt(scan func(dest ...interface{}) error) (*VaultPrompt, error) {
+	var p VaultPrompt
+	var tagsJSON, argsJSON string
+	var enabled int
+	if err := scan(
+		&p.ID, &p.Name, &p.Title, &p.Category, &p.Description,
+		&tagsJSON, &argsJSON, &p.Template, &enabled, &p.CreatedAt, &p.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	p.Tags = vaultUnmarshalStringSlice(tagsJSON)
+	p.Arguments = []VaultPromptArg{}
+	if argsJSON != "" {
+		var args []VaultPromptArg
+		if err := json.Unmarshal([]byte(argsJSON), &args); err == nil && args != nil {
+			p.Arguments = args
+		}
+	}
+	p.Enabled = enabled != 0
+	return &p, nil
+}
+
+func vaultPromptMatches(p *VaultPrompt, q string) bool {
+	if strings.Contains(strings.ToLower(p.Name), q) ||
+		strings.Contains(strings.ToLower(p.Title), q) ||
+		strings.Contains(strings.ToLower(p.Description), q) ||
+		strings.Contains(strings.ToLower(p.Template), q) {
+		return true
+	}
+	for _, t := range p.Tags {
+		if strings.Contains(strings.ToLower(t), q) {
+			return true
+		}
+	}
+	return false
+}
+
+// ListPrompts 列出共享 Prompt 模板
+func (s *VaultStore) ListPrompts(category, tag, query string, enabledOnly bool) ([]VaultPrompt, error) {
+	rows, err := s.db.Query(`
+		SELECT id, name, title, category, description, tags_json, arguments_json, template, enabled, created_at, updated_at
+		FROM vault_prompts
+		ORDER BY enabled DESC, category ASC, name ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	category = strings.ToLower(strings.TrimSpace(category))
+	tag = strings.ToLower(strings.TrimSpace(tag))
+	q := strings.ToLower(strings.TrimSpace(query))
+
+	out := make([]VaultPrompt, 0, 16)
+	for rows.Next() {
+		p, err := scanVaultPrompt(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		if enabledOnly && !p.Enabled {
+			continue
+		}
+		if category != "" && p.Category != category {
+			continue
+		}
+		if tag != "" && !vaultHasTag(p.Tags, tag) {
+			continue
+		}
+		if q != "" && !vaultPromptMatches(p, q) {
+			continue
+		}
+		out = append(out, *p)
+	}
+	return out, rows.Err()
+}
+
+// GetPromptByNameOrID 按唯一名称或 ID 获取单条 Prompt 模板
+func (s *VaultStore) GetPromptByNameOrID(key string) (*VaultPrompt, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nil, vaultErrInvalidArg
+	}
+	row := s.db.QueryRow(`
+		SELECT id, name, title, category, description, tags_json, arguments_json, template, enabled, created_at, updated_at
+		FROM vault_prompts
+		WHERE name = ? OR id = ?
+		LIMIT 1`, key, key)
+	p, err := scanVaultPrompt(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, vaultErrNotFound
+	}
+	return p, err
+}
+
+// CreatePrompt 新增 Prompt 模板
+func (s *VaultStore) CreatePrompt(in VaultPrompt) (*VaultPrompt, error) {
+	if err := normalizeVaultPrompt(&in); err != nil {
+		return nil, err
+	}
+	now := vaultNowUTC()
+	in.ID = vaultRandomID("prm")
+	in.CreatedAt = now
+	in.UpdatedAt = now
+	enabled := 0
+	if in.Enabled {
+		enabled = 1
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`
+		INSERT INTO vault_prompts (
+			id, name, title, category, description, tags_json, arguments_json, template, enabled, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		in.ID, in.Name, in.Title, in.Category, in.Description,
+		vaultMarshalJSON(in.Tags, "[]"), vaultMarshalJSON(in.Arguments, "[]"),
+		in.Template, enabled, in.CreatedAt, in.UpdatedAt,
+	)
+	if err != nil {
+		if vaultIsUniqueErr(err) {
+			return nil, fmt.Errorf("%w: 模板名称 %s 已存在", vaultErrConflict, in.Name)
+		}
+		return nil, err
+	}
+	return &in, nil
+}
+
+// UpdatePrompt 更新 Prompt 模板
+func (s *VaultStore) UpdatePrompt(id string, in VaultPrompt) (*VaultPrompt, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, vaultErrInvalidArg
+	}
+	if err := normalizeVaultPrompt(&in); err != nil {
+		return nil, err
+	}
+	now := vaultNowUTC()
+	enabled := 0
+	if in.Enabled {
+		enabled = 1
+	}
+
+	s.mu.Lock()
+	res, err := s.db.Exec(`
+		UPDATE vault_prompts
+		SET name = ?, title = ?, category = ?, description = ?, tags_json = ?, arguments_json = ?, template = ?, enabled = ?, updated_at = ?
+		WHERE id = ?`,
+		in.Name, in.Title, in.Category, in.Description,
+		vaultMarshalJSON(in.Tags, "[]"), vaultMarshalJSON(in.Arguments, "[]"),
+		in.Template, enabled, now, id,
+	)
+	s.mu.Unlock()
+	if err != nil {
+		if vaultIsUniqueErr(err) {
+			return nil, fmt.Errorf("%w: 模板名称 %s 已存在", vaultErrConflict, in.Name)
+		}
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, vaultErrNotFound
+	}
+	return s.GetPromptByNameOrID(id)
+}
+
+// SetPromptEnabled 快捷启停 Prompt 模板
+func (s *VaultStore) SetPromptEnabled(id string, enabled bool) (*VaultPrompt, error) {
+	existing, err := s.GetPromptByNameOrID(id)
+	if err != nil {
+		return nil, err
+	}
+	flag := 0
+	if enabled {
+		flag = 1
+	}
+	s.mu.Lock()
+	_, err = s.db.Exec(`UPDATE vault_prompts SET enabled = ?, updated_at = ? WHERE id = ?`, flag, vaultNowUTC(), existing.ID)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return s.GetPromptByNameOrID(existing.ID)
+}
+
+// DeletePrompt 删除 Prompt 模板
+func (s *VaultStore) DeletePrompt(id string) (*VaultPrompt, error) {
+	existing, err := s.GetPromptByNameOrID(id)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	res, err := s.db.Exec(`DELETE FROM vault_prompts WHERE id = ?`, existing.ID)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, vaultErrNotFound
+	}
+	return existing, nil
+}
+
+var vaultPlaceholderRe = regexp.MustCompile(`\{\{\s*([a-zA-Z_][a-zA-Z0-9_-]*)\s*\}\}`)
+
+// RenderVaultPrompt 安全渲染 Prompt 模板：校验必填参数并替换 {{var}} 占位符（纯文本替换，无模板代码执行风险）
+func RenderVaultPrompt(p *VaultPrompt, args map[string]string) (string, error) {
+	if p == nil {
+		return "", vaultErrNotFound
+	}
+	if args == nil {
+		args = map[string]string{}
+	}
+	missing := make([]string, 0)
+	for _, def := range p.Arguments {
+		if def.Required && strings.TrimSpace(args[def.Name]) == "" {
+			missing = append(missing, def.Name)
+		}
+	}
+	if len(missing) > 0 {
+		return "", fmt.Errorf("%w: 缺少必填参数: %s", vaultErrInvalidArg, strings.Join(missing, ", "))
+	}
+	rendered := vaultPlaceholderRe.ReplaceAllStringFunc(p.Template, func(match string) string {
+		sub := vaultPlaceholderRe.FindStringSubmatch(match)
+		if len(sub) < 2 {
+			return match
+		}
+		if val, ok := args[sub[1]]; ok {
+			return val
+		}
+		return ""
+	})
+	return rendered, nil
+}
+
 // DeleteMemory 删除记忆
 func (s *VaultStore) DeleteMemory(id string) (*VaultMemory, error) {
 	existing, err := s.GetMemoryBySlugOrID(id)
@@ -2422,6 +2765,34 @@ func (s *VaultStore) Search(tok *VaultToken, query, targetType, tag string, limi
 		}
 	}
 
+	if (targetType == "all" || targetType == "prompt") && tok.HasScope("memory:read") {
+		prompts, err := s.ListPrompts("", tag, q, true)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range prompts {
+			score := 10
+			if q != "" && strings.ToLower(p.Name) == q {
+				score += 100
+			} else if q != "" && strings.Contains(strings.ToLower(p.Name), q) {
+				score += 50
+			} else if q != "" && strings.Contains(strings.ToLower(p.Title), q) {
+				score += 35
+			}
+			hits = append(hits, VaultSearchHit{
+				Type:      "prompt",
+				ID:        p.ID,
+				Key:       p.Name,
+				Title:     p.Title,
+				Category:  p.Category,
+				Summary:   p.Description,
+				Tags:      p.Tags,
+				UpdatedAt: p.UpdatedAt,
+				Score:     score,
+			})
+		}
+	}
+
 	if (targetType == "all" || targetType == "secret") && tok.HasScope("secret:read") {
 		secrets, err := s.ListSecrets("", "", tag, q, false)
 		if err != nil {
@@ -2578,6 +2949,32 @@ func (s *VaultStore) SearchAllForWeb(query string, limit int) ([]VaultSearchHit,
 			Category:  h.Status,
 			Summary:   summary,
 			UpdatedAt: h.UpdatedAt,
+			Score:     score,
+		})
+	}
+
+	prompts, err := s.ListPrompts("", "", q, false)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range prompts {
+		score := 10
+		if q != "" && strings.ToLower(p.Name) == q {
+			score += 100
+		} else if q != "" && strings.Contains(strings.ToLower(p.Name), q) {
+			score += 50
+		} else if q != "" && strings.Contains(strings.ToLower(p.Title), q) {
+			score += 35
+		}
+		hits = append(hits, VaultSearchHit{
+			Type:      "prompt",
+			ID:        p.ID,
+			Key:       p.Name,
+			Title:     p.Title,
+			Category:  p.Category,
+			Summary:   p.Description,
+			Tags:      p.Tags,
+			UpdatedAt: p.UpdatedAt,
 			Score:     score,
 		})
 	}
@@ -2792,10 +3189,12 @@ func (s *VaultStore) ListAccessLogs(actor, action, decision, query string, limit
 func (s *VaultStore) Summary() (*VaultSummary, error) {
 	sum := &VaultSummary{
 		EncryptKeyConfigured: vaultIsEncryptKeyConfigured(),
+		AlertEmailConfigured: vaultSecurityAlertEmailConfigured(),
 	}
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_servers`).Scan(&sum.ServersCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memories`).Scan(&sum.MemoriesCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_handoffs WHERE status NOT IN ('done', 'archived')`).Scan(&sum.ActiveHandoffsCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_prompts WHERE enabled = 1`).Scan(&sum.PromptsCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_secrets`).Scan(&sum.SecretsCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_secrets WHERE agent_readable = 1`).Scan(&sum.AgentReadableSecretsCount)
 

@@ -52,6 +52,13 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/vault/handoffs/{id}/status", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpdateHandoffStatusHandler))))
 	mux.HandleFunc("DELETE /api/vault/handoffs/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteHandoffHandler))))
 
+	// MCP Prompt 模板中心 CRUD
+	mux.HandleFunc("GET /api/vault/prompts", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListPromptsHandler))))
+	mux.HandleFunc("POST /api/vault/prompts", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultCreatePromptHandler))))
+	mux.HandleFunc("PUT /api/vault/prompts/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpdatePromptHandler))))
+	mux.HandleFunc("POST /api/vault/prompts/{id}/toggle", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultTogglePromptHandler))))
+	mux.HandleFunc("DELETE /api/vault/prompts/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeletePromptHandler))))
+
 	// 加密密钥 CRUD 与显式明文查看
 	mux.HandleFunc("GET /api/vault/secrets", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListSecretsHandler))))
 	mux.HandleFunc("POST /api/vault/secrets", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultCreateSecretHandler))))
@@ -502,6 +509,97 @@ func vaultDeleteHandoffHandler(w http.ResponseWriter, r *http.Request) {
 	user, ip := vaultWebActor(r)
 	vaultStore.RecordAccessLog("web_user", user, ip, "handoff.delete", "handoff", deleted.Project, "allow", "", true)
 	writeJSON(w, http.StatusOK, "删除任务接力棒成功", map[string]string{"id": deleted.ID})
+}
+
+// ==================== MCP Prompt 模板中心 ====================
+
+func vaultListPromptsHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	q := r.URL.Query()
+	items, err := vaultStore.ListPrompts(q.Get("category"), q.Get("tag"), q.Get("q"), false)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", items)
+}
+
+func vaultCreatePromptHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var in VaultPrompt
+	in.Enabled = true
+	if !vaultDecodeJSON(w, r, &in) {
+		return
+	}
+	item, err := vaultStore.CreatePrompt(in)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "prompt.create", "prompt", item.Name, "allow", "", true)
+	writeJSON(w, http.StatusOK, "创建 Prompt 模板成功", item)
+}
+
+func vaultUpdatePromptHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var in VaultPrompt
+	if !vaultDecodeJSON(w, r, &in) {
+		return
+	}
+	item, err := vaultStore.UpdatePrompt(r.PathValue("id"), in)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "prompt.update", "prompt", item.Name, "allow", "", true)
+	writeJSON(w, http.StatusOK, "更新 Prompt 模板成功", item)
+}
+
+func vaultTogglePromptHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if !vaultDecodeJSON(w, r, &body) {
+		return
+	}
+	item, err := vaultStore.SetPromptEnabled(r.PathValue("id"), body.Enabled)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "prompt.toggle", "prompt", item.Name, "allow", fmt.Sprintf("enabled=%v", item.Enabled), true)
+	writeJSON(w, http.StatusOK, "已更新 Prompt 启用状态", item)
+}
+
+func vaultDeletePromptHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	deleted, err := vaultStore.DeletePrompt(r.PathValue("id"))
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "prompt.delete", "prompt", deleted.Name, "allow", "", true)
+	writeJSON(w, http.StatusOK, "删除 Prompt 模板成功", map[string]string{"id": deleted.ID})
 }
 
 // ==================== 加密密钥 ====================

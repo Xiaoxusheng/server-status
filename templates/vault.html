@@ -657,10 +657,27 @@
 
         const fmtTime = (s) => s ? new Date(s).toLocaleString('zh-CN', { hour12: false }) : '-';
 
-        const VALID_TABS = ['servers', 'memories', 'handoffs', 'secrets', 'tokens'];
+        const VALID_TABS = ['servers', 'memories', 'handoffs', 'prompts', 'secrets', 'tokens'];
         const readTabFromHash = () => {
             const h = (window.location.hash || '').replace(/^#/, '').trim();
             return VALID_TABS.includes(h) ? h : 'servers';
+        };
+
+        const PROMPT_CATEGORY_OPTIONS = [
+            { value: 'review', label: '代码/安全审查', color: 'red' },
+            { value: 'debug', label: '排障诊断', color: 'orange' },
+            { value: 'release', label: '发版发布', color: 'green' },
+            { value: 'frontend', label: '前端走查', color: 'cyan' },
+            { value: 'backend', label: '后端架构', color: 'blue' },
+            { value: 'ops', label: '运维巡检', color: 'purple' },
+            { value: 'general', label: '通用流程', color: 'default' }
+        ];
+        const promptCatMeta = (cat) => PROMPT_CATEGORY_OPTIONS.find(x => x.value === cat) || { label: cat || '通用', color: 'default' };
+        const renderPromptPreview = (tpl, argsObj) => {
+            return String(tpl || '').replace(/\{\{\s*([a-zA-Z_][a-zA-Z0-9_-]*)\s*\}\}/g, (_, k) => {
+                const v = argsObj && argsObj[k];
+                return (v !== undefined && String(v).trim() !== '') ? String(v) : `{{${k}}}`;
+            });
         };
 
         const HANDOFF_STATUS_OPTIONS = [
@@ -794,7 +811,7 @@
             return Object.entries(meta).map(([k, v]) => `${k}=${v}`).join('\n');
         };
 
-        const AGENT_GLOBAL_RULE_TEXT = `遇到跨项目背景、开发/测试/部署规范、服务器拓扑或需要已授权的开发/测试凭证时，优先调用 home-vault MCP 工具（vault_search / list_servers / list_memories / get_memory / list_secrets / get_secret），不要让我重复输入；跨 Agent 接力或阶段暂停时，使用 list_handoffs / get_handoff / save_handoff 交接任务上下文；开发前优先查阅 dev-standard-index 与个人偏好；沉淀新结论或我要求记住信息时调用 upsert_memory（已有条目优先 append=true，严禁写入密钥/私钥）；排查家里服务器健康、Docker 容器或监听端口冲突时，可调用 server_health / docker_status / ports_and_services / recent_alerts（只读）。`;
+        const AGENT_GLOBAL_RULE_TEXT = `遇到跨项目背景、开发/测试/部署规范、服务器拓扑或需要已授权的开发/测试凭证时，优先调用 home-vault MCP 工具（vault_search / list_servers / list_memories / get_memory / list_secrets / get_secret），不要让我重复输入；跨 Agent 接力或阶段暂停时，使用 list_handoffs / get_handoff / save_handoff 交接任务上下文；执行安全审查、视觉走查、并发排查或生成 Release Notes 时，调用 prompts/list & prompts/get（或 list_prompts / get_prompt）复用共享 Prompt 模板；跑单测或同步 .env.local 需用到测试密钥时，优先使用 server-status env-run / env-sync 零明文注入；开发前优先查阅 dev-standard-index 与个人偏好；沉淀新结论或我要求记住信息时调用 upsert_memory（已有条目优先 append=true，严禁写入密钥/私钥）；排查家里服务器健康、Docker 容器或监听端口冲突时，可调用 server_health / docker_status / ports_and_services / recent_alerts（只读）。`;
 
         const buildClientSnippets = (mcpUrl, plainToken) => {
             const tok = plainToken || 'svt_你的专属令牌';
@@ -823,6 +840,7 @@
                         }
                     }
                 }, null, 2),
+                zeroPlain: `# 1. 多地址自动故障转移（逗号分隔：局域网直连 -> 公网IPv6 -> IPv4备用反代）\n#    连局域网 IP 时会自动借用同列表域名作 TLS SNI，无需跳过证书校验\nVAULT_MCP_URL="https://192.168.x.x:9000/mcp,${url},https://ipv4-fallback.example.com/mcp"\n\n# 2. 零明文进大模型：直接向子进程注入测试环境变量（且自动脱敏子进程输出）\nserver-status env-run --secrets db_dev,openai_dev -- go test ./...\n\n# 3. 安全同步 .env.local（0600 原子落盘 + .gitignore 检查，终端不打印任何明文）\nserver-status env-sync --tag my-project --env dev --out .env.local\n\n# 4. 可选：在 ~/.home-vault/cli.json 预存 urls 与 token，终端免配环境变量直接执行 env-run / env-sync`,
                 rule: AGENT_GLOBAL_RULE_TEXT
             };
         };
@@ -1108,6 +1126,12 @@
             const [handoffQuery, setHandoffQuery] = useState('');
             const debouncedHandoffQuery = useDebouncedValue(handoffQuery, 300);
 
+            const [prompts, setPrompts] = useState([]);
+            const [promptsLoading, setPromptsLoading] = useState(false);
+            const [promptCategory, setPromptCategory] = useState(undefined);
+            const [promptQuery, setPromptQuery] = useState('');
+            const debouncedPromptQuery = useDebouncedValue(promptQuery, 300);
+
             const [secrets, setSecrets] = useState([]);
             const [secretsLoading, setSecretsLoading] = useState(false);
             const [secretQuery, setSecretQuery] = useState('');
@@ -1143,6 +1167,13 @@
             const [handoffDetail, setHandoffDetail] = useState(null);
             const [handoffModal, setHandoffModal] = useState(null);
             const [handoffForm] = Form.useForm();
+
+            const [promptDetail, setPromptDetail] = useState(null);
+            const [promptPreviewArgs, setPromptPreviewArgs] = useState({});
+            const [promptModal, setPromptModal] = useState(null);
+            const [promptArgs, setPromptArgs] = useState([]);
+            const [promptForm] = Form.useForm();
+            const promptDraftTemplate = Form.useWatch('template', promptForm);
 
             const [secretModal, setSecretModal] = useState(null);
             const [secretMultiline, setSecretMultiline] = useState(false);
@@ -1286,6 +1317,21 @@
                 }
             }, [handoffStatus, debouncedHandoffQuery]);
 
+            const loadPrompts = useCallback(async () => {
+                setPromptsLoading(true);
+                try {
+                    const qs = new URLSearchParams();
+                    if (promptCategory) qs.set('category', promptCategory);
+                    if (debouncedPromptQuery.trim()) qs.set('q', debouncedPromptQuery.trim());
+                    const data = await api('/api/vault/prompts' + (qs.toString() ? '?' + qs.toString() : ''));
+                    setPrompts(Array.isArray(data) ? data : []);
+                } catch (e) {
+                    message.error(e.message);
+                } finally {
+                    setPromptsLoading(false);
+                }
+            }, [promptCategory, debouncedPromptQuery]);
+
             const loadSecrets = useCallback(async () => {
                 setSecretsLoading(true);
                 try {
@@ -1328,14 +1374,16 @@
                 loadServers();
                 loadMemories();
                 loadHandoffs();
+                loadPrompts();
                 loadSecrets();
                 loadTokensAndAudit();
-            }, [loadSummary, loadServers, loadMemories, loadHandoffs, loadSecrets, loadTokensAndAudit]);
+            }, [loadSummary, loadServers, loadMemories, loadHandoffs, loadPrompts, loadSecrets, loadTokensAndAudit]);
 
             useEffect(() => { if (auth.ok && canView) loadSummary(); }, [auth.ok, canView, loadSummary]);
             useEffect(() => { if (auth.ok && canView) loadServers(); }, [auth.ok, canView, loadServers]);
             useEffect(() => { if (auth.ok && canView) loadMemories(); }, [auth.ok, canView, loadMemories]);
             useEffect(() => { if (auth.ok && canView) loadHandoffs(); }, [auth.ok, canView, loadHandoffs]);
+            useEffect(() => { if (auth.ok && canView) loadPrompts(); }, [auth.ok, canView, loadPrompts]);
             useEffect(() => { if (auth.ok && canView) loadSecrets(); }, [auth.ok, canView, loadSecrets]);
             useEffect(() => { if (auth.ok && canView) loadTokensAndAudit(); }, [auth.ok, canView, loadTokensAndAudit]);
 
@@ -1397,6 +1445,16 @@
                     else {
                         setHandoffStatus('all');
                         setHandoffQuery(hit.key);
+                    }
+                } else if (hit.type === 'prompt') {
+                    switchTab('prompts');
+                    const found = prompts.find(p => p.id === hit.id || p.name === hit.key);
+                    if (found) {
+                        setPromptPreviewArgs({});
+                        setPromptDetail(found);
+                    } else {
+                        setPromptCategory(undefined);
+                        setPromptQuery(hit.key);
                     }
                 } else if (hit.type === 'secret') {
                     switchTab('secrets');
@@ -1661,6 +1719,81 @@
                     if (handoffDetail && handoffDetail.id === id) setHandoffDetail(null);
                     loadSummary();
                     loadHandoffs();
+                } catch (e) {
+                    message.error(e.message);
+                }
+            };
+
+            const openPromptModal = (mode, record) => {
+                setPromptModal({ mode, record });
+                if (mode === 'edit' && record) {
+                    promptForm.setFieldsValue({
+                        name: record.name,
+                        title: record.title,
+                        category: record.category || 'general',
+                        description: record.description || '',
+                        tags: record.tags || [],
+                        template: record.template || '',
+                        enabled: !!record.enabled
+                    });
+                    setPromptArgs((record.arguments || []).map(a => ({ ...a })));
+                } else {
+                    promptForm.resetFields();
+                    promptForm.setFieldsValue({ category: 'review', tags: [], enabled: true, template: '' });
+                    setPromptArgs([]);
+                }
+            };
+
+            const savePrompt = async () => {
+                try {
+                    const vals = await promptForm.validateFields();
+                    setSaving(true);
+                    const payload = {
+                        ...vals,
+                        arguments: promptArgs.filter(a => (a.name || '').trim() !== '').map(a => ({
+                            name: a.name.trim(),
+                            description: (a.description || '').trim(),
+                            required: !!a.required
+                        }))
+                    };
+                    let saved;
+                    if (promptModal.mode === 'edit') {
+                        saved = await api('/api/vault/prompts/' + promptModal.record.id, 'PUT', payload);
+                        message.success('Prompt 模板已更新');
+                    } else {
+                        saved = await api('/api/vault/prompts', 'POST', payload);
+                        message.success('Prompt 模板已创建');
+                    }
+                    setPromptModal(null);
+                    if (promptDetail && saved && promptDetail.id === saved.id) setPromptDetail(saved);
+                    loadSummary();
+                    loadPrompts();
+                } catch (e) {
+                    if (e && e.message) message.error(e.message);
+                } finally {
+                    setSaving(false);
+                }
+            };
+
+            const togglePromptEnabled = async (record, checked) => {
+                try {
+                    const updated = await api('/api/vault/prompts/' + record.id + '/toggle', 'POST', { enabled: checked });
+                    message.success(checked ? `已启用 Prompt：${record.name}` : `已停用 Prompt：${record.name}`);
+                    if (promptDetail && promptDetail.id === record.id) setPromptDetail(updated);
+                    loadSummary();
+                    loadPrompts();
+                } catch (e) {
+                    message.error(e.message);
+                }
+            };
+
+            const deletePrompt = async (id) => {
+                try {
+                    await api('/api/vault/prompts/' + id, 'DELETE');
+                    message.success('Prompt 模板已删除');
+                    if (promptDetail && promptDetail.id === id) setPromptDetail(null);
+                    loadSummary();
+                    loadPrompts();
                 } catch (e) {
                     message.error(e.message);
                 }
@@ -2032,6 +2165,64 @@
                 }
             ];
 
+            const promptColumns = [
+                {
+                    title: '模板名称 / 说明',
+                    key: 'name',
+                    render: (_, r) => (
+                        <div>
+                            <Space size={6} wrap>
+                                <span className="code-pill">{r.name}</span>
+                                <Tag color={promptCatMeta(r.category).color}>{promptCatMeta(r.category).label}</Tag>
+                                <a onClick={() => { setPromptPreviewArgs({}); setPromptDetail(r); }} style={{ fontWeight: 600 }}>{r.title}</a>
+                            </Space>
+                            {r.description && <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 4 }}>{r.description}</div>}
+                        </div>
+                    )
+                },
+                {
+                    title: '变量参数',
+                    key: 'args',
+                    width: 220,
+                    render: (_, r) => (
+                        <Space size={[4, 4]} wrap>
+                            {(r.arguments || []).length === 0
+                                ? <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>无参数</span>
+                                : r.arguments.map(a => <Tag key={a.name} color={a.required ? 'blue' : 'default'}>{`{{${a.name}}}${a.required ? ' *' : ''}`}</Tag>)}
+                        </Space>
+                    )
+                },
+                {
+                    title: 'MCP 启用',
+                    key: 'enabled',
+                    width: 95,
+                    render: (_, r) => (
+                        <Switch
+                            size="small"
+                            checked={!!r.enabled}
+                            disabled={!canManage}
+                            onChange={(checked) => togglePromptEnabled(r, checked)}
+                        />
+                    )
+                },
+                {
+                    title: '操作',
+                    key: 'act',
+                    width: 215,
+                    render: (_, r) => (
+                        <Space size={4} wrap>
+                            <Button size="small" onClick={() => { setPromptPreviewArgs({}); setPromptDetail(r); }}>预览 / 试跑</Button>
+                            {canManage && <Button size="small" icon={<UIIcon name="EditOutlined" />} onClick={() => openPromptModal('edit', r)} />}
+                            {canManage && (
+                                <Popconfirm title="确认删除该 Prompt 模板？" onConfirm={() => deletePrompt(r.id)}>
+                                    <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} />
+                                </Popconfirm>
+                            )}
+                        </Space>
+                    )
+                }
+            ];
+
             const secretColumns = [
                 {
                     title: '密钥名称 / 说明',
@@ -2314,9 +2505,11 @@
                                         <div className="stat-label"><UIIcon name="BookOutlined" />跨 Agent 共享记忆</div>
                                         <div className="stat-value">{summary ? summary.memories_count : '-'}</div>
                                         <div className="stat-sub">
-                                            <span>项目档案、规范与偏好</span>
                                             <span className="stat-link" onClick={(e) => { e.stopPropagation(); switchTab('handoffs'); }}>
                                                 活跃接力：{summary ? (summary.active_handoffs_count || 0) : '-'}
+                                            </span>
+                                            <span className="stat-link" onClick={(e) => { e.stopPropagation(); switchTab('prompts'); }}>
+                                                Prompt 模板：{summary ? (summary.prompts_count || 0) : '-'}
                                             </span>
                                         </div>
                                     </div>
@@ -2341,6 +2534,16 @@
                                             <span className="stat-link" onClick={(e) => { e.stopPropagation(); switchTab('tokens'); setAuditDecision('deny'); }}>
                                                 近 24h 拦截：{summary ? summary.recent_deny_count : '-'}
                                             </span>
+                                            {summary && (
+                                                <span
+                                                    className="stat-link"
+                                                    style={{ color: summary.alert_email_configured ? '#52c41a' : 'var(--color-text-tertiary)' }}
+                                                    onClick={(e) => { e.stopPropagation(); window.location.href = '/alerts'; }}
+                                                    title="MCP 爆破锁定 / 越权读密钥自动联动全站 SMTP 邮件告警"
+                                                >
+                                                    {summary.alert_email_configured ? '邮件告警已联动' : '邮件告警未配置'}
+                                                </span>
+                                            )}
                                         </div>
                                     </div>
                                 </div>
@@ -2619,6 +2822,91 @@
                                                 )
                                             },
                                             {
+                                                key: 'prompts',
+                                                label: `Prompt 模板 (${prompts.length})`,
+                                                children: (
+                                                    <div>
+                                                        <div className="toolbar">
+                                                            <div className="toolbar-filters">
+                                                                <Input
+                                                                    allowClear
+                                                                    prefix={<UIIcon name="SearchOutlined" />}
+                                                                    placeholder="搜索模板名、标题、描述或内容..."
+                                                                    style={{ width: isMobile ? '100%' : 260 }}
+                                                                    value={promptQuery}
+                                                                    onChange={e => setPromptQuery(e.target.value)}
+                                                                />
+                                                                <Select
+                                                                    allowClear
+                                                                    placeholder="按分类筛选"
+                                                                    style={{ width: isMobile ? '100%' : 150 }}
+                                                                    value={promptCategory}
+                                                                    onChange={setPromptCategory}
+                                                                    options={PROMPT_CATEGORY_OPTIONS.map(c => ({ value: c.value, label: c.label }))}
+                                                                />
+                                                            </div>
+                                                            {canManage && (
+                                                                <Button type="primary" icon={<UIIcon name="PlusOutlined" />} onClick={() => openPromptModal('create')}>
+                                                                    新建 Prompt 模板
+                                                                </Button>
+                                                            )}
+                                                        </div>
+                                                        <Alert
+                                                            type="info"
+                                                            showIcon
+                                                            style={{ marginBottom: 12 }}
+                                                            message="跨 Agent 统一 Prompt 中心：启用的模板同时通过 MCP 原生 prompts/list & prompts/get 与 list_prompts / get_prompt 工具下发，改一处所有客户端同步生效。"
+                                                        />
+                                                        {isMobile ? (
+                                                            promptsLoading ? <div style={{ textAlign: 'center', padding: 24 }}><Spin /></div> :
+                                                            prompts.length === 0 ? <Empty description="暂无匹配的 Prompt 模板" /> : (
+                                                                <div className="m-card-list">
+                                                                    {prompts.map(r => (
+                                                                        <div className="m-card" key={r.id}>
+                                                                            <Space size={6} wrap>
+                                                                                <span className="code-pill">{r.name}</span>
+                                                                                <Tag color={promptCatMeta(r.category).color}>{promptCatMeta(r.category).label}</Tag>
+                                                                            </Space>
+                                                                            <strong onClick={() => { setPromptPreviewArgs({}); setPromptDetail(r); }}>{r.title}</strong>
+                                                                            {r.description && <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>{r.description}</div>}
+                                                                            <Space size={[4, 4]} wrap>
+                                                                                {(r.arguments || []).map(a => <Tag key={a.name} color={a.required ? 'blue' : 'default'}>{`{{${a.name}}}`}</Tag>)}
+                                                                            </Space>
+                                                                            <div className="m-card-foot">
+                                                                                <Space size={8}>
+                                                                                    <span style={{ fontSize: 12 }}>启用</span>
+                                                                                    <Switch size="small" checked={!!r.enabled} disabled={!canManage} onChange={c => togglePromptEnabled(r, c)} />
+                                                                                </Space>
+                                                                                <Space size={6}>
+                                                                                    <Button size="small" onClick={() => { setPromptPreviewArgs({}); setPromptDetail(r); }}>试跑</Button>
+                                                                                    {canManage && <Button size="small" icon={<UIIcon name="EditOutlined" />} onClick={() => openPromptModal('edit', r)} />}
+                                                                                    {canManage && (
+                                                                                        <Popconfirm title="确认删除该 Prompt 模板？" onConfirm={() => deletePrompt(r.id)}>
+                                                                                            <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} />
+                                                                                        </Popconfirm>
+                                                                                    )}
+                                                                                </Space>
+                                                                            </div>
+                                                                        </div>
+                                                                    ))}
+                                                                </div>
+                                                            )
+                                                        ) : (
+                                                            <Table
+                                                                rowKey="id"
+                                                                size="middle"
+                                                                loading={promptsLoading}
+                                                                dataSource={prompts}
+                                                                columns={promptColumns}
+                                                                scroll={{ x: 820 }}
+                                                                pagination={{ pageSize: 12, hideOnSinglePage: true }}
+                                                                locale={{ emptyText: <Empty description="暂无 Prompt 模板，适合沉淀安全审查、视觉走查、并发排查与发版日志模板" /> }}
+                                                            />
+                                                        )}
+                                                    </div>
+                                                )
+                                            },
+                                            {
                                                 key: 'secrets',
                                                 label: `加密密钥 (${secrets.length})`,
                                                 children: (
@@ -2829,7 +3117,7 @@
 
                     {/* Ctrl+K 全局跨库检索弹窗 */}
                     <Modal
-                        title="全局跨库检索（服务器 / 共享记忆 / 任务接力 / 脱敏密钥）"
+                        title="全局跨库检索（服务器 / 共享记忆 / 任务接力 / Prompt 模板 / 脱敏密钥）"
                         open={globalSearchOpen}
                         onCancel={() => setGlobalSearchOpen(false)}
                         footer={null}
@@ -2841,7 +3129,7 @@
                             allowClear
                             size="large"
                             prefix={<UIIcon name="SearchOutlined" />}
-                            placeholder="输入关键词即时检索，例如：Go、规范、部署、东京、dev..."
+                            placeholder="输入关键词即时检索，例如：Go、规范、安全审查、部署、东京..."
                             value={globalQuery}
                             onChange={e => setGlobalQuery(e.target.value)}
                             style={{ marginBottom: 14 }}
@@ -2856,13 +3144,16 @@
                                     <div className="search-hit" key={`${hit.type}_${hit.id}`} onClick={() => openGlobalHit(hit)}>
                                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                                             <Space size={6} wrap>
-                                                <Tag color={hit.type === 'server' ? 'blue' : hit.type === 'memory' ? 'geekblue' : hit.type === 'handoff' ? 'cyan' : 'orange'}>
-                                                    {hit.type === 'server' ? '服务器' : hit.type === 'memory' ? '记忆' : hit.type === 'handoff' ? '接力' : '密钥'}
+                                                <Tag color={hit.type === 'server' ? 'blue' : hit.type === 'memory' ? 'geekblue' : hit.type === 'handoff' ? 'cyan' : hit.type === 'prompt' ? 'purple' : 'orange'}>
+                                                    {hit.type === 'server' ? '服务器' : hit.type === 'memory' ? '记忆' : hit.type === 'handoff' ? '接力' : hit.type === 'prompt' ? 'Prompt' : '密钥'}
                                                 </Tag>
                                                 <span className="code-pill">{hit.key}</span>
                                                 <strong>{hit.title}</strong>
                                                 {hit.type === 'handoff' && hit.category && (
                                                     <Tag color={handoffMeta(hit.category).color}>{handoffMeta(hit.category).label}</Tag>
+                                                )}
+                                                {hit.type === 'prompt' && hit.category && (
+                                                    <Tag color={promptCatMeta(hit.category).color}>{promptCatMeta(hit.category).label}</Tag>
                                                 )}
                                                 {hit.env && <Tag color={envMeta(hit.env).color}>{hit.env}</Tag>}
                                                 {hit.type === 'secret' && (
@@ -3272,6 +3563,130 @@
                         </Form>
                     </Drawer>
 
+                    {/* Prompt 模板预览与参数试跑抽屉 */}
+                    <Drawer
+                        title={promptDetail ? `${promptDetail.title} (${promptDetail.name})` : 'Prompt 模板详情'}
+                        open={!!promptDetail}
+                        onClose={() => setPromptDetail(null)}
+                        width={isMobile ? '95vw' : 760}
+                        extra={promptDetail && (
+                            <Space size={6} wrap>
+                                <Button size="small" type="primary" ghost icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(renderPromptPreview(promptDetail.template, promptPreviewArgs), '渲染后的 Prompt')}>
+                                    复制渲染后 Prompt
+                                </Button>
+                                {canManage && <Button size="small" type="primary" onClick={() => { const r = promptDetail; openPromptModal('edit', r); }}>编辑</Button>}
+                            </Space>
+                        )}
+                    >
+                        {promptDetail && (
+                            <div>
+                                <Space size={6} wrap style={{ marginBottom: 12 }}>
+                                    <span className="code-pill">{promptDetail.name}</span>
+                                    <Tag color={promptCatMeta(promptDetail.category).color}>{promptCatMeta(promptDetail.category).label}</Tag>
+                                    <Tag color={promptDetail.enabled ? 'success' : 'default'}>{promptDetail.enabled ? 'MCP 已启用' : '已停用'}</Tag>
+                                    {(promptDetail.tags || []).map(t => <Tag key={t}>{t}</Tag>)}
+                                </Space>
+                                {promptDetail.description && <Alert type="info" message={promptDetail.description} style={{ marginBottom: 12 }} />}
+
+                                {(promptDetail.arguments || []).length > 0 && (
+                                    <div style={{ border: '1px solid var(--color-border)', borderRadius: 'var(--radius-sm)', padding: 12, marginBottom: 14, background: 'var(--color-bg)' }}>
+                                        <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>填入参数实时预览渲染效果</div>
+                                        <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 8 }}>
+                                            {promptDetail.arguments.map(arg => (
+                                                <div key={arg.name}>
+                                                    <div style={{ fontSize: 12, marginBottom: 4 }}>
+                                                        <span className="mono">{`{{${arg.name}}}`}</span>
+                                                        {arg.required && <Tag color="red" style={{ marginLeft: 6 }}>必填</Tag>}
+                                                        {arg.description && <span style={{ color: 'var(--color-text-tertiary)', marginLeft: 4 }}>{arg.description}</span>}
+                                                    </div>
+                                                    <Input
+                                                        size="small"
+                                                        placeholder={`输入 ${arg.name}...`}
+                                                        value={promptPreviewArgs[arg.name] || ''}
+                                                        onChange={e => setPromptPreviewArgs(prev => ({ ...prev, [arg.name]: e.target.value }))}
+                                                    />
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </div>
+                                )}
+
+                                <Divider orientation="left">渲染预览</Divider>
+                                <SafeMarkdownView content={renderPromptPreview(promptDetail.template, promptPreviewArgs)} />
+                                <div style={{ marginTop: 14, fontSize: 12, color: 'var(--color-text-tertiary)' }}>
+                                    Agent 触发方式：原生 MCP Prompt <span className="code-pill">{promptDetail.name}</span> 或调用工具 <span className="code-pill">{`get_prompt(name="${promptDetail.name}")`}</span>
+                                </div>
+                            </div>
+                        )}
+                    </Drawer>
+
+                    {/* Prompt 模板新增/编辑分栏抽屉 */}
+                    <Drawer
+                        title={promptModal?.mode === 'edit' ? '编辑 Prompt 模板' : '新建 Prompt 模板'}
+                        open={!!promptModal}
+                        onClose={() => setPromptModal(null)}
+                        width={isMobile ? '100vw' : 980}
+                        destroyOnClose
+                        extra={
+                            <Space>
+                                <Button onClick={() => setPromptModal(null)}>取消</Button>
+                                <Button type="primary" loading={saving} onClick={savePrompt}>保存</Button>
+                            </Space>
+                        }
+                    >
+                        <div className="mem-editor-grid">
+                            <Form form={promptForm} layout="vertical">
+                                <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
+                                    <Form.Item name="name" label="唯一模板名 name（英文标识）" rules={[{ required: true, message: '请输入模板名' }]}>
+                                        <Input placeholder="如 pre-release-security-review" />
+                                    </Form.Item>
+                                    <Form.Item name="category" label="分类">
+                                        <Select options={PROMPT_CATEGORY_OPTIONS.map(c => ({ value: c.value, label: c.label }))} />
+                                    </Form.Item>
+                                </div>
+                                <Form.Item name="title" label="展示标题" rules={[{ required: true, message: '请输入标题' }]}>
+                                    <Input placeholder="例如：上线前安全与边界审查清单" />
+                                </Form.Item>
+                                <Form.Item name="description" label="一句话用途说明（展示给 MCP 客户端）">
+                                    <Input placeholder="简洁说明何时该调用此 Prompt 模板" />
+                                </Form.Item>
+                                <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '3fr 1fr', gap: 12 }}>
+                                    <Form.Item name="tags" label="标签（回车添加）">
+                                        <Select mode="tags" placeholder="如 security, review, go" />
+                                    </Form.Item>
+                                    <Form.Item name="enabled" label="MCP 启用" valuePropName="checked">
+                                        <Switch />
+                                    </Form.Item>
+                                </div>
+
+                                <div style={{ marginBottom: 12 }}>
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                                        <span>模板参数（在正文中用 <span className="mono">{'{{参数名}}'}</span> 占位）</span>
+                                        <Button size="small" icon={<UIIcon name="PlusOutlined" />} onClick={() => setPromptArgs([...promptArgs, { name: '', description: '', required: false }])}>添加参数</Button>
+                                    </div>
+                                    {promptArgs.map((arg, idx) => (
+                                        <div key={idx} style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1.1fr 1.8fr auto auto', gap: 6, marginBottom: 6, alignItems: 'center' }}>
+                                            <Input size="small" placeholder="参数名（如 target）" value={arg.name} onChange={e => { const next = [...promptArgs]; next[idx].name = e.target.value; setPromptArgs(next); }} />
+                                            <Input size="small" placeholder="参数说明" value={arg.description} onChange={e => { const next = [...promptArgs]; next[idx].description = e.target.value; setPromptArgs(next); }} />
+                                            <Checkbox checked={!!arg.required} onChange={e => { const next = [...promptArgs]; next[idx].required = e.target.checked; setPromptArgs(next); }}>必填</Checkbox>
+                                            <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} onClick={() => setPromptArgs(promptArgs.filter((_, i) => i !== idx))} />
+                                        </div>
+                                    ))}
+                                </div>
+
+                                <Form.Item name="template" label="Prompt 正文模板（Markdown）" rules={[{ required: true, message: '请输入模板正文' }]}>
+                                    <Input.TextArea rows={12} placeholder={"请对 {{target}} 执行上线前安全审查：\n1. 检查认证鉴权与越权...\n2. 检查密钥与日志脱敏..."} />
+                                </Form.Item>
+                            </Form>
+                            <div>
+                                <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginBottom: 6 }}>实时渲染预览</div>
+                                <div className="mem-preview-pane">
+                                    <SafeMarkdownView content={promptDraftTemplate} />
+                                </div>
+                            </div>
+                        </div>
+                    </Drawer>
+
                     {/* 记忆新增/编辑宽抽屉（左右分栏实时预览 + 快捷模板） */}
                     <Drawer
                         title={memoryModal?.mode === 'edit' ? '编辑共享记忆' : '新增共享记忆'}
@@ -3605,6 +4020,16 @@
                                             )
                                         },
                                         {
+                                            key: 'zeroPlain',
+                                            label: '多地址故障转移 & 零明文注入',
+                                            children: (
+                                                <div>
+                                                    <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(wizardSnippets.zeroPlain, 'CLI 用法')}>复制命令</Button>
+                                                    <pre className="snippet-pre" style={{ whiteSpace: 'pre-wrap' }}>{wizardSnippets.zeroPlain}</pre>
+                                                </div>
+                                            )
+                                        },
+                                        {
                                             key: 'rule',
                                             label: '跨 Agent 全局规则',
                                             children: (
@@ -3664,6 +4089,16 @@
                                         <div>
                                             <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(guideSnippets.http, 'HTTP 模板')}>复制模板</Button>
                                             <pre className="snippet-pre">{guideSnippets.http}</pre>
+                                        </div>
+                                    )
+                                },
+                                {
+                                    key: 'zeroPlain',
+                                    label: '多地址故障转移 & 零明文注入',
+                                    children: (
+                                        <div>
+                                            <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(guideSnippets.zeroPlain, 'CLI 用法')}>复制命令</Button>
+                                            <pre className="snippet-pre" style={{ whiteSpace: 'pre-wrap' }}>{guideSnippets.zeroPlain}</pre>
                                         </div>
                                     )
                                 },

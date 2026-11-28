@@ -6015,11 +6015,15 @@ func formatBytes(kb uint64) string {
 
 // main 主宰整个程序的挂载，驱动所有路由装配及守望守护协程开启
 func main() {
-	// 子命令模式：作为本地 MCP Stdio Bridge 连接远程 /mcp 端点，或运维本机管理 Vault
+	// 子命令模式：本地 MCP 多地址故障转移桥接 / 零明文密钥注入 / 本机运维管理 Vault
 	if len(os.Args) >= 2 {
 		switch os.Args[1] {
 		case "mcp-bridge":
 			os.Exit(runVaultMCPBridge())
+		case "env-run":
+			os.Exit(runVaultEnvRun(os.Args[2:]))
+		case "env-sync":
+			os.Exit(runVaultEnvSync(os.Args[2:]))
 		case "vault-cli":
 			os.Exit(runVaultCLI(os.Args[2:]))
 		}

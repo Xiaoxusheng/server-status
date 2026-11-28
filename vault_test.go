@@ -6,12 +6,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -921,5 +924,325 @@ func TestVaultMCPOpsReadAndLogScrubbing(t *testing.T) {
 	alertsRec := mcpCall(t, mux, opsToken, "", `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"recent_alerts","arguments":{"limit":5}}}`)
 	if alertsRec.Code != http.StatusOK || strings.Contains(alertsRec.Body.String(), `"isError":true`) || !strings.Contains(alertsRec.Body.String(), "alerts_count") {
 		t.Fatalf("recent_alerts failed: %s", alertsRec.Body.String())
+	}
+}
+
+func TestVaultMCPPromptsProtocolAndWebAPI(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	_, err := st.CreatePrompt(VaultPrompt{
+		Name:        "pre-release-review",
+		Title:       "上线前安全审查",
+		Category:    "review",
+		Description: "检查认证、权限与敏感日志",
+		Tags:        []string{"security", "release"},
+		Arguments: []VaultPromptArg{
+			{Name: "target", Description: "目标模块", Required: true},
+			{Name: "focus", Description: "重点关注", Required: false},
+		},
+		Template: "请对 {{target}} 做上线前安全审查。\n重点：{{focus}}",
+		Enabled:  true,
+	})
+	if err != nil {
+		t.Fatalf("CreatePrompt enabled failed: %v", err)
+	}
+	_, err = st.CreatePrompt(VaultPrompt{
+		Name:     "hidden-draft",
+		Title:    "停用草稿",
+		Category: "general",
+		Template: "不应出现在 MCP 列表",
+		Enabled:  false,
+	})
+	if err != nil {
+		t.Fatalf("CreatePrompt disabled failed: %v", err)
+	}
+
+	_, tok, err := st.CreateToken(VaultTokenInput{
+		Name:   "prompt-agent",
+		Scopes: []string{"memory:read"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken failed: %v", err)
+	}
+
+	// 1. initialize 声明 prompts 能力
+	initRec := mcpCall(t, mux, tok, "", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`)
+	if initRec.Code != http.StatusOK || !strings.Contains(initRec.Body.String(), `"prompts"`) {
+		t.Fatalf("initialize should advertise prompts capability: %s", initRec.Body.String())
+	}
+
+	// 2. 原生 prompts/list 只返回启用模板
+	listRec := mcpCall(t, mux, tok, "", `{"jsonrpc":"2.0","id":2,"method":"prompts/list"}`)
+	if !strings.Contains(listRec.Body.String(), `"pre-release-review"`) || strings.Contains(listRec.Body.String(), `"hidden-draft"`) {
+		t.Fatalf("prompts/list mismatch: %s", listRec.Body.String())
+	}
+
+	// 3. 原生 prompts/get 缺必填参数报错，补齐后正确渲染
+	missRec := mcpCall(t, mux, tok, "", `{"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":"pre-release-review","arguments":{}}}`)
+	if !strings.Contains(missRec.Body.String(), `"error"`) {
+		t.Fatalf("missing required arg should return JSON-RPC error: %s", missRec.Body.String())
+	}
+	getRec := mcpCall(t, mux, tok, "", `{"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":"pre-release-review","arguments":{"target":"auth-api","focus":"CSRF与越权"}}}`)
+	if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), "请对 auth-api 做上线前安全审查") || !strings.Contains(getRec.Body.String(), "CSRF与越权") {
+		t.Fatalf("prompts/get render failed: %s", getRec.Body.String())
+	}
+
+	// 4. 兜底工具 list_prompts & get_prompt 同样可用
+	toolGet := mcpCall(t, mux, tok, "", `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_prompt","arguments":{"name":"pre-release-review","arguments":{"target":"billing"}}}}`)
+	if toolGet.Code != http.StatusOK || strings.Contains(toolGet.Body.String(), `"isError":true`) || !strings.Contains(toolGet.Body.String(), "billing") {
+		t.Fatalf("get_prompt tool failed: %s", toolGet.Body.String())
+	}
+
+	// 5. Web API 检索、启停与删除
+	adminSess := newTestSession("admin")
+	searchRec := httptest.NewRecorder()
+	mux.ServeHTTP(searchRec, secureReq(adminSess, http.MethodGet, "/api/vault/search?q=pre-release", "", false))
+	if searchRec.Code != http.StatusOK || !strings.Contains(searchRec.Body.String(), `"type":"prompt"`) {
+		t.Fatalf("web search should return prompt hit: code=%d body=%s", searchRec.Code, searchRec.Body.String())
+	}
+	p, _ := st.GetPromptByNameOrID("pre-release-review")
+	toggleRec := httptest.NewRecorder()
+	mux.ServeHTTP(toggleRec, secureReq(adminSess, http.MethodPost, "/api/vault/prompts/"+p.ID+"/toggle", `{"enabled":false}`, true))
+	if toggleRec.Code != http.StatusOK {
+		t.Fatalf("toggle prompt expected 200, got %d %s", toggleRec.Code, toggleRec.Body.String())
+	}
+	delRec := httptest.NewRecorder()
+	mux.ServeHTTP(delRec, secureReq(adminSess, http.MethodDelete, "/api/vault/prompts/"+p.ID, "", true))
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("delete prompt expected 200, got %d %s", delRec.Code, delRec.Body.String())
+	}
+}
+
+func TestVaultSecurityEmailAlertsAndCooldown(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	// 注入测试用邮件捕获器，避免真实 SMTP 外发
+	origNotifier := vaultSecNotifier
+	var sentMu sync.Mutex
+	type sentMsg struct{ subject, body string }
+	var sent []sentMsg
+	doneCh := make(chan struct{}, 16)
+
+	mockNotifier := newVaultSecurityNotifier()
+	mockNotifier.cooldown = 15 * time.Minute
+	mockNotifier.mailResolver = func() *alertEmailConfig {
+		return &alertEmailConfig{Host: "smtp.example.com", Port: 465, To: []string{"ops@example.com"}}
+	}
+	mockNotifier.sender = func(_ *alertEmailConfig, subject, htmlBody string) error {
+		sentMu.Lock()
+		sent = append(sent, sentMsg{subject: subject, body: htmlBody})
+		sentMu.Unlock()
+		doneCh <- struct{}{}
+		return nil
+	}
+	vaultSecNotifier = mockNotifier
+	t.Cleanup(func() { vaultSecNotifier = origNotifier })
+
+	waitSent := func(want int) {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			sentMu.Lock()
+			n := len(sent)
+			sentMu.Unlock()
+			if n >= want {
+				return
+			}
+			select {
+			case <-doneCh:
+			case <-deadline:
+				t.Fatalf("timed out waiting for %d security alert emails, got %d", want, n)
+			}
+		}
+	}
+
+	// 1. 非法 Origin 拦截 -> 发送 1 封；立即重放同一来源 -> 冷却抑制不重复发
+	_ = mcpCall(t, mux, "svt_dummy", "https://evil.example.com", `{"jsonrpc":"2.0","id":1,"method":"ping"}`)
+	waitSent(1)
+	_ = mcpCall(t, mux, "svt_dummy", "https://evil.example.com", `{"jsonrpc":"2.0","id":2,"method":"ping"}`)
+	time.Sleep(40 * time.Millisecond)
+	sentMu.Lock()
+	if len(sent) != 1 {
+		sentMu.Unlock()
+		t.Fatalf("expected cooldown to suppress duplicate origin alert, got %d emails", len(sent))
+	}
+	sentMu.Unlock()
+
+	// 2. Agent 越权读 prod 密钥 -> 发送高危拦截邮件，且绝不包含密钥明文
+	_, err := st.CreateSecret(VaultSecretInput{
+		Name: "prod_payment_secret", Title: "生产支付密钥", Env: "prod",
+		Value: "prod-top-secret-never-in-email-88888", AgentReadable: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateSecret failed: %v", err)
+	}
+	_, devTok, err := st.CreateToken(VaultTokenInput{
+		Name: "dev-agent-alert", Scopes: []string{"secret:read"}, AllowedEnvs: []string{"dev"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken failed: %v", err)
+	}
+	_ = mcpCall(t, mux, devTok, "", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_secret","arguments":{"name":"prod_payment_secret"}}}`)
+	waitSent(2)
+	sentMu.Lock()
+	secEmail := sent[1]
+	sentMu.Unlock()
+	if !strings.Contains(secEmail.subject, "高危拦截") || !strings.Contains(secEmail.body, "prod_payment_secret") {
+		t.Fatalf("unexpected secret denied alert email: %+v", secEmail)
+	}
+	if strings.Contains(secEmail.body, "prod-top-secret-never-in-email-88888") {
+		t.Fatal("alert email must never contain secret plaintext")
+	}
+
+	// 3. 连续 10 次无效令牌撞库触发 429 锁定 -> 触发 1 封防爆破锁定邮件
+	for i := 0; i < vaultMCPFailMaxAttempts; i++ {
+		_ = mcpCall(t, mux, "svt_invalid_brute_force_token_1234567890", "", `{"jsonrpc":"2.0","id":4,"method":"ping"}`)
+	}
+	waitSent(3)
+	sentMu.Lock()
+	lockEmail := sent[2]
+	sentMu.Unlock()
+	if !strings.Contains(lockEmail.subject, "防爆破锁定") {
+		t.Fatalf("unexpected lockout alert email: %+v", lockEmail)
+	}
+}
+
+func TestVaultFailoverClientSwitchAndProbeBack(t *testing.T) {
+	// 验证纯 IP 入口自动借用同列表公网域名作 SNI
+	sni := inferVaultTLSServerName([]string{"https://198.51.100.10:9000/mcp", "https://vault.example.com:9000/mcp"}, "")
+	if sni != "vault.example.com" {
+		t.Fatalf("expected inferred SNI vault.example.com, got %q", sni)
+	}
+
+	var primaryUp atomic.Bool
+	var primaryHits, secondaryHits atomic.Int32
+
+	srvPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits.Add(1)
+		if !primaryUp.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"down"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"node":"primary"}}`))
+	}))
+	defer srvPrimary.Close()
+
+	srvSecondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secondaryHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"node":"secondary"}}`))
+	}))
+	defer srvSecondary.Close()
+
+	now := time.Now()
+	fc := newVaultFailoverClient(&vaultClientConfig{
+		URLs:  []string{srvPrimary.URL, srvSecondary.URL},
+		Token: "svt_test_token_12345678901234567890",
+	})
+	fc.probeBackWait = 5 * time.Minute
+	fc.nowFunc = func() time.Time { return now }
+	fc.logSwitch = nil
+
+	// 1. 主节点 503 -> 自动故障转移到备节点并粘滞
+	code, body, used, err := fc.PostJSON(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	if err != nil || code != http.StatusOK || used != srvSecondary.URL || !strings.Contains(string(body), "secondary") {
+		t.Fatalf("failover to secondary failed: code=%d used=%s body=%s err=%v", code, used, string(body), err)
+	}
+
+	// 2. 第二次请求直接打粘滞的备节点，不浪费时间打挂掉的主节点
+	pBefore := primaryHits.Load()
+	code, _, used, err = fc.PostJSON(context.Background(), []byte(`{"jsonrpc":"2.0","id":2,"method":"ping"}`))
+	if err != nil || code != http.StatusOK || used != srvSecondary.URL || primaryHits.Load() != pBefore {
+		t.Fatalf("expected sticky secondary without hitting primary: primaryHits %d->%d used=%s", pBefore, primaryHits.Load(), used)
+	}
+
+	// 3. 主节点恢复且超过回探间隔 -> 自动回探并切回主节点
+	primaryUp.Store(true)
+	now = now.Add(6 * time.Minute)
+	code, body, used, err = fc.PostJSON(context.Background(), []byte(`{"jsonrpc":"2.0","id":3,"method":"ping"}`))
+	if err != nil || code != http.StatusOK || used != srvPrimary.URL || !strings.Contains(string(body), "primary") {
+		t.Fatalf("probe-back to primary failed: code=%d used=%s body=%s err=%v", code, used, string(body), err)
+	}
+}
+
+func TestVaultEnvFetchRedactorAndDotEnv(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	_, err := st.CreateSecret(VaultSecretInput{
+		Name: "dev_db_dsn", Title: "测试库连接串", SecretType: "db_dsn", Env: "dev",
+		Tags: []string{"proj-a"}, Meta: map[string]string{"app_region": "ap-east"},
+		Value: "postgres://u:SuperSecret999@db.example.com/app", AgentReadable: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateSecret dsn failed: %v", err)
+	}
+	_, err = st.CreateSecret(VaultSecretInput{
+		Name: "dev_bundle", Title: "测试环境变量组", SecretType: "env_bundle", Env: "dev",
+		Tags:  []string{"proj-a"},
+		Value: "# comment\nOPENAI_API_KEY=sk-test-abcdef123456\nexport APP_MODE=\"staging test\"\n", AgentReadable: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateSecret bundle failed: %v", err)
+	}
+	_, err = st.CreateSecret(VaultSecretInput{
+		Name: "prod_only_key", Title: "生产密钥", SecretType: "api_key", Env: "prod",
+		Tags: []string{"proj-a"}, Value: "prod-should-never-sync-00000", AgentReadable: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateSecret prod failed: %v", err)
+	}
+
+	_, devTok, err := st.CreateToken(VaultTokenInput{
+		Name: "env-cli-agent", Scopes: []string{"secret:read"}, AllowedEnvs: []string{"dev"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken failed: %v", err)
+	}
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	fc := newVaultFailoverClient(&vaultClientConfig{
+		URLs:  []string{srv.URL + "/mcp"},
+		Token: devTok,
+	})
+
+	fetched, err := fetchVaultEnvVars(
+		context.Background(), fc, "", "proj-a", "dev",
+		map[string]string{"dev_db_dsn": "DATABASE_URL"}, true, "unit-test",
+	)
+	if err != nil {
+		t.Fatalf("fetchVaultEnvVars failed: %v", err)
+	}
+	if fetched.Vars["DATABASE_URL"] != "postgres://u:SuperSecret999@db.example.com/app" ||
+		fetched.Vars["OPENAI_API_KEY"] != "sk-test-abcdef123456" ||
+		fetched.Vars["APP_MODE"] != "staging test" ||
+		fetched.Vars["APP_REGION"] != "ap-east" {
+		t.Fatalf("unexpected fetched vars: %+v", fetched.Vars)
+	}
+	if _, leakedProd := fetched.Vars["PROD_ONLY_KEY"]; leakedProd {
+		t.Fatal("prod secret must never be fetched by dev token")
+	}
+
+	// 验证流式输出脱敏器拦截所有拉取到的明文值（含多行 env_bundle 拆出的子值）
+	var buf bytes.Buffer
+	rw := newVaultRedactingWriter(&buf, fetched.RedactValues)
+	_, _ = rw.Write([]byte("connect "))
+	_, _ = rw.Write([]byte("postgres://u:SuperSecret999@db.example.com/app\nkey=sk-test-abcdef123456"))
+	rw.Flush()
+	out := buf.String()
+	if strings.Contains(out, "SuperSecret999") || strings.Contains(out, "sk-test-abcdef123456") {
+		t.Fatalf("redactor leaked secret plaintext: %s", out)
+	}
+	if strings.Count(out, "[VAULT_REDACTED]") != 2 {
+		t.Fatalf("expected 2 redactions, got: %s", out)
+	}
+
+	// 验证 .env 格式化正确转义带空格的值
+	dotenv := formatDotEnvFile(fetched.Vars, fetched.SourceSecrets)
+	if !strings.Contains(dotenv, `APP_MODE="staging test"`) || !strings.Contains(dotenv, "OPENAI_API_KEY=sk-test-abcdef123456") {
+		t.Fatalf("unexpected dotenv output:\n%s", dotenv)
 	}
 }
