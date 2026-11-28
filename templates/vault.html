@@ -607,6 +607,7 @@
         const SCOPE_OPTIONS = [
             { value: 'server:read', label: '读取服务器资产 (server:read)' },
             { value: 'memory:read', label: '读取共享记忆 (memory:read)' },
+            { value: 'memory:write', label: '写入/追加共享记忆 (memory:write，禁删、不碰密钥库)' },
             { value: 'secret:read', label: '按需读取授权密钥 (secret:read)' }
         ];
 
@@ -693,7 +694,7 @@
             return Object.entries(meta).map(([k, v]) => `${k}=${v}`).join('\n');
         };
 
-        const AGENT_GLOBAL_RULE_TEXT = `遇到跨项目背景、开发/测试/部署规范、服务器拓扑或需要已授权的开发/测试凭证时，优先调用 home-vault MCP 工具（vault_search / list_servers / list_memories / get_memory / list_secrets / get_secret），不要让我重复输入；开发前优先查阅 dev-standard-index 与个人偏好；若密钥未开放给 Agent，请提示我前往管理面板手动查看或临时放行。`;
+        const AGENT_GLOBAL_RULE_TEXT = `遇到跨项目背景、开发/测试/部署规范、服务器拓扑或需要已授权的开发/测试凭证时，优先调用 home-vault MCP 工具（vault_search / list_servers / list_memories / get_memory / list_secrets / get_secret），不要让我重复输入；开发前优先查阅 dev-standard-index 与个人偏好；当沉淀出新的跨项目重要结论、踩坑记录或我要求记住信息时，调用 upsert_memory 写回共享记忆（增量补充已有条目优先传 append=true，严禁写入密码或密钥）；若某条密钥未开放给 Agent，请提示我前往管理面板手动查看或临时放行。`;
 
         const buildClientSnippets = (mcpUrl, plainToken) => {
             const tok = plainToken || 'svt_你的专属令牌';
@@ -2708,7 +2709,10 @@
                                                 服务器资产：{tokenPreview.data.can_read_servers ? `可读 (${tokenPreview.data.servers_count} 台)` : '禁止'}
                                             </Tag>
                                             <Tag color={tokenPreview.data.can_read_memories ? 'green' : 'default'}>
-                                                共享记忆：{tokenPreview.data.can_read_memories ? `可读 (${tokenPreview.data.memories_count} 条)` : '禁止'}
+                                                共享记忆读取：{tokenPreview.data.can_read_memories ? `可读 (${tokenPreview.data.memories_count} 条)` : '禁止'}
+                                            </Tag>
+                                            <Tag color={tokenPreview.data.can_write_memories ? 'purple' : 'default'}>
+                                                共享记忆写入：{tokenPreview.data.can_write_memories ? '允许 (upsert_memory，禁删)' : '只读'}
                                             </Tag>
                                         </Space>
                                     </Descriptions.Item>

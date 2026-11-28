@@ -248,7 +248,7 @@ SERVER_STATUS_EXTRA_ORIGINS=<旧额外跨域来源，逗号分隔>
 | IP 管理 | `GET /api/ip/blocked`、`POST /api/ip/block`、`POST /api/ip/whitelist` | `ip:manage` |
 | GitHub 项目 | `GET /api/github/profile`、`GET /api/github/repos`、`GET /api/github/overview`、`GET /api/github/repos/{owner}/{repo}`（含 `/readme`） | `github:view` |
 | Agent 知识密钥库 | `GET/POST/PUT/DELETE /api/vault/{servers,memories,secrets,tokens}`、`GET /api/vault/search`、`GET /api/vault/tokens/{id}/preview`、`POST /api/vault/secrets/{id}/reveal`、`GET /api/vault/audit` | `vault:view` / `vault:manage` |
-| Agent MCP 端点 | `POST /mcp`（Streamable HTTP JSON-RPC 2.0，支持 `server-status mcp-bridge` 本地 stdio 桥接） | 独立 Agent Bearer Token |
+| Agent MCP 端点 | `POST /mcp`（Streamable HTTP JSON-RPC 2.0，支持只读检索与可选 `memory:write` 记忆写回，内置 `server-status mcp-bridge` 本地 stdio 桥接） | 独立 Agent Bearer Token |
 | RBAC | `GET/POST/PUT/DELETE /api/rbac/roles`、`/api/rbac/users` | `role:manage` / `user:manage` |
 
 上传禁止可执行 / 脚本 / 网页类扩展名；下载令牌在校验时同时校验所属账号仍具备 `files:download` 权限，权限收回令牌立即失效。

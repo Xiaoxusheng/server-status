@@ -56,7 +56,8 @@ var (
 	vaultValidSecType   = map[string]bool{"api_key": true, "token": true, "db_dsn": true, "password": true, "env_bundle": true, "cert": true, "other": true}
 	vaultValidEnv       = map[string]bool{"dev": true, "test": true, "staging": true, "prod": true, "personal": true}
 	vaultValidAuthMeth  = map[string]bool{"key": true, "password": true, "ref": true, "other": true}
-	vaultValidScope     = map[string]bool{"server:read": true, "memory:read": true, "secret:read": true}
+	vaultValidScope     = map[string]bool{"server:read": true, "memory:read": true, "memory:write": true, "secret:read": true}
+	vaultPrivateKeyRe   = regexp.MustCompile(`(?i)-----\s*BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY\s*-----`)
 	vaultDefaultEncrypt = "server_status_user_data_encryption_key_2024"
 )
 
@@ -981,6 +982,86 @@ func (s *VaultStore) UpdateMemory(id string, in VaultMemory) (*VaultMemory, erro
 		return nil, vaultErrNotFound
 	}
 	return s.GetMemoryBySlugOrID(id)
+}
+
+// vaultContainsPrivateKey 拦截明显的 PEM 私钥内容，避免 Agent 误将高危私钥写入普通明文记忆
+func vaultContainsPrivateKey(text string) bool {
+	return vaultPrivateKeyRe.MatchString(text)
+}
+
+// UpsertMemoryByAgent 供持有 memory:write 权限的 Agent 创建、更新或追加普通共享记忆。
+// 安全与防误覆盖规则：
+//   - 新建记忆强制 pinned=false（仅管理员在 Web 端可置顶）；
+//   - 更新/追加已有记忆时保留原有 pinned 状态，未传字段沿用原值；
+//   - appendMode=true 在原正文末尾安全追加段落，避免覆写丢失历史记录；
+//   - 拦截 PEM 私钥等高危凭据，严禁写入普通记忆表。
+func (s *VaultStore) UpsertMemoryByAgent(in VaultMemory, appendMode bool) (*VaultMemory, string, error) {
+	slug, err := vaultValidateIdentifier(in.Slug, "标识 slug")
+	if err != nil {
+		return nil, "", err
+	}
+	in.Slug = slug
+	in.Content = strings.TrimSpace(in.Content)
+	if in.Content == "" {
+		return nil, "", fmt.Errorf("%w: 正文 content 不能为空", vaultErrInvalidArg)
+	}
+	if vaultContainsPrivateKey(in.Content) {
+		return nil, "", fmt.Errorf("%w: 检测到私钥内容，禁止写入普通共享记忆，请由管理员录入加密密钥库", vaultErrInvalidArg)
+	}
+
+	existing, err := s.GetMemoryBySlugOrID(slug)
+	if errors.Is(err, vaultErrNotFound) {
+		if strings.TrimSpace(in.Title) == "" {
+			in.Title = slug
+		}
+		in.Pinned = false
+		created, cerr := s.CreateMemory(in)
+		if cerr != nil {
+			return nil, "", cerr
+		}
+		return created, "create", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+
+	merged := *existing
+	if t := strings.TrimSpace(in.Title); t != "" {
+		merged.Title = t
+	}
+	if c := strings.ToLower(strings.TrimSpace(in.Category)); c != "" {
+		merged.Category = c
+	}
+	if sm := strings.TrimSpace(in.Summary); sm != "" {
+		merged.Summary = sm
+	}
+	if len(in.Tags) > 0 {
+		if appendMode {
+			merged.Tags = vaultNormalizeTags(append(append([]string(nil), existing.Tags...), in.Tags...))
+		} else {
+			merged.Tags = vaultNormalizeTags(in.Tags)
+		}
+	}
+	op := "update"
+	if appendMode {
+		op = "append"
+		base := strings.TrimRight(existing.Content, "\r\n")
+		if base != "" {
+			merged.Content = base + "\n\n" + in.Content
+		} else {
+			merged.Content = in.Content
+		}
+	} else {
+		merged.Content = in.Content
+	}
+	// 始终保持管理员原有的 pinned 设置，防止 Agent 篡改置顶状态
+	merged.Pinned = existing.Pinned
+
+	updated, uerr := s.UpdateMemory(existing.ID, merged)
+	if uerr != nil {
+		return nil, "", uerr
+	}
+	return updated, op, nil
 }
 
 // DeleteMemory 删除记忆
@@ -1975,6 +2056,7 @@ type VaultTokenPreview struct {
 	CanReadServers    bool           `json:"can_read_servers"`
 	ServersCount      int            `json:"servers_count"`
 	CanReadMemories   bool           `json:"can_read_memories"`
+	CanWriteMemories  bool           `json:"can_write_memories"`
 	MemoriesCount     int            `json:"memories_count"`
 	AccessibleSecrets []VaultSecret  `json:"accessible_secrets"`
 	BlockedByReason   map[string]int `json:"blocked_by_reason"`
@@ -1993,6 +2075,7 @@ func (s *VaultStore) PreviewTokenAccess(tokenID string) (*VaultTokenPreview, err
 		Tools:             []string{},
 		CanReadServers:    tok.HasScope("server:read"),
 		CanReadMemories:   tok.HasScope("memory:read"),
+		CanWriteMemories:  tok.HasScope("memory:write"),
 		AccessibleSecrets: []VaultSecret{},
 		BlockedByReason:   map[string]int{},
 	}

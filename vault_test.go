@@ -574,3 +574,88 @@ func TestVaultWebSearchAndTokenPreview(t *testing.T) {
 		t.Fatalf("audit keyword query failed: code=%d body=%s", auditRec.Code, auditRec.Body.String())
 	}
 }
+
+func TestVaultMCPMemoryWriteGuardrails(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	// 管理员预先创建一条置顶核心记忆
+	_, err := st.CreateMemory(VaultMemory{
+		Slug:     "core-guide",
+		Title:    "核心规范",
+		Category: "project",
+		Tags:     []string{"standard"},
+		Summary:  "核心原则",
+		Content:  "第一条规则",
+		Pinned:   true,
+	})
+	if err != nil {
+		t.Fatalf("CreateMemory failed: %v", err)
+	}
+
+	_, roToken, err := st.CreateToken(VaultTokenInput{
+		Name:   "ro-agent",
+		Scopes: []string{"memory:read"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken ro failed: %v", err)
+	}
+	rwTok, rwToken, err := st.CreateToken(VaultTokenInput{
+		Name:   "rw-agent",
+		Scopes: []string{"memory:read", "memory:write"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken rw failed: %v", err)
+	}
+
+	// 1. 只读令牌在 tools/list 中看不到 upsert_memory，且直接调用必须被拒绝
+	roList := mcpCall(t, mux, roToken, "", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	if strings.Contains(roList.Body.String(), `"upsert_memory"`) {
+		t.Fatalf("read-only token should not see upsert_memory: %s", roList.Body.String())
+	}
+	roWrite := mcpCall(t, mux, roToken, "", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"upsert_memory","arguments":{"slug":"unauth-note","content":"hello"}}}`)
+	if !strings.Contains(roWrite.Body.String(), `"isError":true`) {
+		t.Fatalf("read-only token write must fail: %s", roWrite.Body.String())
+	}
+
+	// 2. 授权写入令牌能看到 upsert_memory，并可新建记忆（pinned 强制 false）
+	rwList := mcpCall(t, mux, rwToken, "", `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
+	if !strings.Contains(rwList.Body.String(), `"upsert_memory"`) {
+		t.Fatalf("rw token should see upsert_memory: %s", rwList.Body.String())
+	}
+	createRec := mcpCall(t, mux, rwToken, "", `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"upsert_memory","arguments":{"slug":"agent-finding-1","title":"排障结论","category":"server","tags":["ops"],"summary":"端口冲突","content":"## 结论\n端口 8090 已被占用","reason":"记录新排查结果"}}}`)
+	if createRec.Code != http.StatusOK || strings.Contains(createRec.Body.String(), `"isError":true`) {
+		t.Fatalf("create memory via MCP failed: %s", createRec.Body.String())
+	}
+	created, err := st.GetMemoryBySlugOrID("agent-finding-1")
+	if err != nil || created.Pinned || created.Title != "排障结论" {
+		t.Fatalf("unexpected created memory: %+v err=%v", created, err)
+	}
+
+	// 3. append=true 追加到管理员置顶记忆：必须保留原内容、合并标签且不破坏 pinned=true
+	appendRec := mcpCall(t, mux, rwToken, "", `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"upsert_memory","arguments":{"slug":"core-guide","tags":["extra"],"content":"第二条补充规则","append":true}}}`)
+	if appendRec.Code != http.StatusOK || strings.Contains(appendRec.Body.String(), `"isError":true`) {
+		t.Fatalf("append memory failed: %s", appendRec.Body.String())
+	}
+	appended, err := st.GetMemoryBySlugOrID("core-guide")
+	if err != nil || !appended.Pinned || !strings.Contains(appended.Content, "第一条规则") || !strings.Contains(appended.Content, "第二条补充规则") {
+		t.Fatalf("append did not preserve original content/pinned: %+v err=%v", appended, err)
+	}
+	if !vaultHasTag(appended.Tags, "standard") || !vaultHasTag(appended.Tags, "extra") {
+		t.Fatalf("append did not merge tags: %+v", appended.Tags)
+	}
+
+	// 4. 拦截 PEM 私钥内容，防止误写入普通共享记忆
+	pkRec := mcpCall(t, mux, rwToken, "", `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"upsert_memory","arguments":{"slug":"bad-key-note","content":"-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----"}}}`)
+	if !strings.Contains(pkRec.Body.String(), `"isError":true`) {
+		t.Fatalf("expected private key content to be blocked: %s", pkRec.Body.String())
+	}
+	if _, err := st.GetMemoryBySlugOrID("bad-key-note"); err == nil {
+		t.Fatal("blocked private key note must not be persisted")
+	}
+
+	// 5. Token 权限预览准确反映 CanWriteMemories
+	prev, err := st.PreviewTokenAccess(rwTok.ID)
+	if err != nil || !prev.CanWriteMemories {
+		t.Fatalf("expected CanWriteMemories=true in preview, got %+v err=%v", prev, err)
+	}
+}
