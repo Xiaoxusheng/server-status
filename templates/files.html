@@ -292,6 +292,18 @@
             border-color: #153b6f;
         }
 
+        /* 批量模式提示与更醒目的勾选框 */
+        .fm-bulk-tip {
+            margin-left: 8px;
+            font-size: 12px;
+            color: #1677ff;
+        }
+
+        .fm-card.fm-selecting .fm-check {
+            transform: scale(1.2);
+            transform-origin: top left;
+        }
+
         /* 卡片网格 */
         .fm-grid {
             display: grid;
@@ -1009,6 +1021,22 @@
                 margin-left: auto;
             }
 
+            /* 批量管理：窄屏按钮只留图标，批量栏提示换行显示
+               选择器必须带父级：antd 的 .ant-btn > span 特异性 (0,1,1) 会盖掉裸类名 */
+            .ant-card-extra .fm-btn-label {
+                display: none;
+            }
+
+            .fm-bulkbar {
+                padding: 8px 10px;
+            }
+
+            .fm-bulk-tip {
+                display: block;
+                margin-left: 0;
+                margin-top: 2px;
+            }
+
             .fm-grid {
                 grid-template-columns: 1fr;
             }
@@ -1349,6 +1377,8 @@
             const [sortOrder, setSortOrder] = useState('asc');
             // 批量选择的 path 列表
             const [selected, setSelected] = useState([]);
+            // 批量管理模式：开启后点卡片即勾选，顶部常驻操作栏（避免只能靠左上角小复选框）
+            const [selectMode, setSelectMode] = useState(false);
             // 文件详情 Drawer
             const [drawerFile, setDrawerFile] = useState(null);
             // mpegts.js 播放器实例（仅 TS 直录流使用）
@@ -1789,6 +1819,20 @@
                 setSelected(prev => prev.includes(p) ? prev.filter(x => x !== p) : [...prev, p]);
             };
 
+            // 进入 / 退出批量管理模式（退出时清空已选，避免切换目录后残留）
+            const toggleSelectMode = () => {
+                setSelectMode(prev => {
+                    if (prev) setSelected([]);
+                    return !prev;
+                });
+            };
+
+            // 全选 / 取消全选当前可见项
+            const toggleSelectAll = () => {
+                const all = visibleFiles.map(f => f.path);
+                setSelected(prev => (all.length > 0 && prev.length === all.length) ? [] : all);
+            };
+
             // 切换收藏状态（传入文件/目录条目对象；乐观更新 UI 后同步服务端，失败回滚）
             const toggleFav = (f) => {
                 const had = favs.some(x => x.path === f.path);
@@ -1921,6 +1965,7 @@
                             secureFetch(baseUrl + '/api/files/favorites?path=' + encodeURIComponent(t.path), { method: 'DELETE' }).catch(() => { });
                         }
                         setSelected([]);
+                        if (ok) setSelectMode(false);
                         load(path);
                     }
                 });
@@ -2016,8 +2061,8 @@
                     <div key={f.path}
                         data-folder-path={f.path}
                         data-folder-name={f.name}
-                        className={'fm-card' + (checked ? ' fm-checked' : '') + (dropFolder && dropFolder.path === f.path ? ' fm-drop-over' : '')}
-                        onClick={() => load(f.path)}>
+                        className={'fm-card' + (checked ? ' fm-checked' : '') + (selectMode ? ' fm-selecting' : '') + (dropFolder && dropFolder.path === f.path ? ' fm-drop-over' : '')}
+                        onClick={() => selectMode ? toggleSelect(f.path) : load(f.path)}>
                         <div className="fm-card-media">
                             <Checkbox className="fm-check" checked={checked} onClick={e => e.stopPropagation()} onChange={() => toggleSelect(f.path)} />
                             <Tooltip title={faved ? '取消收藏' : '收藏'} placement="left">
@@ -2035,7 +2080,7 @@
                             <span>{fmtTime(f.mod_time)}</span>
                         </div>
                         <div className="fm-foot">
-                            <Typography.Text type="secondary" style={{ fontSize: 12 }}>点击进入</Typography.Text>
+                            <Typography.Text type="secondary" style={{ fontSize: 12 }}>{selectMode ? '点击选择' : '点击进入'}</Typography.Text>
                             <Dropdown menu={dirMenu(f)} trigger={['click']}>
                                 <Button size="small" icon={<UIIcon name="MoreOutlined" />} onClick={e => e.stopPropagation()} />
                             </Dropdown>
@@ -2051,7 +2096,7 @@
                 const checked = selected.includes(f.path);
                 const faved = favs.some(x => x.path === f.path);
                 return (
-                    <div key={f.path} className={'fm-card' + (checked ? ' fm-checked' : '')} onClick={() => setDrawerFile(f)}>
+                    <div key={f.path} className={'fm-card' + (checked ? ' fm-checked' : '') + (selectMode ? ' fm-selecting' : '')} onClick={() => selectMode ? toggleSelect(f.path) : setDrawerFile(f)}>
                         <div className="fm-card-media">
                             <Checkbox className="fm-check" checked={checked} onClick={e => e.stopPropagation()} onChange={() => toggleSelect(f.path)} />
                             <Tooltip title={faved ? '取消收藏' : '收藏'} placement="left">
@@ -2160,6 +2205,15 @@
                                     </Upload>
                                     <Button icon={<UIIcon name="FolderAddOutlined" />} onClick={() => setMkModal(true)}>新建文件夹</Button>
                                     <Button icon={<UIIcon name="ReloadOutlined" />} onClick={() => load(path)}>刷新</Button>
+                                    <Tooltip title={selectMode ? '退出批量管理' : '批量管理：多选后批量删除或复制路径'}>
+                                        <Button
+                                            type={selectMode ? 'primary' : 'default'}
+                                            icon={<UIIcon name="CheckSquareOutlined" />}
+                                            onClick={toggleSelectMode}
+                                        >
+                                            <span className="fm-btn-label">{selectMode ? '退出批量' : '批量管理'}</span>
+                                        </Button>
+                                    </Tooltip>
                                     {(hasPerm('token:issue') || hasPerm('token:view')) && (
                                         <Button icon={<UIIcon name="FileDoneOutlined" />} onClick={openTokenList}>我的令牌</Button>
                                     )}
@@ -2230,14 +2284,24 @@
                                     />
                                 </div>
 
-                                {/* 批量操作栏 */}
-                                {selected.length > 0 && (
+                                {/* 批量操作栏：进入批量模式后常驻，未进入时勾选也会出现 */}
+                                {(selectMode || selected.length > 0) && (
                                     <div className="fm-bulkbar">
-                                        <span>已选择 <b>{selected.length}</b> 项</span>
+                                        <span>
+                                            已选择 <b>{selected.length}</b> 项
+                                            {selectMode && <span className="fm-bulk-tip">点卡片或左上角复选框选择</span>}
+                                        </span>
                                         <Space wrap>
-                                            <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={bulkCopy}>复制路径</Button>
-                                            <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} onClick={bulkDelete}>删除</Button>
-                                            <Button size="small" onClick={() => setSelected([])}>取消选择</Button>
+                                            <Button size="small" disabled={!visibleFiles.length} onClick={toggleSelectAll}>
+                                                {visibleFiles.length > 0 && selected.length === visibleFiles.length
+                                                    ? '取消全选'
+                                                    : `全选当前 ${visibleFiles.length} 项`}
+                                            </Button>
+                                            <Button size="small" icon={<UIIcon name="CopyOutlined" />} disabled={!selected.length} onClick={bulkCopy}>复制路径</Button>
+                                            <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} disabled={!selected.length} onClick={bulkDelete}>删除选中</Button>
+                                            {selectMode
+                                                ? <Button size="small" type="link" onClick={toggleSelectMode}>退出</Button>
+                                                : <Button size="small" type="link" onClick={() => setSelected([])}>取消选择</Button>}
                                         </Space>
                                     </div>
                                 )}
@@ -2271,6 +2335,14 @@
                                         size="middle"
                                         scroll={{ x: 760 }}
                                         rowSelection={{ selectedRowKeys: selected, onChange: keys => setSelected(keys) }}
+                                        onRow={rec => ({
+                                            onClick: (e) => {
+                                                if (!selectMode) return;
+                                                // 行内按钮 / 链接 / 下拉 / 复选框自己处理，避免误选
+                                                if (e.target.closest('button, a, input, .ant-dropdown, .ant-checkbox-wrapper')) return;
+                                                toggleSelect(rec.path);
+                                            }
+                                        })}
                                         pagination={visibleFiles.length > 20 ? { pageSize: 20, showSizeChanger: true, showTotal: t => `共 ${t} 项` } : false}
                                         locale={{ emptyText: favOnly ? '当前目录暂无收藏' : (files.length ? '无匹配文件' : '空目录') }}
                                     />
