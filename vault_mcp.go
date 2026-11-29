@@ -869,6 +869,8 @@ func execMCPListMemories(raw json.RawMessage, tok *VaultToken, clientIP string) 
 		UpdatedByType  string   `json:"updated_by_type,omitempty"`
 		UpdatedBy      string   `json:"updated_by,omitempty"`
 		OpenFlagsCount int      `json:"open_flags_count"`
+		ReadCount      int      `json:"read_count"`
+		LastReadAt     string   `json:"last_read_at,omitempty"`
 		UpdatedAt      string   `json:"updated_at"`
 	}
 	briefs := make([]memoryBrief, 0, len(items))
@@ -877,7 +879,8 @@ func execMCPListMemories(raw json.RawMessage, tok *VaultToken, clientIP string) 
 			Slug: m.Slug, Title: m.Title, Category: m.Category,
 			Tags: m.Tags, Summary: m.Summary, Pinned: m.Pinned, Locked: m.Locked,
 			UpdatedByType: m.UpdatedByType, UpdatedBy: m.UpdatedBy,
-			OpenFlagsCount: m.OpenFlagsCount, UpdatedAt: m.UpdatedAt,
+			OpenFlagsCount: m.OpenFlagsCount, ReadCount: m.ReadCount, LastReadAt: m.LastReadAt,
+			UpdatedAt: m.UpdatedAt,
 		})
 	}
 	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_memories", "memory", "*", "allow", fmt.Sprintf("count=%d", len(briefs)), false)
