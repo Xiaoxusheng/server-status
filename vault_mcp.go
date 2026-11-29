@@ -905,6 +905,8 @@ func execMCPGetMemory(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 		return mcpToolJSON(map[string]string{"error": "未找到对应记忆条目: " + args.Slug}, true)
 	}
 	vaultStore.RecordMemoryRead(m.ID)
+	m.ReadCount++ // 本次读取即计入返回值，避免展示滞后一次
+	m.LastReadAt = vaultNowUTC()
 	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", m.Slug, "allow", "", false)
 
 	type memoryGetPayload struct {
