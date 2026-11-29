@@ -23,13 +23,27 @@
 
 | Phase | 状态 | 提交/Tag |
 |---|---|---|
-| 1A 密钥台账后端 | done（TestVaultSecretUsageLedger 通过） | commit 1 |
-| 1B 记忆热度+cold_memory 后端 | done（TestVaultMemoryHeatAndColdAudit 通过） | commit 1 |
-| 1 前端（台账列+被读列） | done（Babel JSX 校验通过） | commit 2 |
-| 1 部署验证 | pending | tag v2.10.0 |
-| 2 记忆归档 | pending | tag v2.11.0 |
-| 3 FTS5 | pending | tag v2.12.0 |
-| 收尾同步（handoff+memory） | pending | |
+| 1 密钥台账+记忆热度（后端/前端/测试/部署/推送） | done | v2.10.0（261d1c2）已上线并推送 |
+| 2 归档后端（表/切分/预览/归档/查询 + MCP include_archive） | done（TestVaultMemoryArchive 通过） | commit 3 |
+| 2 前端（体检抽屉归档按钮+归档记录抽屉） | done（Babel 校验通过） | commit 4 |
+| 2 部署验证 | done（d357150 上线，归档表落库，MCP include_archive 测试覆盖） | tag v2.11.0 已推送 |
+| 3 FTS5 后端（虚表/触发器/加权检索/snippet/混合回退） | done（TestVaultFTSSearch 通过） | commit 5 |
+| 3 前端 Ctrl+K 高亮 | done（Babel 校验通过） | commit 6 |
+| 3 部署验证 | done（b05e71f 上线；MCP vault_search 实测 snippet【】高亮 + 2 字回退均正常） | tag v2.12.0 |
+| 收尾同步（handoff+memory） | done | |
+
+## Phase 3 部署实录（2026-11-29）
+
+- FTS5 虚表在 migrate 中创建成功且无告警；**核验教训：CentOS 7 自带 sqlite3 CLI 是 3.7.17，读不了含 FTS5 影子表的库（报 malformed schema/no such table），线上核验一律走服务进程（healthz / MCP 工具），不要再用服务器 sqlite3 CLI 查 agent_vault.db。**
+- 实测坑（已固化进代码注释与测试）：external-content 虚表 FTS 列名必须与源表完全一致（tags_json）；JOIN 必须用 m.rowid（TEXT 主键不是 rowid 别名）；触发器方案 content_rowid='rowid' + new.rowid/old.rowid 在 modernc 3.53 实证可用。
+
+## Phase 1 部署实录（2026-11-29）
+
+- v2.10.0 三笔提交（064b86c/97ab764 + 4248452/261d1c2 两个 fix）已部署 xyx.homes 并推送 GitHub（本地 socks5://127.0.0.1:10808 代理可用，直连/7897 不通）。
+- 线上 schema 验证：vault_memories.read_count/last_read_at、vault_secrets.access_count/last_accessed_by、vault_meta.vault_heat_since=2026-11-29T05:19:43Z 全部落位。
+- MCP 冒烟：list_memories 带 read_count；get_memory 计数实时递增（read_count=2, last_read_at 更新）。
+- 部署形态备忘：服务二进制在 /home/os/server-status（systemd WorkingDirectory=/home/os），/opt/server-status 是陈旧副本勿用；本地 CGO_ENABLED=0 交叉编译 → scp 替换 → systemctl restart；备份 server-status.bak.TS / templates/vault.html.bak.TS。
+- 教训：`server-status.exe` 被本会话 mcp-bridge 占用，本地验证编译要 `-o $TMP/ss-verify.exe`。
 
 ## 每阶段固定流程
 
