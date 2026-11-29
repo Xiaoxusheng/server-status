@@ -184,8 +184,13 @@
             background: var(--color-bg);
             border: 1px solid var(--color-border);
             color: var(--color-text);
-            /* 禁 break-all：工具名标签在移动端窄列会被从中间劈裂；仅当整块塞不下时才兜底断行 */
-            word-break: break-word;
+            /* 单行省略号：任何字号/列宽下标签都保持整块，不再从中间劈裂（超长才截断） */
+            display: inline-block;
+            max-width: 100%;
+            vertical-align: middle;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
         }
 
         .panel-card {
@@ -2968,11 +2973,9 @@
                 {
                     title: '操作 / 目标',
                     key: 'action',
-                    // 移动端钉宽：窄列里工具名标签（最长 mcp.ports_and_services）会从中间断行裂开
-                    width: isMobile ? 190 : undefined,
                     render: (_, r) => (
                         <Space size={6} wrap>
-                            <span className="code-pill">{r.action}</span>
+                            <span className="code-pill" title={r.action}>{r.action}</span>
                             <span>{r.target_type}:{r.target_name}</span>
                         </Space>
                     )
@@ -2986,6 +2989,8 @@
                 {
                     title: '来源 IP / 备注',
                     key: 'detail',
+                    // 移动端隐藏：IPv6 在手机窄列本来就显示不下，省出的宽度全给「操作 / 目标」
+                    responsive: ['md'],
                     render: (_, r) => (
                         <span style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>
                             <span className="mono">{r.client_ip || '-'}</span>
