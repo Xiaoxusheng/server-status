@@ -34,7 +34,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,7 +57,8 @@ const (
 	vaultBackupDefaultHour     = 3
 	vaultBackupDefaultKeep     = 14
 	vaultBackupDefaultKeepRem  = 7
-	vaultBackupDefaultRemote   = "/home/备份/AgentVault"
+	vaultBackupDefaultRemote   = "/home/备份/AgentVault" // OpenList 模式
+	vaultBackupCliRemote       = "/备份/AgentVault"      // aliyunpan CLI 模式的默认目录
 	vaultBackupFilePrefix      = "agent-vault-"
 	vaultBackupMagic           = "VAULTBAK1"
 	vaultBackupSaltLen         = 16
@@ -118,6 +121,24 @@ func vaultBackupRemoteConfigFromEnv() *vaultBackupRemoteConfig {
 	return &vaultBackupRemoteConfig{Base: strings.TrimRight(base, "/"), User: user, Pass: pass}
 }
 
+// vaultBackupUploader 返回上传通道：openlist（默认）或 aliyunpan（CLI）
+func vaultBackupUploader() string {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("VAULT_BACKUP_UPLOADER")), "aliyunpan") {
+		return "aliyunpan"
+	}
+	return "openlist"
+}
+
+func vaultBackupCLIPath() string {
+	if p := strings.TrimSpace(os.Getenv("VAULT_BACKUP_CLI")); p != "" {
+		return p
+	}
+	if p, err := exec.LookPath("aliyunpan"); err == nil {
+		return p
+	}
+	return ""
+}
+
 func vaultBackupDir() string {
 	if v := strings.TrimSpace(os.Getenv("VAULT_BACKUP_DIR")); v != "" {
 		return v
@@ -132,7 +153,7 @@ func (s *VaultStore) GetBackupConfig() VaultBackupConfig {
 		Hour:          vaultBackupDefaultHour,
 		KeepLocal:     vaultBackupDefaultKeep,
 		KeepRemote:    vaultBackupDefaultKeepRem,
-		RemoteDir:     vaultBackupDefaultRemote,
+		RemoteDir:     vaultBackupDefaultRemoteFor(),
 		BackupDirPath: vaultBackupDir(),
 	}
 	if s == nil {
@@ -162,7 +183,11 @@ func (s *VaultStore) GetBackupConfig() VaultBackupConfig {
 	cfg.LastDate, _ = s.GetMeta(vaultMetaBackupLastDay)
 	cfg.LastAt, _ = s.GetMeta(vaultMetaBackupLastAt)
 	cfg.LastStatus, _ = s.GetMeta(vaultMetaBackupLastMsg)
-	cfg.RemoteReady = vaultBackupRemoteConfigFromEnv() != nil
+	if vaultBackupUploader() == "aliyunpan" {
+		cfg.RemoteReady = vaultBackupCLIPath() != ""
+	} else {
+		cfg.RemoteReady = vaultBackupRemoteConfigFromEnv() != nil
+	}
 	return cfg
 }
 
@@ -179,7 +204,7 @@ func (s *VaultStore) SaveBackupConfig(cfg VaultBackupConfig) (VaultBackupConfig,
 	}
 	remoteDir := strings.TrimSpace(cfg.RemoteDir)
 	if remoteDir == "" {
-		remoteDir = vaultBackupDefaultRemote
+		remoteDir = vaultBackupDefaultRemoteFor()
 	}
 	if !strings.HasPrefix(remoteDir, "/") {
 		return VaultBackupConfig{}, fmt.Errorf("%w: 云端目录必须是以 / 开头的绝对路径", vaultErrInvalidArg)
@@ -504,16 +529,21 @@ func (s *VaultStore) RunVaultBackup(upload bool) (*VaultBackupResult, error) {
 
 	// 云端上传：失败不回滚本地，只把错误写进结果与状态
 	if upload && cfg.RemoteReady {
-		rc := vaultBackupRemoteConfigFromEnv()
-		if rc != nil {
-			remotePath, uerr := uploadVaultBackup(rc, cfg.RemoteDir, finalPath, cfg.KeepRemote)
-			if uerr != nil {
-				res.Message += "；云端上传失败: " + uerr.Error()
-			} else {
-				res.Uploaded = true
-				res.RemotePath = remotePath
-				res.Message += "；已上传云端"
-			}
+		var remotePath string
+		var uerr error
+		if vaultBackupUploader() == "aliyunpan" {
+			remotePath, uerr = uploadVaultBackupCLI(cfg.RemoteDir, finalPath, cfg.KeepRemote)
+		} else if rc := vaultBackupRemoteConfigFromEnv(); rc != nil {
+			remotePath, uerr = uploadVaultBackup(rc, cfg.RemoteDir, finalPath, cfg.KeepRemote)
+		} else {
+			uerr = fmt.Errorf("未配置 OpenList 凭据")
+		}
+		if uerr != nil {
+			res.Message += "；云端上传失败: " + uerr.Error()
+		} else {
+			res.Uploaded = true
+			res.RemotePath = remotePath
+			res.Message += "；已上传云端"
 		}
 	} else if upload && !cfg.RemoteReady {
 		res.Message += "；未配置云盘凭据，跳过上传"
@@ -625,6 +655,102 @@ func pruneRemoteBackups(cli *vaultOpenListClient, dir string, keep int) {
 	if len(old) > 0 {
 		if err := cli.remove(dir, old); err != nil {
 			log.Printf("VAULT backup 清理云端旧备份失败: %v", err)
+		}
+	}
+}
+
+func vaultBackupDefaultRemoteFor() string {
+	if vaultBackupUploader() == "aliyunpan" {
+		return vaultBackupCliRemote
+	}
+	return vaultBackupDefaultRemote
+}
+
+// uploadVaultBackupCLI 用 aliyunpan CLI 上传（token 由 CLI 自己维护，root 0600 配置）。
+// 为什么不用 OpenList：aliyunpan 走开放平台自有 client_id，签发的 refresh_token 绑定应用，
+// 填进 OpenList 的 AliyundriveOpen 一定会报 "empty token returned from official API"。
+func uploadVaultBackupCLI(remoteDir, localPath string, keepRemote int) (string, error) {
+	bin := vaultBackupCLIPath()
+	if bin == "" {
+		return "", fmt.Errorf("找不到 aliyunpan 可执行文件")
+	}
+	remoteDir = strings.TrimRight(strings.TrimSpace(remoteDir), "/")
+	if remoteDir == "" {
+		return "", fmt.Errorf("云端目录为空")
+	}
+	// 目录不存在时 CLI 会报错，这里忽略失败（已存在是最常见情况）
+	_, _ = vaultRunCLI(bin, 60*time.Second, "mkdir", remoteDir)
+
+	name := filepath.Base(localPath)
+	if out, err := vaultRunCLI(bin, 10*time.Minute, "upload", "--np", "--ow", localPath, remoteDir); err != nil {
+		return "", fmt.Errorf("aliyunpan 上传失败: %v %s", err, tailString(out, 200))
+	}
+	// 上传后回查一次，确认真的落到网盘（CLI 对部分失败仍返回 0）
+	out, err := vaultRunCLI(bin, 2*time.Minute, "ls", remoteDir)
+	if err != nil {
+		return "", fmt.Errorf("上传后校验失败: %v", err)
+	}
+	if !strings.Contains(out, name) {
+		return "", fmt.Errorf("上传后校验失败：云端目录里找不到 %s", name)
+	}
+	if keepRemote > 0 {
+		pruneRemoteBackupsCLI(bin, remoteDir, keepRemote)
+	}
+	return remoteDir + "/" + name, nil
+}
+
+func vaultRunCLI(bin string, timeout time.Duration, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = append(os.Environ(), "LANG=C.UTF-8")
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func tailString(s string, n int) string {
+	s = strings.TrimSpace(s)
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[len(r)-n:])
+}
+
+var vaultBackupNameRe = regexp.MustCompile(`agent-vault-\d{8}-\d{6}(-[0-9a-f]{4})?\.db\.gz(\.enc)?`)
+
+// planVaultRemotePrune 从 ls 输出里抽出备份文件名，按名字倒序保留最新 keep 份，返回待删除列表。
+// 文件名本身带时间戳，字典序即时间序，不依赖 ls 的列宽格式。
+func planVaultRemotePrune(lsOutput string, keep int) []string {
+	seen := make(map[string]struct{})
+	names := make([]string, 0, 8)
+	for _, m := range vaultBackupNameRe.FindAllString(lsOutput, -1) {
+		if _, ok := seen[m]; ok {
+			continue
+		}
+		seen[m] = struct{}{}
+		names = append(names, m)
+	}
+	if keep <= 0 || len(names) <= keep {
+		return nil
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(names)))
+	return names[keep:]
+}
+
+func pruneRemoteBackupsCLI(bin, dir string, keep int) {
+	out, err := vaultRunCLI(bin, 2*time.Minute, "ls", dir)
+	if err != nil {
+		return
+	}
+	old := planVaultRemotePrune(out, keep)
+	if len(old) == 0 {
+		return
+	}
+	// aliyunpan rm 只认完整路径，且任一路径不存在会整体失败，所以逐个删并忽略错误
+	for _, name := range old {
+		if _, err := vaultRunCLI(bin, 2*time.Minute, "rm", strings.TrimRight(dir, "/")+"/"+name); err != nil {
+			log.Printf("VAULT backup 清理云端旧备份 %s 失败: %v", name, err)
 		}
 	}
 }

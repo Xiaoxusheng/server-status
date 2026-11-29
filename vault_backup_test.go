@@ -205,3 +205,23 @@ func TestVaultOpenListPutProtocol(t *testing.T) {
 		t.Fatalf("HTTP 200 + code=500 必须被识别为失败，实际 err=%v", err)
 	}
 }
+
+// TestPlanVaultRemotePrune 云端清理只按文件名时间戳排序，不依赖 ls 的列宽格式。
+func TestPlanVaultRemotePrune(t *testing.T) {
+	lsOut := `
+当前目录: /备份/AgentVault
+----
+  #  文件大小       修改日期               文件(目录)
+  1     151K  2026-11-27 03:00:00  agent-vault-20261127-030000.db.gz.enc
+  2     151K  2026-11-28 03:00:00  agent-vault-20261128-030000.db.gz.enc
+  3     151K  2026-11-29 03:00:00  agent-vault-20261129-030000.db.gz.enc
+  4       12B  2026-11-29 12:28:49  aptest.txt
+`
+	old := planVaultRemotePrune(lsOut, 2)
+	if len(old) != 1 || old[0] != "agent-vault-20261127-030000.db.gz.enc" {
+		t.Fatalf("应只删最旧一份，实际 %v", old)
+	}
+	if got := planVaultRemotePrune(lsOut, 5); len(got) != 0 {
+		t.Fatalf("未超保留数不应删除，实际 %v", got)
+	}
+}
