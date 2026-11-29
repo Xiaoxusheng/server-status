@@ -2766,6 +2766,24 @@ func TestVaultSessionBootstrapAndHandoffTimeline(t *testing.T) {
 		t.Fatalf("expected newest timeline entry '阶段 6 完成', got %q", h.RecentTimeline[0].Summary)
 	}
 
+	// 验证 Web 端 UpdateHandoffByID 与 UpdateHandoffStatus 同样追加时间线
+	if _, err := st.UpdateHandoffByID(h.ID, VaultHandoff{
+		Project:     "server-status",
+		Title:       "Vault 迭代",
+		Status:      "in_progress",
+		SourceAgent: "web_user",
+		Summary:     "Web 编辑第 8 版",
+	}); err != nil {
+		t.Fatalf("UpdateHandoffByID failed: %v", err)
+	}
+	h2, err := st.UpdateHandoffStatus(h.ID, "ready_for_review")
+	if err != nil {
+		t.Fatalf("UpdateHandoffStatus failed: %v", err)
+	}
+	if len(h2.RecentTimeline) != vaultMaxHandoffTimeline || h2.RecentTimeline[0].Summary != "Web 编辑第 8 版" {
+		t.Fatalf("expected UpdateHandoffByID/Status to append timeline, got %+v", h2.RecentTimeline)
+	}
+
 	_, plainTok, err := st.CreateToken(VaultTokenInput{
 		Name:   "bootstrap-agent",
 		Scopes: []string{"memory:read"},

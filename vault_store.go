@@ -2239,29 +2239,7 @@ func (s *VaultStore) UpsertHandoff(in VaultHandoff) (*VaultHandoff, string, erro
 		return &in, "create", nil
 	}
 
-	timeline := append([]VaultHandoffTimelineEntry(nil), existing.RecentTimeline...)
-	changed := existing.Status != in.Status || existing.Summary != in.Summary || existing.Notes != in.Notes ||
-		vaultMarshalJSON(existing.Done, "[]") != vaultMarshalJSON(in.Done, "[]")
-	if changed {
-		prevSum := strings.TrimSpace(existing.Summary)
-		if prevSum == "" {
-			prevSum = strings.TrimSpace(existing.Title)
-		}
-		if utf8.RuneCountInString(prevSum) > 160 {
-			prevSum = string([]rune(prevSum)[:160]) + "…"
-		}
-		entry := VaultHandoffTimelineEntry{
-			At:      existing.UpdatedAt,
-			Status:  existing.Status,
-			Agent:   existing.SourceAgent,
-			Branch:  existing.Branch,
-			Summary: prevSum,
-		}
-		timeline = append([]VaultHandoffTimelineEntry{entry}, timeline...)
-		if len(timeline) > vaultMaxHandoffTimeline {
-			timeline = timeline[:vaultMaxHandoffTimeline]
-		}
-	}
+	timeline := buildNextHandoffTimeline(existing, in.Status, in.Summary, in.Notes, in.Done)
 
 	_, uerr := s.db.Exec(`
 		UPDATE vault_handoffs
@@ -2283,7 +2261,35 @@ func (s *VaultStore) UpsertHandoff(in VaultHandoff) (*VaultHandoff, string, erro
 	return updated, "update", gerr
 }
 
-// UpdateHandoffByID 按 ID 更新接力棒
+func buildNextHandoffTimeline(existing *VaultHandoff, nextStatus, nextSummary, nextNotes string, nextDone []string) []VaultHandoffTimelineEntry {
+	timeline := append([]VaultHandoffTimelineEntry(nil), existing.RecentTimeline...)
+	changed := existing.Status != nextStatus || existing.Summary != nextSummary || existing.Notes != nextNotes ||
+		vaultMarshalJSON(existing.Done, "[]") != vaultMarshalJSON(nextDone, "[]")
+	if !changed {
+		return timeline
+	}
+	prevSum := strings.TrimSpace(existing.Summary)
+	if prevSum == "" {
+		prevSum = strings.TrimSpace(existing.Title)
+	}
+	if utf8.RuneCountInString(prevSum) > 160 {
+		prevSum = string([]rune(prevSum)[:160]) + "…"
+	}
+	entry := VaultHandoffTimelineEntry{
+		At:      existing.UpdatedAt,
+		Status:  existing.Status,
+		Agent:   existing.SourceAgent,
+		Branch:  existing.Branch,
+		Summary: prevSum,
+	}
+	timeline = append([]VaultHandoffTimelineEntry{entry}, timeline...)
+	if len(timeline) > vaultMaxHandoffTimeline {
+		timeline = timeline[:vaultMaxHandoffTimeline]
+	}
+	return timeline
+}
+
+// UpdateHandoffByID 按 ID 更新接力棒（Web 端编辑同样追加最近 5 次历史时间线）
 func (s *VaultStore) UpdateHandoffByID(id string, in VaultHandoff) (*VaultHandoff, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -2294,20 +2300,25 @@ func (s *VaultStore) UpdateHandoffByID(id string, in VaultHandoff) (*VaultHandof
 	}
 	now := vaultNowUTC()
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	existing, err := s.GetHandoff(id)
+	if err != nil {
+		return nil, err
+	}
+	timeline := buildNextHandoffTimeline(existing, in.Status, in.Summary, in.Notes, in.Done)
 	res, err := s.db.Exec(`
 		UPDATE vault_handoffs
 		SET project = ?, title = ?, status = ?, branch = ?, source_agent = ?, summary = ?,
 		    done_json = ?, next_steps_json = ?, blockers_json = ?, touched_files_json = ?,
-		    notes = ?, updated_at = ?
+		    notes = ?, timeline_json = ?, updated_at = ?
 		WHERE id = ?`,
 		in.Project, in.Title, in.Status, in.Branch, in.SourceAgent, in.Summary,
 		vaultMarshalJSON(in.Done, "[]"),
 		vaultMarshalJSON(in.NextSteps, "[]"),
 		vaultMarshalJSON(in.Blockers, "[]"),
 		vaultMarshalJSON(in.TouchedFiles, "[]"),
-		in.Notes, now, id,
+		in.Notes, vaultMarshalJSON(timeline, "[]"), now, id,
 	)
-	s.mu.Unlock()
 	if err != nil {
 		if vaultIsUniqueErr(err) {
 			return nil, fmt.Errorf("%w: 项目 %s 已有接力单", vaultErrConflict, in.Project)
@@ -2320,19 +2331,21 @@ func (s *VaultStore) UpdateHandoffByID(id string, in VaultHandoff) (*VaultHandof
 	return s.GetHandoff(id)
 }
 
-// UpdateHandoffStatus 快捷变更接力状态
+// UpdateHandoffStatus 快捷变更接力状态（状态流转同样记录时间线）
 func (s *VaultStore) UpdateHandoffStatus(idOrProject, status string) (*VaultHandoff, error) {
 	status = strings.ToLower(strings.TrimSpace(status))
 	if !vaultValidHandoffStat[status] {
 		return nil, fmt.Errorf("%w: 不支持的接力状态", vaultErrInvalidArg)
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	existing, err := s.GetHandoff(idOrProject)
 	if err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	_, err = s.db.Exec(`UPDATE vault_handoffs SET status = ?, updated_at = ? WHERE id = ?`, status, vaultNowUTC(), existing.ID)
-	s.mu.Unlock()
+	timeline := buildNextHandoffTimeline(existing, status, existing.Summary, existing.Notes, existing.Done)
+	_, err = s.db.Exec(`UPDATE vault_handoffs SET status = ?, timeline_json = ?, updated_at = ? WHERE id = ?`,
+		status, vaultMarshalJSON(timeline, "[]"), vaultNowUTC(), existing.ID)
 	if err != nil {
 		return nil, err
 	}
