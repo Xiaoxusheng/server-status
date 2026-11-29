@@ -6490,11 +6490,11 @@ function App() {
     size: 4,
     wrap: true
   }, React.createElement(Tag, {
-    color: handoffStatusMeta(ev.status).color,
+    color: handoffMeta(ev.status).color,
     style: {
       marginRight: 0
     }
-  }, handoffStatusMeta(ev.status).label), ev.agent && React.createElement(Tag, {
+  }, handoffMeta(ev.status).label), ev.agent && React.createElement(Tag, {
     style: {
       marginRight: 0
     }
@@ -6660,7 +6660,7 @@ function App() {
         fontWeight: 600,
         marginTop: 2
       }
-    }, bd.handoff ? handoffStatusMeta(bd.handoff.status).label : (bd.active_handoffs || []).length > 0 ? `${bd.active_handoffs.length} 条活跃` : '未命中')), React.createElement("div", {
+    }, bd.handoff ? handoffMeta(bd.handoff.status).label : (bd.active_handoffs || []).length > 0 ? `${bd.active_handoffs.length} 条活跃` : '未命中')), React.createElement("div", {
       style: {
         background: 'var(--color-bg-subtle)',
         border: '1px solid var(--color-border)',
@@ -6740,8 +6740,8 @@ function App() {
     }, React.createElement("span", {
       className: "code-pill"
     }, bd.handoff.project), React.createElement("strong", null, bd.handoff.title), React.createElement(Tag, {
-      color: handoffStatusMeta(bd.handoff.status).color
-    }, handoffStatusMeta(bd.handoff.status).label), bd.handoff.status === 'done' && React.createElement(Tag, {
+      color: handoffMeta(bd.handoff.status).color
+    }, handoffMeta(bd.handoff.status).label), bd.handoff.status === 'done' && React.createElement(Tag, {
       color: "blue"
     }, "\u5DF2\u6536\u5C3E\u4ECD\u5E26\u56DE\u9632\u65AD\u5C42")), React.createElement(Button, {
       size: "small",

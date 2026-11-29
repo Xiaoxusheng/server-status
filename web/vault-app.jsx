@@ -4170,7 +4170,7 @@
                                                 <span style={{ position: 'absolute', left: -21, top: 12, width: 10, height: 10, borderRadius: '50%', background: 'var(--color-primary)', border: '2px solid var(--color-bg-container)' }} />
                                                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 4 }}>
                                                     <Space size={4} wrap>
-                                                        <Tag color={handoffStatusMeta(ev.status).color} style={{ marginRight: 0 }}>{handoffStatusMeta(ev.status).label}</Tag>
+                                                        <Tag color={handoffMeta(ev.status).color} style={{ marginRight: 0 }}>{handoffMeta(ev.status).label}</Tag>
                                                         {ev.agent && <Tag style={{ marginRight: 0 }}>{ev.agent}</Tag>}
                                                         {ev.branch && <span className="code-pill">{ev.branch}</span>}
                                                     </Space>
@@ -4289,7 +4289,7 @@
                                             <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
                                                 <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>项目接力棒</div>
                                                 <div style={{ fontSize: 15, fontWeight: 600, marginTop: 2 }}>
-                                                    {bd.handoff ? handoffStatusMeta(bd.handoff.status).label : ((bd.active_handoffs || []).length > 0 ? `${bd.active_handoffs.length} 条活跃` : '未命中')}
+                                                    {bd.handoff ? handoffMeta(bd.handoff.status).label : ((bd.active_handoffs || []).length > 0 ? `${bd.active_handoffs.length} 条活跃` : '未命中')}
                                                 </div>
                                             </div>
                                             <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
@@ -4314,7 +4314,7 @@
                                                         <Space size={6} wrap>
                                                             <span className="code-pill">{bd.handoff.project}</span>
                                                             <strong>{bd.handoff.title}</strong>
-                                                            <Tag color={handoffStatusMeta(bd.handoff.status).color}>{handoffStatusMeta(bd.handoff.status).label}</Tag>
+                                                            <Tag color={handoffMeta(bd.handoff.status).color}>{handoffMeta(bd.handoff.status).label}</Tag>
                                                             {bd.handoff.status === 'done' && <Tag color="blue">已收尾仍带回防断层</Tag>}
                                                         </Space>
                                                         <Button size="small" type="link" onClick={() => { setBootstrapDrawer(p => ({ ...p, open: false })); setHandoffDetail(bd.handoff); }}>
