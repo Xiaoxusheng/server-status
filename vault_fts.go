@@ -54,6 +54,89 @@ func migrateVaultFTS(s *VaultStore) {
 	if _, err := s.db.Exec(`INSERT INTO vault_memories_fts(vault_memories_fts) VALUES('rebuild')`); err != nil {
 		log.Printf("VAULT FTS5 索引重建失败（检索回退包含匹配）: %v", err)
 	}
+
+	// 接力棒全文虚表：列名与源表严格一致（external-content 硬约束）；
+	// done/next_steps 等是 JSON 数组列，高亮片段会带 JSON 语法，故接力棒命中不产出 snippet
+	var hCount int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='vault_handoffs_fts'`).Scan(&hCount)
+	if hCount == 0 {
+		if _, err := s.db.Exec(`
+			CREATE VIRTUAL TABLE IF NOT EXISTS vault_handoffs_fts USING fts5(
+				project, title, branch, source_agent, summary,
+				done_json, next_steps_json, blockers_json, touched_files_json, notes,
+				content='vault_handoffs', content_rowid='rowid',
+				tokenize='trigram'
+			)`); err != nil {
+			log.Printf("VAULT FTS5 接力棒虚表创建失败（检索回退包含匹配）: %v", err)
+			return
+		}
+		if _, err := s.db.Exec(`
+			CREATE TRIGGER IF NOT EXISTS vault_handoffs_fts_ai AFTER INSERT ON vault_handoffs BEGIN
+				INSERT INTO vault_handoffs_fts(rowid, project, title, branch, source_agent, summary,
+					done_json, next_steps_json, blockers_json, touched_files_json, notes)
+				VALUES (new.rowid, new.project, new.title, new.branch, new.source_agent, new.summary,
+					new.done_json, new.next_steps_json, new.blockers_json, new.touched_files_json, new.notes);
+			END;
+			CREATE TRIGGER IF NOT EXISTS vault_handoffs_fts_ad AFTER DELETE ON vault_handoffs BEGIN
+				INSERT INTO vault_handoffs_fts(vault_handoffs_fts, rowid, project, title, branch, source_agent, summary,
+					done_json, next_steps_json, blockers_json, touched_files_json, notes)
+				VALUES ('delete', old.rowid, old.project, old.title, old.branch, old.source_agent, old.summary,
+					old.done_json, old.next_steps_json, old.blockers_json, old.touched_files_json, old.notes);
+			END;
+			CREATE TRIGGER IF NOT EXISTS vault_handoffs_fts_au AFTER UPDATE ON vault_handoffs BEGIN
+				INSERT INTO vault_handoffs_fts(vault_handoffs_fts, rowid, project, title, branch, source_agent, summary,
+					done_json, next_steps_json, blockers_json, touched_files_json, notes)
+				VALUES ('delete', old.rowid, old.project, old.title, old.branch, old.source_agent, old.summary,
+					old.done_json, old.next_steps_json, old.blockers_json, old.touched_files_json, old.notes);
+				INSERT INTO vault_handoffs_fts(rowid, project, title, branch, source_agent, summary,
+					done_json, next_steps_json, blockers_json, touched_files_json, notes)
+				VALUES (new.rowid, new.project, new.title, new.branch, new.source_agent, new.summary,
+					new.done_json, new.next_steps_json, new.blockers_json, new.touched_files_json, new.notes);
+			END;`); err != nil {
+			log.Printf("VAULT FTS5 接力棒触发器创建失败（检索回退包含匹配）: %v", err)
+			return
+		}
+	}
+	if _, err := s.db.Exec(`INSERT INTO vault_handoffs_fts(vault_handoffs_fts) VALUES('rebuild')`); err != nil {
+		log.Printf("VAULT FTS5 接力棒索引重建失败（检索回退包含匹配）: %v", err)
+	}
+
+	// Prompt 全文虚表：snippet 取 template 列（模板正文高亮真正有用）；
+	// 命中只落在 name/title 时 snippet 无高亮标记，由 Go 侧清空后回退 description 展示
+	var pCount int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='vault_prompts_fts'`).Scan(&pCount)
+	if pCount == 0 {
+		if _, err := s.db.Exec(`
+			CREATE VIRTUAL TABLE IF NOT EXISTS vault_prompts_fts USING fts5(
+				name, title, description, tags_json, template,
+				content='vault_prompts', content_rowid='rowid',
+				tokenize='trigram'
+			)`); err != nil {
+			log.Printf("VAULT FTS5 Prompt 虚表创建失败（检索回退包含匹配）: %v", err)
+			return
+		}
+		if _, err := s.db.Exec(`
+			CREATE TRIGGER IF NOT EXISTS vault_prompts_fts_ai AFTER INSERT ON vault_prompts BEGIN
+				INSERT INTO vault_prompts_fts(rowid, name, title, description, tags_json, template)
+				VALUES (new.rowid, new.name, new.title, new.description, new.tags_json, new.template);
+			END;
+			CREATE TRIGGER IF NOT EXISTS vault_prompts_fts_ad AFTER DELETE ON vault_prompts BEGIN
+				INSERT INTO vault_prompts_fts(vault_prompts_fts, rowid, name, title, description, tags_json, template)
+				VALUES ('delete', old.rowid, old.name, old.title, old.description, old.tags_json, old.template);
+			END;
+			CREATE TRIGGER IF NOT EXISTS vault_prompts_fts_au AFTER UPDATE ON vault_prompts BEGIN
+				INSERT INTO vault_prompts_fts(vault_prompts_fts, rowid, name, title, description, tags_json, template)
+				VALUES ('delete', old.rowid, old.name, old.title, old.description, old.tags_json, old.template);
+				INSERT INTO vault_prompts_fts(rowid, name, title, description, tags_json, template)
+				VALUES (new.rowid, new.name, new.title, new.description, new.tags_json, new.template);
+			END;`); err != nil {
+			log.Printf("VAULT FTS5 Prompt 触发器创建失败（检索回退包含匹配）: %v", err)
+			return
+		}
+	}
+	if _, err := s.db.Exec(`INSERT INTO vault_prompts_fts(vault_prompts_fts) VALUES('rebuild')`); err != nil {
+		log.Printf("VAULT FTS5 Prompt 索引重建失败（检索回退包含匹配）: %v", err)
+	}
 }
 
 // vaultFTSSearchable 判断 FTS 虚表是否可用
@@ -215,4 +298,209 @@ func vaultFTSSnippetFor(content, query string, radius int) string {
 		end = len(runes)
 	}
 	return "…" + string(runes[start:end]) + "…"
+}
+
+// ==================== 接力棒（handoffs）混合检索 ====================
+
+// searchHandoffsHybrid 接力棒检索统一入口：rune≥3 且 FTS 可用走 FTS5，否则回退包含匹配。
+// 接力棒命中不产出 snippet（done/next_steps 等是 JSON 数组列，高亮会带 JSON 语法）。
+func (s *VaultStore) searchHandoffsHybrid(q, tag string, limit int) []VaultSearchHit {
+	if limit <= 0 {
+		limit = 10
+	}
+	if q != "" && utf8.RuneCountInString(q) >= vaultFTSMinQueryRunes && s.vaultFTSSearchable() {
+		hits, err := s.SearchHandoffsFTS(q, tag, limit)
+		if err == nil {
+			return hits
+		}
+		log.Printf("VAULT FTS 接力棒检索失败，回退包含匹配: %v", err)
+	}
+	return s.searchHandoffsLegacy(q, tag)
+}
+
+// SearchHandoffsFTS FTS5 检索接力棒（调用方保证 query rune ≥3）
+func (s *VaultStore) SearchHandoffsFTS(query, tag string, limit int) ([]VaultSearchHit, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := s.db.Query(`
+		SELECT h.id, h.project, h.title, h.status, h.summary, h.updated_at,
+		       bm25(vault_handoffs_fts) AS penalty
+		FROM vault_handoffs_fts
+		JOIN vault_handoffs h ON h.rowid = vault_handoffs_fts.rowid
+		WHERE vault_handoffs_fts MATCH ?
+		ORDER BY penalty
+		         + (CASE WHEN h.status IN ('blocked', 'in_progress', 'ready_for_review') THEN -0.3 ELSE 0 END)
+		LIMIT ?`, vaultFTSQueryEscape(query), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	hits := make([]VaultSearchHit, 0, limit)
+	for rows.Next() {
+		var h VaultSearchHit
+		var status string
+		var penalty float64
+		if err := rows.Scan(&h.ID, &h.Key, &h.Title, &status, &h.Summary, &h.UpdatedAt, &penalty); err != nil {
+			return nil, err
+		}
+		if tag != "" {
+			continue // 与 legacy 口径一致：带标签筛选时接力棒不参与命中
+		}
+		h.Type = "handoff"
+		h.Category = status
+		h.Score = 55 - int(penalty)
+		if status == "blocked" || status == "in_progress" || status == "ready_for_review" {
+			h.Score += 5
+		}
+		hits = append(hits, h)
+	}
+	return hits, rows.Err()
+}
+
+// searchHandoffsLegacy 旧检索路径：全量拉取 + Go 包含匹配打分（短查询与 FTS 回退共用）
+func (s *VaultStore) searchHandoffsLegacy(q, tag string) []VaultSearchHit {
+	handoffs, err := s.ListHandoffs("", q, 0)
+	if err != nil {
+		log.Printf("VAULT 接力棒检索失败: %v", err)
+		return nil
+	}
+	hits := make([]VaultSearchHit, 0, len(handoffs))
+	for _, h := range handoffs {
+		if tag != "" {
+			continue
+		}
+		score := 10
+		if h.Status == "blocked" || h.Status == "in_progress" || h.Status == "ready_for_review" {
+			score += 18
+		}
+		if q != "" && strings.ToLower(h.Project) == q {
+			score += 100
+		} else if q != "" && strings.Contains(strings.ToLower(h.Project), q) {
+			score += 50
+		} else if q != "" && strings.Contains(strings.ToLower(h.Title), q) {
+			score += 35
+		}
+		summary := h.Summary
+		if summary == "" && len(h.NextSteps) > 0 {
+			summary = "下一步：" + h.NextSteps[0]
+		}
+		hits = append(hits, VaultSearchHit{
+			Type:      "handoff",
+			ID:        h.ID,
+			Key:       h.Project,
+			Title:     h.Title,
+			Category:  h.Status,
+			Summary:   summary,
+			UpdatedAt: h.UpdatedAt,
+			Score:     score,
+		})
+	}
+	return hits
+}
+
+// ==================== Prompt（prompts）混合检索 ====================
+
+// searchPromptsHybrid Prompt 检索统一入口：rune≥3 且 FTS 可用走 FTS5（template 高亮片段），
+// 否则回退包含匹配。enabledOnly 与调用方口径一致（MCP/Search 走 true，Web Ctrl+K 走 false）。
+func (s *VaultStore) searchPromptsHybrid(q, tag string, enabledOnly bool, limit int) []VaultSearchHit {
+	if limit <= 0 {
+		limit = 10
+	}
+	if q != "" && utf8.RuneCountInString(q) >= vaultFTSMinQueryRunes && s.vaultFTSSearchable() {
+		hits, err := s.SearchPromptsFTS(q, tag, enabledOnly, limit)
+		if err == nil {
+			return hits
+		}
+		log.Printf("VAULT FTS Prompt 检索失败，回退包含匹配: %v", err)
+	}
+	return s.searchPromptsLegacy(q, tag, enabledOnly)
+}
+
+// SearchPromptsFTS FTS5 检索 Prompt（调用方保证 query rune ≥3）
+func (s *VaultStore) SearchPromptsFTS(query, tag string, enabledOnly bool, limit int) ([]VaultSearchHit, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	enabledFilter := ""
+	if enabledOnly {
+		enabledFilter = " AND p.enabled = 1"
+	}
+	rows, err := s.db.Query(`
+		SELECT p.id, p.name, p.title, p.category, p.description, p.tags_json, p.updated_at,
+		       snippet(vault_prompts_fts, 4, '【', '】', '…', 24) AS frag,
+		       bm25(vault_prompts_fts) AS penalty
+		FROM vault_prompts_fts
+		JOIN vault_prompts p ON p.rowid = vault_prompts_fts.rowid
+		WHERE vault_prompts_fts MATCH ?`+enabledFilter+`
+		ORDER BY penalty
+		LIMIT ?`, vaultFTSQueryEscape(query), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	hits := make([]VaultSearchHit, 0, limit)
+	for rows.Next() {
+		var h VaultSearchHit
+		var tagsJSON string
+		var penalty float64
+		if err := rows.Scan(&h.ID, &h.Key, &h.Title, &h.Category, &h.Summary, &tagsJSON, &h.UpdatedAt, &h.Snippet, &penalty); err != nil {
+			return nil, err
+		}
+		h.Tags = vaultUnmarshalStringSlice(tagsJSON)
+		if tag != "" {
+			match := false
+			for _, t := range h.Tags {
+				if strings.EqualFold(t, tag) {
+					match = true
+					break
+				}
+			}
+			if !match {
+				continue
+			}
+		}
+		// snippet 无【】说明命中只落在 name/title 等列，清空后前端回退 description 展示
+		if !strings.Contains(h.Snippet, "【") {
+			h.Snippet = ""
+		}
+		h.Type = "prompt"
+		h.Score = 55 - int(penalty)
+		hits = append(hits, h)
+	}
+	return hits, rows.Err()
+}
+
+// searchPromptsLegacy 旧检索路径：全量拉取 + Go 包含匹配打分（短查询与 FTS 回退共用）
+func (s *VaultStore) searchPromptsLegacy(q, tag string, enabledOnly bool) []VaultSearchHit {
+	prompts, err := s.ListPrompts("", tag, q, enabledOnly)
+	if err != nil {
+		log.Printf("VAULT Prompt 检索失败: %v", err)
+		return nil
+	}
+	hits := make([]VaultSearchHit, 0, len(prompts))
+	for _, p := range prompts {
+		score := 10
+		if q != "" && strings.ToLower(p.Name) == q {
+			score += 100
+		} else if q != "" && strings.Contains(strings.ToLower(p.Name), q) {
+			score += 50
+		} else if q != "" && strings.Contains(strings.ToLower(p.Title), q) {
+			score += 35
+		}
+		hits = append(hits, VaultSearchHit{
+			Type:      "prompt",
+			ID:        p.ID,
+			Key:       p.Name,
+			Title:     p.Title,
+			Category:  p.Category,
+			Summary:   p.Description,
+			Tags:      p.Tags,
+			UpdatedAt: p.UpdatedAt,
+			Score:     score,
+		})
+	}
+	return hits
 }

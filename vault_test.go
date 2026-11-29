@@ -2032,3 +2032,110 @@ func TestVaultFTSSearch(t *testing.T) {
 		t.Fatalf("removed keyword must not hit: %+v", hits)
 	}
 }
+
+// TestVaultFTSHandoffsPrompts FTS5 扩展：接力棒/Prompt 全文检索、template 高亮、索引同步与回退
+func TestVaultFTSHandoffsPrompts(t *testing.T) {
+	st, _ := setupVaultTestEnv(t)
+
+	handoff, _, err := st.UpsertHandoff(VaultHandoff{
+		Project:  "server-status",
+		Title:    "知识库运营增强",
+		Status:   "in_progress",
+		Branch:   "master",
+		Summary:  "密钥台账与检索增强",
+		Done:     []string{"整库备份上线，含云盘上传通道"},
+		NextSteps: []string{"等用户在面板验收归档功能"},
+	})
+	if err != nil {
+		t.Fatalf("UpsertHandoff failed: %v", err)
+	}
+	prompt, err := st.CreatePrompt(VaultPrompt{
+		Name:        "release-checklist",
+		Title:       "发布检查清单",
+		Category:    "release",
+		Description: "发布前逐项自查",
+		Tags:        []string{"release", "checklist"},
+		Template:    "发布前请确认：灰度发布已验证，回滚方案已备好。",
+		Enabled:     true,
+	})
+	if err != nil {
+		t.Fatalf("CreatePrompt failed: %v", err)
+	}
+
+	// 1. 接力棒 done 列表内容命中（无 snippet，JSON 列不出高亮）
+	hits := st.searchHandoffsHybrid("云盘上传通道", "", 10)
+	if len(hits) != 1 || hits[0].Key != "server-status" || hits[0].Snippet != "" {
+		t.Fatalf("handoff hit unexpected: %+v", hits)
+	}
+
+	// 2. Prompt template 命中且 snippet 带【】高亮
+	hits = st.searchPromptsHybrid("回滚方案已备好", "", true, 10)
+	if len(hits) != 1 || hits[0].Key != "release-checklist" {
+		t.Fatalf("prompt hit unexpected: %+v", hits)
+	}
+	if !strings.Contains(hits[0].Snippet, "【") {
+		t.Fatalf("prompt snippet should highlight: %q", hits[0].Snippet)
+	}
+
+	// 3. 命中只在 name/title 时 snippet 无高亮 → 清空，回退 description 展示
+	hits = st.searchPromptsHybrid("发布检查清单", "", true, 10)
+	if len(hits) != 1 || hits[0].Snippet != "" {
+		t.Fatalf("name-only hit should clear snippet: %+v", hits)
+	}
+
+	// 4. 2 字短查询回退包含匹配
+	hits = st.searchHandoffsHybrid("验收", "", 10)
+	if len(hits) != 1 || hits[0].Key != "server-status" {
+		t.Fatalf("short query fallback unexpected: %+v", hits)
+	}
+
+	// 5. 状态更新后索引同步（FTS status 列来自 JOIN，验证可命中且状态刷新）
+	if _, err := st.UpdateHandoffStatus(handoff.Project, "ready_for_review"); err != nil {
+		t.Fatalf("UpdateHandoffStatus failed: %v", err)
+	}
+	hits = st.searchHandoffsHybrid("云盘上传通道", "", 10)
+	if len(hits) != 1 || hits[0].Category != "ready_for_review" {
+		t.Fatalf("status sync unexpected: %+v", hits)
+	}
+
+	// 6. Search/SearchAllForWeb 集成：type 过滤命中 + 全局检索出 handoff/prompt
+	tok, _, err := st.CreateToken(VaultTokenInput{Name: "fts-agent", Scopes: []string{"memory:read"}}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken failed: %v", err)
+	}
+	all, err := st.Search(tok, "灰度发布", "all", "", 30)
+	if err != nil {
+		t.Fatalf("Search failed: %v", err)
+	}
+	foundPrompt := false
+	for _, h := range all {
+		if h.Type == "prompt" && h.Key == "release-checklist" {
+			foundPrompt = true
+		}
+	}
+	if !foundPrompt {
+		t.Fatalf("Search(all) should include prompt hit: %+v", all)
+	}
+	handoffHits, err := st.SearchAllForWeb("云盘上传通道", 50)
+	if err != nil {
+		t.Fatalf("SearchAllForWeb failed: %v", err)
+	}
+	foundHandoff := false
+	for _, h := range handoffHits {
+		if h.Type == "handoff" && h.Key == "server-status" {
+			foundHandoff = true
+		}
+	}
+	if !foundHandoff {
+		t.Fatalf("SearchAllForWeb should include handoff hit: %+v", handoffHits)
+	}
+
+	// 7. 删除 Prompt 后索引同步
+	if _, err := st.DeletePrompt(prompt.ID); err != nil {
+		t.Fatalf("DeletePrompt failed: %v", err)
+	}
+	hits = st.searchPromptsHybrid("回滚方案已备好", "", true, 10)
+	if len(hits) != 0 {
+		t.Fatalf("deleted prompt must not hit: %+v", hits)
+	}
+}

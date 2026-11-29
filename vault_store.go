@@ -3319,68 +3319,11 @@ func (s *VaultStore) Search(tok *VaultToken, query, targetType, tag string, limi
 	}
 
 	if (targetType == "all" || targetType == "handoff") && tok.HasScope("memory:read") {
-		handoffs, err := s.ListHandoffs("", q, 0)
-		if err != nil {
-			return nil, err
-		}
-		for _, h := range handoffs {
-			if tag != "" {
-				continue
-			}
-			score := 10
-			if h.Status == "blocked" || h.Status == "in_progress" || h.Status == "ready_for_review" {
-				score += 18
-			}
-			if q != "" && strings.ToLower(h.Project) == q {
-				score += 100
-			} else if q != "" && strings.Contains(strings.ToLower(h.Project), q) {
-				score += 50
-			} else if q != "" && strings.Contains(strings.ToLower(h.Title), q) {
-				score += 35
-			}
-			summary := h.Summary
-			if summary == "" && len(h.NextSteps) > 0 {
-				summary = "下一步：" + h.NextSteps[0]
-			}
-			hits = append(hits, VaultSearchHit{
-				Type:      "handoff",
-				ID:        h.ID,
-				Key:       h.Project,
-				Title:     h.Title,
-				Category:  h.Status,
-				Summary:   summary,
-				UpdatedAt: h.UpdatedAt,
-				Score:     score,
-			})
-		}
+		hits = append(hits, s.searchHandoffsHybrid(q, tag, limit)...)
 	}
 
 	if (targetType == "all" || targetType == "prompt") && tok.HasScope("memory:read") {
-		prompts, err := s.ListPrompts("", tag, q, true)
-		if err != nil {
-			return nil, err
-		}
-		for _, p := range prompts {
-			score := 10
-			if q != "" && strings.ToLower(p.Name) == q {
-				score += 100
-			} else if q != "" && strings.Contains(strings.ToLower(p.Name), q) {
-				score += 50
-			} else if q != "" && strings.Contains(strings.ToLower(p.Title), q) {
-				score += 35
-			}
-			hits = append(hits, VaultSearchHit{
-				Type:      "prompt",
-				ID:        p.ID,
-				Key:       p.Name,
-				Title:     p.Title,
-				Category:  p.Category,
-				Summary:   p.Description,
-				Tags:      p.Tags,
-				UpdatedAt: p.UpdatedAt,
-				Score:     score,
-			})
-		}
+		hits = append(hits, s.searchPromptsHybrid(q, tag, true, limit)...)
 	}
 
 	if (targetType == "all" || targetType == "secret") && tok.HasScope("secret:read") {
@@ -3476,63 +3419,9 @@ func (s *VaultStore) SearchAllForWeb(query string, limit int) ([]VaultSearchHit,
 	// 记忆分支走 FTS5 加权检索（短查询自动回退包含匹配），命中带高亮片段
 	hits = append(hits, s.searchMemoriesHybrid(q, "", limit)...)
 
-	handoffs, err := s.ListHandoffs("", q, 0)
-	if err != nil {
-		return nil, err
-	}
-	for _, h := range handoffs {
-		score := 10
-		if h.Status == "blocked" || h.Status == "in_progress" || h.Status == "ready_for_review" {
-			score += 18
-		}
-		if q != "" && strings.ToLower(h.Project) == q {
-			score += 100
-		} else if q != "" && strings.Contains(strings.ToLower(h.Project), q) {
-			score += 50
-		} else if q != "" && strings.Contains(strings.ToLower(h.Title), q) {
-			score += 35
-		}
-		summary := h.Summary
-		if summary == "" && len(h.NextSteps) > 0 {
-			summary = "下一步：" + h.NextSteps[0]
-		}
-		hits = append(hits, VaultSearchHit{
-			Type:      "handoff",
-			ID:        h.ID,
-			Key:       h.Project,
-			Title:     h.Title,
-			Category:  h.Status,
-			Summary:   summary,
-			UpdatedAt: h.UpdatedAt,
-			Score:     score,
-		})
-	}
-
-	prompts, err := s.ListPrompts("", "", q, false)
-	if err != nil {
-		return nil, err
-	}
-	for _, p := range prompts {
-		score := 10
-		if q != "" && strings.ToLower(p.Name) == q {
-			score += 100
-		} else if q != "" && strings.Contains(strings.ToLower(p.Name), q) {
-			score += 50
-		} else if q != "" && strings.Contains(strings.ToLower(p.Title), q) {
-			score += 35
-		}
-		hits = append(hits, VaultSearchHit{
-			Type:      "prompt",
-			ID:        p.ID,
-			Key:       p.Name,
-			Title:     p.Title,
-			Category:  p.Category,
-			Summary:   p.Description,
-			Tags:      p.Tags,
-			UpdatedAt: p.UpdatedAt,
-			Score:     score,
-		})
-	}
+	// 接力棒与 Prompt 分支同样走 FTS5（接力棒命中无 snippet，Prompt 命中带 template 高亮片段）
+	hits = append(hits, s.searchHandoffsHybrid(q, "", limit)...)
+	hits = append(hits, s.searchPromptsHybrid(q, "", false, limit)...)
 
 	secrets, err := s.ListSecrets("", "", "", q, false)
 	if err != nil {
