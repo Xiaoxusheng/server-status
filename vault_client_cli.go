@@ -78,6 +78,10 @@ func parseVaultEndpointList(raw string, extras []string) []string {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return
 		}
+		// 明文 http 仅允许回环地址：token 经公网 http 传输会被截获
+		if u.Scheme == "http" && u.Hostname() != "127.0.0.1" && u.Hostname() != "::1" && u.Hostname() != "localhost" {
+			return
+		}
 		if _, dup := seen[s]; dup {
 			return
 		}
@@ -205,6 +209,10 @@ func newVaultFailoverClient(cfg *vaultClientConfig) *vaultFailoverClient {
 		clients[i] = &http.Client{
 			Timeout:   vaultBridgeRequestTimeout,
 			Transport: tr,
+			// 禁止跟随重定向：令牌经 302 转发可能把 Authorization 带到非预期目的地
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
 	}
 
@@ -266,11 +274,8 @@ func (c *vaultFailoverClient) markActive(prevIdx, idx int, lastErr error) {
 	}
 }
 
-func isFailoverHTTPStatus(code int) bool {
-	return code == http.StatusBadGateway || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout
-}
-
-// PostJSON 向候选端点按优先级依次发起 POST /mcp，网络不可达或反代 502/503/504 时自动故障转移
+// PostJSON 向候选端点按优先级依次发起 POST /mcp；仅网络层错误（建连/读失败）才切换下一候选，
+// 已收到 HTTP 响应（含 502/503/504）直接返回——POST 非幂等，盲目重发有双执行风险
 func (c *vaultFailoverClient) PostJSON(ctx context.Context, payload []byte) (int, []byte, string, error) {
 	order, prevActive := c.candidateOrder()
 	var lastErr error
@@ -278,7 +283,7 @@ func (c *vaultFailoverClient) PostJSON(ctx context.Context, payload []byte) (int
 	var lastBody []byte
 	var lastURL string
 
-	for pos, idx := range order {
+	for _, idx := range order {
 		targetURL := c.endpoints[idx]
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payload))
 		if err != nil {
@@ -301,13 +306,8 @@ func (c *vaultFailoverClient) PostJSON(ctx context.Context, payload []byte) (int
 			continue
 		}
 
-		// 反代临时 502/503/504 且还有备用地址时继续切下一跳
-		if isFailoverHTTPStatus(resp.StatusCode) && pos < len(order)-1 {
-			lastErr = fmt.Errorf("%s: HTTP %d", targetURL, resp.StatusCode)
-			lastStatus, lastBody, lastURL = resp.StatusCode, body, targetURL
-			continue
-		}
-
+		// 已建立连接并拿到 HTTP 响应：POST 非幂等（tools/call 可能是写操作），
+		// 502/503/504 不再换端点重发（504 场景上游可能已执行完成）——仅网络层错误才切换
 		c.markActive(prevActive, idx, lastErr)
 		return resp.StatusCode, body, targetURL, nil
 	}
@@ -489,7 +489,7 @@ func parseEnvBundleLines(raw string) map[string]string {
 			v = v[1 : len(v)-1]
 		}
 		if k != "" {
-			out[k] = v
+			out[vaultEnvKeyName(k)] = v // 键名统一清洗为合法 ENV_VAR，防注入非法字符
 		}
 	}
 	return out
@@ -507,7 +507,8 @@ func parseSecretKeyOverrides(rawFlags []string) (map[string]string, error) {
 		if secName == "" || envVar == "" {
 			return nil, fmt.Errorf("无效的 --map 参数 %q", item)
 		}
-		out[secName] = envVar
+		// 目标变量名统一清洗为合法 ENV_VAR，防注入非法字符
+		out[secName] = vaultEnvKeyName(envVar)
 	}
 	return out, nil
 }
@@ -686,10 +687,15 @@ func (w *vaultRedactingWriter) Write(p []byte) (int, error) {
 			return len(p), err
 		}
 	}
-	// 无换行大块输出超过 8KB 时也及时冲刷，避免交互式提示卡住
+	// 无换行大块输出超过 8KB 时也及时冲刷：保留尾部 255 字节作滑窗重叠——
+	// 密钥明文恰好跨冲刷边界时下一轮仍能匹配到完整串，不会被劈成两半漏脱敏
 	if len(w.buf) >= 8192 {
-		chunk := string(w.buf)
-		w.buf = w.buf[:0]
+		keep := len(w.buf)
+		if keep > 255 {
+			keep = 255
+		}
+		chunk := string(w.buf[:len(w.buf)-keep])
+		w.buf = append(w.buf[:0], w.buf[len(w.buf)-keep:]...)
 		if _, err := io.WriteString(w.dst, w.scrub(chunk)); err != nil {
 			return len(p), err
 		}
@@ -831,9 +837,12 @@ func formatDotEnvValue(v string) string {
 		escaped = strings.ReplaceAll(escaped, "\n", `\n`)
 		return `"` + escaped + `"`
 	}
-	if v == "" || strings.ContainsAny(v, " \t#\"'$") {
+	if v == "" || strings.ContainsAny(v, " \t#\"'$`") {
 		escaped := strings.ReplaceAll(v, `\`, `\\`)
 		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+		// 双引号值内的 $ 与反引号会被 shell/dotenv 展开注入，必须转义
+		escaped = strings.ReplaceAll(escaped, "$", `\$`)
+		escaped = strings.ReplaceAll(escaped, "`", "\\`")
 		return `"` + escaped + `"`
 	}
 	return v
@@ -864,8 +873,17 @@ func checkGitIgnoreSafety(outPath string) error {
 		return nil
 	}
 	dir := filepath.Dir(absPath)
-	if _, err := os.Stat(dir); err != nil {
-		return nil
+	// 目录可能尚不存在（--out 新目录/.env.local）：向上找最近一个已存在的祖先目录执行 git 检查，
+	// 否则检查会被静默跳过、随后才建目录写密钥
+	for {
+		if _, err := os.Stat(dir); err == nil {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil
+		}
+		dir = parent
 	}
 	inside := exec.Command("git", "-C", dir, "rev-parse", "--is-inside-work-tree")
 	if out, err := inside.Output(); err != nil || strings.TrimSpace(string(out)) != "true" {
@@ -952,12 +970,30 @@ func runVaultEnvSync(args []string) int {
 		return 1
 	}
 	content := formatDotEnvFile(fetched.Vars, fetched.SourceSecrets)
-	tmpPath := outPath + ".tmp." + fmt.Sprintf("%d", time.Now().UnixNano())
-	if err := os.WriteFile(tmpPath, []byte(content), 0600); err != nil {
+	// 用 CreateTemp（O_EXCL 随机名）落明文临时文件：固定纳秒名可被多用户主机预置/截断
+	tmpFile, terr := os.CreateTemp(filepath.Dir(outPath), ".env.local.tmp-*")
+	if terr != nil {
+		fmt.Fprintf(os.Stderr, "env-sync error: 创建临时文件失败: %v\n", terr)
+		return 1
+	}
+	tmpPath := tmpFile.Name()
+	if err := tmpFile.Chmod(0600); err != nil {
+		tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		fmt.Fprintf(os.Stderr, "env-sync error: 设置临时文件权限失败: %v\n", err)
+		return 1
+	}
+	if _, err := tmpFile.WriteString(content); err != nil {
+		tmpFile.Close()
+		_ = os.Remove(tmpPath)
 		fmt.Fprintf(os.Stderr, "env-sync error: 写入临时文件失败: %v\n", err)
 		return 1
 	}
-	_ = os.Chmod(tmpPath, 0600)
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		fmt.Fprintf(os.Stderr, "env-sync error: 关闭临时文件失败: %v\n", err)
+		return 1
+	}
 	if err := os.Rename(tmpPath, outPath); err != nil {
 		_ = os.Remove(tmpPath)
 		fmt.Fprintf(os.Stderr, "env-sync error: 替换目标文件失败: %v\n", err)

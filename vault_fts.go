@@ -7,48 +7,76 @@ package main
 
 import (
 	"log"
+	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
-// vaultFTSMinQueryRunes trigram 分词下限：少于该 rune 数的查询走包含匹配回退
+// vaultFTSMinQueryRunes trigram 分词下限：少于该 rune 数的词无法被 trigram 命中，整句回退包含匹配
 const vaultFTSMinQueryRunes = 3
+
+// FTS schema 版本：v2 = memories 加入 slug 列 + 触发器限定更新列（UPDATE OF）。
+// 版本低于当前定义时整体 DROP 重建虚表；触发器每次启动无条件重建，保证历史库升级到位。
+const (
+	vaultFTSSchemaVersion     = 2
+	vaultMetaFTSSchemaVersion = "vault_fts_schema_version"
+)
 
 // migrateVaultFTS 幂等创建 FTS5 虚表与同步触发器并重建索引；失败仅告警（检索自动回退旧路径）
 func migrateVaultFTS(s *VaultStore) {
 	if s == nil || s.db == nil {
 		return
 	}
+	var cur int
+	if v, _ := s.GetMeta(vaultMetaFTSSchemaVersion); v != "" {
+		cur, _ = strconv.Atoi(v)
+	}
+	if cur < vaultFTSSchemaVersion {
+		// 旧 schema 虚表整体废弃重建（DROP TABLE 会连带删除其触发器）
+		for _, t := range []string{"vault_memories_fts", "vault_handoffs_fts", "vault_prompts_fts"} {
+			if _, err := s.db.Exec(`DROP TABLE IF EXISTS ` + t); err != nil {
+				log.Printf("VAULT FTS5 旧虚表清理失败（检索回退包含匹配）: %v", err)
+				return
+			}
+		}
+	}
+
 	var count int
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='vault_memories_fts'`).Scan(&count)
 	if count == 0 {
 		if _, err := s.db.Exec(`
 			CREATE VIRTUAL TABLE IF NOT EXISTS vault_memories_fts USING fts5(
-				title, summary, tags_json, content,
+				slug, title, summary, tags_json, content,
 				content='vault_memories', content_rowid='rowid',
 				tokenize='trigram'
 			)`); err != nil {
 			log.Printf("VAULT FTS5 虚表创建失败（检索回退包含匹配）: %v", err)
 			return
 		}
-		if _, err := s.db.Exec(`
-			CREATE TRIGGER IF NOT EXISTS vault_memories_fts_ai AFTER INSERT ON vault_memories BEGIN
-				INSERT INTO vault_memories_fts(rowid, title, summary, tags_json, content)
-				VALUES (new.rowid, new.title, new.summary, new.tags_json, new.content);
-			END;
-			CREATE TRIGGER IF NOT EXISTS vault_memories_fts_ad AFTER DELETE ON vault_memories BEGIN
-				INSERT INTO vault_memories_fts(vault_memories_fts, rowid, title, summary, tags_json, content)
-				VALUES ('delete', old.rowid, old.title, old.summary, old.tags_json, old.content);
-			END;
-			CREATE TRIGGER IF NOT EXISTS vault_memories_fts_au AFTER UPDATE ON vault_memories BEGIN
-				INSERT INTO vault_memories_fts(vault_memories_fts, rowid, title, summary, tags_json, content)
-				VALUES ('delete', old.rowid, old.title, old.summary, old.tags_json, old.content);
-				INSERT INTO vault_memories_fts(rowid, title, summary, tags_json, content)
-				VALUES (new.rowid, new.title, new.summary, new.tags_json, new.content);
-			END;`); err != nil {
-			log.Printf("VAULT FTS5 触发器创建失败（检索回退包含匹配）: %v", err)
-			return
-		}
+	}
+	// 触发器无条件重建（DROP+CREATE 幂等）：UPDATE OF 限定正文列，
+	// 使 RecordMemoryRead/SetMemoryLocked 等仅改统计列的 UPDATE 不再触发整行 trigram 重建
+	if _, err := s.db.Exec(`
+		DROP TRIGGER IF EXISTS vault_memories_fts_ai;
+		DROP TRIGGER IF EXISTS vault_memories_fts_ad;
+		DROP TRIGGER IF EXISTS vault_memories_fts_au;
+		CREATE TRIGGER vault_memories_fts_ai AFTER INSERT ON vault_memories BEGIN
+			INSERT INTO vault_memories_fts(rowid, slug, title, summary, tags_json, content)
+			VALUES (new.rowid, new.slug, new.title, new.summary, new.tags_json, new.content);
+		END;
+		CREATE TRIGGER vault_memories_fts_ad AFTER DELETE ON vault_memories BEGIN
+			INSERT INTO vault_memories_fts(vault_memories_fts, rowid, slug, title, summary, tags_json, content)
+			VALUES ('delete', old.rowid, old.slug, old.title, old.summary, old.tags_json, old.content);
+		END;
+		CREATE TRIGGER vault_memories_fts_au AFTER UPDATE OF slug, title, summary, tags_json, content ON vault_memories BEGIN
+			INSERT INTO vault_memories_fts(vault_memories_fts, rowid, slug, title, summary, tags_json, content)
+			VALUES ('delete', old.rowid, old.slug, old.title, old.summary, old.tags_json, old.content);
+			INSERT INTO vault_memories_fts(rowid, slug, title, summary, tags_json, content)
+			VALUES (new.rowid, new.slug, new.title, new.summary, new.tags_json, new.content);
+		END;`); err != nil {
+		log.Printf("VAULT FTS5 触发器创建失败（检索回退包含匹配）: %v", err)
+		return
 	}
 	// 启动期全量重建：条目规模（几十~几百条）下开销可忽略，换取索引与正文强一致
 	if _, err := s.db.Exec(`INSERT INTO vault_memories_fts(vault_memories_fts) VALUES('rebuild')`); err != nil {
@@ -71,19 +99,23 @@ func migrateVaultFTS(s *VaultStore) {
 			return
 		}
 		if _, err := s.db.Exec(`
-			CREATE TRIGGER IF NOT EXISTS vault_handoffs_fts_ai AFTER INSERT ON vault_handoffs BEGIN
+			DROP TRIGGER IF EXISTS vault_handoffs_fts_ai;
+			DROP TRIGGER IF EXISTS vault_handoffs_fts_ad;
+			DROP TRIGGER IF EXISTS vault_handoffs_fts_au;
+			CREATE TRIGGER vault_handoffs_fts_ai AFTER INSERT ON vault_handoffs BEGIN
 				INSERT INTO vault_handoffs_fts(rowid, project, title, branch, source_agent, summary,
 					done_json, next_steps_json, blockers_json, touched_files_json, notes)
 				VALUES (new.rowid, new.project, new.title, new.branch, new.source_agent, new.summary,
 					new.done_json, new.next_steps_json, new.blockers_json, new.touched_files_json, new.notes);
 			END;
-			CREATE TRIGGER IF NOT EXISTS vault_handoffs_fts_ad AFTER DELETE ON vault_handoffs BEGIN
+			CREATE TRIGGER vault_handoffs_fts_ad AFTER DELETE ON vault_handoffs BEGIN
 				INSERT INTO vault_handoffs_fts(vault_handoffs_fts, rowid, project, title, branch, source_agent, summary,
 					done_json, next_steps_json, blockers_json, touched_files_json, notes)
 				VALUES ('delete', old.rowid, old.project, old.title, old.branch, old.source_agent, old.summary,
 					old.done_json, old.next_steps_json, old.blockers_json, old.touched_files_json, old.notes);
 			END;
-			CREATE TRIGGER IF NOT EXISTS vault_handoffs_fts_au AFTER UPDATE ON vault_handoffs BEGIN
+			CREATE TRIGGER vault_handoffs_fts_au AFTER UPDATE OF project, title, branch, source_agent, summary,
+				done_json, next_steps_json, blockers_json, touched_files_json, notes ON vault_handoffs BEGIN
 				INSERT INTO vault_handoffs_fts(vault_handoffs_fts, rowid, project, title, branch, source_agent, summary,
 					done_json, next_steps_json, blockers_json, touched_files_json, notes)
 				VALUES ('delete', old.rowid, old.project, old.title, old.branch, old.source_agent, old.summary,
@@ -116,15 +148,18 @@ func migrateVaultFTS(s *VaultStore) {
 			return
 		}
 		if _, err := s.db.Exec(`
-			CREATE TRIGGER IF NOT EXISTS vault_prompts_fts_ai AFTER INSERT ON vault_prompts BEGIN
+			DROP TRIGGER IF EXISTS vault_prompts_fts_ai;
+			DROP TRIGGER IF EXISTS vault_prompts_fts_ad;
+			DROP TRIGGER IF EXISTS vault_prompts_fts_au;
+			CREATE TRIGGER vault_prompts_fts_ai AFTER INSERT ON vault_prompts BEGIN
 				INSERT INTO vault_prompts_fts(rowid, name, title, description, tags_json, template)
 				VALUES (new.rowid, new.name, new.title, new.description, new.tags_json, new.template);
 			END;
-			CREATE TRIGGER IF NOT EXISTS vault_prompts_fts_ad AFTER DELETE ON vault_prompts BEGIN
+			CREATE TRIGGER vault_prompts_fts_ad AFTER DELETE ON vault_prompts BEGIN
 				INSERT INTO vault_prompts_fts(vault_prompts_fts, rowid, name, title, description, tags_json, template)
 				VALUES ('delete', old.rowid, old.name, old.title, old.description, old.tags_json, old.template);
 			END;
-			CREATE TRIGGER IF NOT EXISTS vault_prompts_fts_au AFTER UPDATE ON vault_prompts BEGIN
+			CREATE TRIGGER vault_prompts_fts_au AFTER UPDATE OF name, title, description, tags_json, template ON vault_prompts BEGIN
 				INSERT INTO vault_prompts_fts(vault_prompts_fts, rowid, name, title, description, tags_json, template)
 				VALUES ('delete', old.rowid, old.name, old.title, old.description, old.tags_json, old.template);
 				INSERT INTO vault_prompts_fts(rowid, name, title, description, tags_json, template)
@@ -136,6 +171,9 @@ func migrateVaultFTS(s *VaultStore) {
 	}
 	if _, err := s.db.Exec(`INSERT INTO vault_prompts_fts(vault_prompts_fts) VALUES('rebuild')`); err != nil {
 		log.Printf("VAULT FTS5 Prompt 索引重建失败（检索回退包含匹配）: %v", err)
+	}
+	if cur < vaultFTSSchemaVersion {
+		_ = s.SetMeta(vaultMetaFTSSchemaVersion, strconv.Itoa(vaultFTSSchemaVersion))
 	}
 }
 
@@ -151,9 +189,43 @@ func (s *VaultStore) vaultFTSSearchable() bool {
 	return count > 0
 }
 
-// vaultFTSQueryEscape FTS5 MATCH 语法转义：查询包成短语，避免用户输入被当作 MATCH 语法符
-func vaultFTSQueryEscape(q string) string {
-	return `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+// vaultFTSSnippetFor 包含匹配回退路径下的朴素片段：逐 rune 大小写无关查找
+// （不能用 strings.ToLower 的字节下标切原串——大小写折叠会改变字节长度，导致窗口错位劈断 rune）
+func vaultFTSSnippetFor(content, query string, radius int) string {
+	if content == "" || query == "" {
+		return ""
+	}
+	cr := []rune(content)
+	qr := []rune(strings.ToLower(query))
+	if len(qr) == 0 || len(qr) > len(cr) {
+		return ""
+	}
+	idx := -1
+	for i := 0; i+len(qr) <= len(cr); i++ {
+		match := true
+		for j, r := range qr {
+			if unicode.ToLower(cr[i+j]) != unicode.ToLower(r) {
+				match = false
+				break
+			}
+		}
+		if match {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return ""
+	}
+	start := idx - radius
+	if start < 0 {
+		start = 0
+	}
+	end := idx + len(qr) + radius
+	if end > len(cr) {
+		end = len(cr)
+	}
+	return "…" + string(cr[start:end]) + "…"
 }
 
 // searchMemoriesHybrid 记忆检索统一入口：rune≥3 且 FTS 可用时走 FTS5 加权检索，
@@ -162,39 +234,67 @@ func (s *VaultStore) searchMemoriesHybrid(q, tag string, limit int) []VaultSearc
 	if limit <= 0 {
 		limit = 10
 	}
-	if q != "" && utf8.RuneCountInString(q) >= vaultFTSMinQueryRunes && s.vaultFTSSearchable() {
-		hits, err := s.SearchMemoriesFTS(q, tag, limit)
-		if err == nil {
-			return hits
+	if q != "" && s.vaultFTSSearchable() {
+		if matchExpr, ok := vaultFTSBuildMatch(q); ok {
+			hits, err := s.SearchMemoriesFTS(matchExpr, tag, limit)
+			if err == nil {
+				return hits
+			}
+			log.Printf("VAULT FTS 检索失败，回退包含匹配: %v", err)
 		}
-		log.Printf("VAULT FTS 检索失败，回退包含匹配: %v", err)
 	}
 	return s.searchMemoriesLegacy(q, tag)
 }
 
-// SearchMemoriesFTS FTS5 全文检索记忆（调用方保证 query rune ≥3）。
+// vaultFTSBuildMatch 把用户查询转为 FTS5 MATCH 表达式：按空白拆词、每词独立短语并用 AND 连接
+// （整句包引号会退化为短语匹配，多词查询语义错误）。ok=false 表示空查询或存在 <3 rune 的词
+// （trigram 无法命中），调用方回退包含匹配。
+func vaultFTSBuildMatch(query string) (string, bool) {
+	words := strings.Fields(query)
+	if len(words) == 0 {
+		return "", false
+	}
+	parts := make([]string, 0, len(words))
+	for _, w := range words {
+		if utf8.RuneCountInString(w) < vaultFTSMinQueryRunes {
+			return "", false
+		}
+		parts = append(parts, `"`+strings.ReplaceAll(w, `"`, `""`)+`"`)
+	}
+	return strings.Join(parts, " AND "), true
+}
+
+// SearchMemoriesFTS FTS5 全文检索记忆（matchExpr 由 vaultFTSBuildMatch 生成）。
 // 排序：bm25 越小越相关，pinned 与 30 天内不衰减的新鲜度作为权重减免；返回带【】高亮片段。
-func (s *VaultStore) SearchMemoriesFTS(query, tag string, limit int) ([]VaultSearchHit, error) {
+// tag 过滤经 json_each 下推到 SQL，保证 LIMIT 之前完成（先截断后过滤会导致结果残缺）。
+func (s *VaultStore) SearchMemoriesFTS(matchExpr, tag string, limit int) ([]VaultSearchHit, error) {
 	if limit <= 0 {
 		limit = 10
 	}
-	rows, err := s.db.Query(`
+	sqlStr := `
 		SELECT m.id, m.slug, m.title, m.category, m.tags_json, m.summary, m.pinned, m.updated_at,
-		       snippet(vault_memories_fts, 3, '【', '】', '…', 24) AS frag,
+		       snippet(vault_memories_fts, 4, '【', '】', '…', 24) AS frag,
 		       bm25(vault_memories_fts) AS penalty
 		FROM vault_memories_fts
 		JOIN vault_memories m ON m.rowid = vault_memories_fts.rowid
-		WHERE vault_memories_fts MATCH ?
+		WHERE vault_memories_fts MATCH ?`
+	args := []interface{}{matchExpr}
+	if t := strings.ToLower(strings.TrimSpace(tag)); t != "" {
+		sqlStr += ` AND EXISTS (SELECT 1 FROM json_each(m.tags_json) je WHERE lower(je.value) = ?)`
+		args = append(args, t)
+	}
+	sqlStr += `
 		ORDER BY penalty
 		         + (CASE WHEN m.pinned THEN -0.8 ELSE 0 END)
 		         + max(0, (julianday('now') - julianday(m.updated_at) - 30)) * 0.01
-		LIMIT ?`, vaultFTSQueryEscape(query), limit)
+		LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.Query(sqlStr, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	tag = strings.ToLower(strings.TrimSpace(tag))
 	hits := make([]VaultSearchHit, 0, limit)
 	for rows.Next() {
 		var h VaultSearchHit
@@ -205,18 +305,6 @@ func (s *VaultStore) SearchMemoriesFTS(query, tag string, limit int) ([]VaultSea
 			return nil, err
 		}
 		h.Tags = vaultUnmarshalStringSlice(tagsJSON)
-		if tag != "" {
-			match := false
-			for _, t := range h.Tags {
-				if strings.EqualFold(t, tag) {
-					match = true
-					break
-				}
-			}
-			if !match {
-				continue
-			}
-		}
 		h.Type = "memory"
 		if h.Summary == "" && h.Snippet != "" {
 			h.Summary = h.Snippet
@@ -278,48 +366,31 @@ func (s *VaultStore) searchMemoriesLegacy(q, tag string) []VaultSearchHit {
 	return hits
 }
 
-// vaultFTSSnippetFor 包含匹配回退路径下的朴素片段：取关键词首次出现的上下文（不做标记，避免误标）
-func vaultFTSSnippetFor(content, query string, radius int) string {
-	if content == "" || query == "" {
-		return ""
-	}
-	idx := strings.Index(strings.ToLower(content), strings.ToLower(query))
-	if idx < 0 {
-		return ""
-	}
-	runes := []rune(content)
-	pos := utf8.RuneCountInString(content[:idx])
-	start := pos - radius
-	if start < 0 {
-		start = 0
-	}
-	end := pos + utf8.RuneCountInString(query) + radius
-	if end > len(runes) {
-		end = len(runes)
-	}
-	return "…" + string(runes[start:end]) + "…"
-}
-
 // ==================== 接力棒（handoffs）混合检索 ====================
 
 // searchHandoffsHybrid 接力棒检索统一入口：rune≥3 且 FTS 可用走 FTS5，否则回退包含匹配。
 // 接力棒命中不产出 snippet（done/next_steps 等是 JSON 数组列，高亮会带 JSON 语法）。
 func (s *VaultStore) searchHandoffsHybrid(q, tag string, limit int) []VaultSearchHit {
+	if tag != "" {
+		return nil // 与 legacy 口径一致：带标签筛选时接力棒不参与命中（入口短路，避免无谓查询）
+	}
 	if limit <= 0 {
 		limit = 10
 	}
-	if q != "" && utf8.RuneCountInString(q) >= vaultFTSMinQueryRunes && s.vaultFTSSearchable() {
-		hits, err := s.SearchHandoffsFTS(q, tag, limit)
-		if err == nil {
-			return hits
+	if q != "" && s.vaultFTSSearchable() {
+		if matchExpr, ok := vaultFTSBuildMatch(q); ok {
+			hits, err := s.SearchHandoffsFTS(matchExpr, limit)
+			if err == nil {
+				return hits
+			}
+			log.Printf("VAULT FTS 接力棒检索失败，回退包含匹配: %v", err)
 		}
-		log.Printf("VAULT FTS 接力棒检索失败，回退包含匹配: %v", err)
 	}
 	return s.searchHandoffsLegacy(q, tag)
 }
 
-// SearchHandoffsFTS FTS5 检索接力棒（调用方保证 query rune ≥3）
-func (s *VaultStore) SearchHandoffsFTS(query, tag string, limit int) ([]VaultSearchHit, error) {
+// SearchHandoffsFTS FTS5 检索接力棒（matchExpr 由 vaultFTSBuildMatch 生成）
+func (s *VaultStore) SearchHandoffsFTS(matchExpr string, limit int) ([]VaultSearchHit, error) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -331,7 +402,7 @@ func (s *VaultStore) SearchHandoffsFTS(query, tag string, limit int) ([]VaultSea
 		WHERE vault_handoffs_fts MATCH ?
 		ORDER BY penalty
 		         + (CASE WHEN h.status IN ('blocked', 'in_progress', 'ready_for_review') THEN -0.3 ELSE 0 END)
-		LIMIT ?`, vaultFTSQueryEscape(query), limit)
+		LIMIT ?`, matchExpr, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -344,9 +415,6 @@ func (s *VaultStore) SearchHandoffsFTS(query, tag string, limit int) ([]VaultSea
 		var penalty float64
 		if err := rows.Scan(&h.ID, &h.Key, &h.Title, &status, &h.Summary, &h.UpdatedAt, &penalty); err != nil {
 			return nil, err
-		}
-		if tag != "" {
-			continue // 与 legacy 口径一致：带标签筛选时接力棒不参与命中
 		}
 		h.Type = "handoff"
 		h.Category = status
@@ -408,18 +476,20 @@ func (s *VaultStore) searchPromptsHybrid(q, tag string, enabledOnly bool, limit 
 	if limit <= 0 {
 		limit = 10
 	}
-	if q != "" && utf8.RuneCountInString(q) >= vaultFTSMinQueryRunes && s.vaultFTSSearchable() {
-		hits, err := s.SearchPromptsFTS(q, tag, enabledOnly, limit)
-		if err == nil {
-			return hits
+	if q != "" && s.vaultFTSSearchable() {
+		if matchExpr, ok := vaultFTSBuildMatch(q); ok {
+			hits, err := s.SearchPromptsFTS(matchExpr, tag, enabledOnly, limit)
+			if err == nil {
+				return hits
+			}
+			log.Printf("VAULT FTS Prompt 检索失败，回退包含匹配: %v", err)
 		}
-		log.Printf("VAULT FTS Prompt 检索失败，回退包含匹配: %v", err)
 	}
 	return s.searchPromptsLegacy(q, tag, enabledOnly)
 }
 
-// SearchPromptsFTS FTS5 检索 Prompt（调用方保证 query rune ≥3）
-func (s *VaultStore) SearchPromptsFTS(query, tag string, enabledOnly bool, limit int) ([]VaultSearchHit, error) {
+// SearchPromptsFTS FTS5 检索 Prompt（matchExpr 由 vaultFTSBuildMatch 生成）
+func (s *VaultStore) SearchPromptsFTS(matchExpr, tag string, enabledOnly bool, limit int) ([]VaultSearchHit, error) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -427,15 +497,23 @@ func (s *VaultStore) SearchPromptsFTS(query, tag string, enabledOnly bool, limit
 	if enabledOnly {
 		enabledFilter = " AND p.enabled = 1"
 	}
-	rows, err := s.db.Query(`
+	sqlStr := `
 		SELECT p.id, p.name, p.title, p.category, p.description, p.tags_json, p.updated_at,
 		       snippet(vault_prompts_fts, 4, '【', '】', '…', 24) AS frag,
 		       bm25(vault_prompts_fts) AS penalty
 		FROM vault_prompts_fts
 		JOIN vault_prompts p ON p.rowid = vault_prompts_fts.rowid
-		WHERE vault_prompts_fts MATCH ?`+enabledFilter+`
+		WHERE vault_prompts_fts MATCH ?` + enabledFilter
+	args := []interface{}{matchExpr}
+	if t := strings.ToLower(strings.TrimSpace(tag)); t != "" {
+		sqlStr += ` AND EXISTS (SELECT 1 FROM json_each(p.tags_json) je WHERE lower(je.value) = ?)`
+		args = append(args, t)
+	}
+	sqlStr += `
 		ORDER BY penalty
-		LIMIT ?`, vaultFTSQueryEscape(query), limit)
+		LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.Query(sqlStr, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -450,18 +528,6 @@ func (s *VaultStore) SearchPromptsFTS(query, tag string, enabledOnly bool, limit
 			return nil, err
 		}
 		h.Tags = vaultUnmarshalStringSlice(tagsJSON)
-		if tag != "" {
-			match := false
-			for _, t := range h.Tags {
-				if strings.EqualFold(t, tag) {
-					match = true
-					break
-				}
-			}
-			if !match {
-				continue
-			}
-		}
 		// snippet 无【】说明命中只落在 name/title 等列，清空后前端回退 description 展示
 		if !strings.Contains(h.Snippet, "【") {
 			h.Snippet = ""

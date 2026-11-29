@@ -35,6 +35,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -206,8 +207,9 @@ func (s *VaultStore) SaveBackupConfig(cfg VaultBackupConfig) (VaultBackupConfig,
 	if remoteDir == "" {
 		remoteDir = vaultBackupDefaultRemoteFor()
 	}
-	if !strings.HasPrefix(remoteDir, "/") {
-		return VaultBackupConfig{}, fmt.Errorf("%w: 云端目录必须是以 / 开头的绝对路径", vaultErrInvalidArg)
+	remoteDir = path.Clean(remoteDir)
+	if !strings.HasPrefix(remoteDir, "/") || remoteDir == "/" || strings.HasPrefix(remoteDir, "/..") || strings.Contains(remoteDir, "/../") {
+		return VaultBackupConfig{}, fmt.Errorf("%w: 云端目录必须是以 / 开头的合法绝对路径（禁止根目录与 .. 穿越段）", vaultErrInvalidArg)
 	}
 	enabled := "0"
 	if cfg.Enabled {
@@ -497,10 +499,13 @@ func (s *VaultStore) RunVaultBackup(upload bool) (*VaultBackupResult, error) {
 		}
 		enc, eerr := encryptVaultBackup(plain, pass)
 		if eerr != nil {
+			// 加密失败必须清掉已落盘的明文压缩包，否则会被列表/下载接口暴露
+			_ = os.Remove(gzPath)
 			return nil, fmt.Errorf("加密备份失败: %w", eerr)
 		}
 		encPath := gzPath + ".enc"
 		if werr := os.WriteFile(encPath, enc, 0o600); werr != nil {
+			_ = os.Remove(gzPath)
 			return nil, fmt.Errorf("写入加密备份失败: %w", werr)
 		}
 		_ = os.Remove(gzPath)
@@ -760,6 +765,7 @@ func pruneRemoteBackupsCLI(bin, dir string, keep int) {
 type vaultBackupScheduler struct {
 	mu      sync.Mutex
 	cancel  func()
+	done    chan struct{} // 循环退出信号：Stop 时等待在途任务结束，避免与 vaultStore.Close 竞态
 	nowFunc func() time.Time
 	runner  func(st *VaultStore) (*VaultBackupResult, error)
 }
@@ -779,10 +785,12 @@ func StartVaultBackupLoop(parent context.Context) {
 		vaultBackupRunner.cancel()
 	}
 	done := make(chan struct{})
+	vaultBackupRunner.done = done
 	vaultBackupRunner.cancel = func() { close(done) }
 	vaultBackupRunner.mu.Unlock()
 
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(vaultBackupCheckInterval)
 		defer ticker.Stop()
 		timer := time.NewTimer(45 * time.Second)
@@ -805,10 +813,19 @@ func StartVaultBackupLoop(parent context.Context) {
 func StopVaultBackupLoop() {
 	vaultBackupRunner.mu.Lock()
 	cancel := vaultBackupRunner.cancel
+	done := vaultBackupRunner.done
 	vaultBackupRunner.cancel = nil
+	vaultBackupRunner.done = nil
 	vaultBackupRunner.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			log.Printf("VAULT backup loop stop timeout")
+		}
 	}
 }
 
@@ -827,17 +844,27 @@ func (b *vaultBackupScheduler) checkAndRun(st *VaultStore) {
 	res, err := b.runner(st)
 	if err != nil {
 		log.Printf("VAULT 自动备份失败: %v", err)
-		_ = st.SetMeta(vaultMetaBackupLastDay, now.Format("2006-01-02"))
 		_ = st.SetMeta(vaultMetaBackupLastAt, now.UTC().Format(time.RFC3339))
+		// 失败不写 LastDay：当日允许后续 tick 继续重试，仅记录失败状态
 		_ = st.SetMeta(vaultMetaBackupLastMsg, "失败: "+err.Error())
 		return
 	}
 	log.Printf("VAULT 自动备份完成: %s (%s)", res.File, res.Message)
 }
 
+// vaultRestoreMaxBytes 恢复时解压输出上限（防 gzip 炸弹 OOM；正常整库快照远小于该值）
+const vaultRestoreMaxBytes = 1 << 30 // 1GB
+
 // RestoreVaultBackupFile 解密（如需要）并解压备份到目标路径，供 vault-cli backup-restore 使用。
-// 不直接覆盖正在使用的库：先落盘到目标文件，由运维停服后替换，避免运行中的进程继续写旧 inode。
+// 解压输出套 1GB 上限防 gzip 炸弹；先写临时文件再 Rename 原子落盘，不直接覆盖正在使用的库。
 func RestoreVaultBackupFile(src, dst, passphrase string) error {
+	st, serr := os.Stat(src)
+	if serr != nil {
+		return fmt.Errorf("读取备份文件失败: %w", serr)
+	}
+	if st.Size() > vaultRestoreMaxBytes {
+		return fmt.Errorf("备份文件过大（%d 字节），超出恢复上限", st.Size())
+	}
 	raw, err := os.ReadFile(src)
 	if err != nil {
 		return fmt.Errorf("读取备份文件失败: %w", err)
@@ -857,17 +884,25 @@ func RestoreVaultBackupFile(src, dst, passphrase string) error {
 			return fmt.Errorf("解压失败: %w", zerr)
 		}
 		defer zr.Close()
-		plain, rerr := io.ReadAll(zr)
+		plain, rerr := io.ReadAll(io.LimitReader(zr, vaultRestoreMaxBytes+1))
 		if rerr != nil {
 			return fmt.Errorf("解压失败: %w", rerr)
+		}
+		if len(plain) > vaultRestoreMaxBytes {
+			return fmt.Errorf("解压输出超过 %d 字节上限，疑似 gzip 炸弹，已中止", vaultRestoreMaxBytes)
 		}
 		raw = plain
 	}
 	if len(raw) < 16 || string(raw[:16]) != "SQLite format 3\x00" {
 		return fmt.Errorf("解出的内容不是 SQLite 数据库")
 	}
-	if err := os.WriteFile(dst, raw, 0o600); err != nil {
-		return fmt.Errorf("写入目标文件失败: %w", err)
+	tmpPath := dst + ".restore.tmp"
+	if err := os.WriteFile(tmpPath, raw, 0o600); err != nil {
+		return fmt.Errorf("写入临时文件失败: %w", err)
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("原子替换目标文件失败: %w", err)
 	}
 	return nil
 }

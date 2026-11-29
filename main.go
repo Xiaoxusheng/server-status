@@ -5319,6 +5319,25 @@ var publicTemplatePages = map[string]bool{
 	"mqtt-screen.html":  true, // 设备定位大屏（公开投屏页，数据经 /api/public/mqtt/screen 裁剪）
 }
 
+// rbacTemplatePages 拥有独立 RBAC 路由的模板（vault/trojan/docker/告警/安全中心/任务/GitHub/shell/视频/私人空间等）。
+// 这些页面在主路由表里有带权限点校验的精确路由；兜底路由对它们的子路径/尾斜杠一律 404，
+// 防止已登录但权限不足的用户借 path.Base 绕过权限校验拿到页面外壳。
+var rbacTemplatePages = map[string]bool{
+	"vault.html":           true,
+	"trojan.html":          true,
+	"docker.html":          true,
+	"alerts.html":          true,
+	"security.html":        true,
+	"security-events.html": true,
+	"remediation.html":     true,
+	"tasks.html":           true,
+	"task-history.html":    true,
+	"github.html":          true,
+	"shell.html":           true,
+	"video.html":           true,
+	"private.html":         true,
+}
+
 // loadTemplateCache 将模板目录全部文件读入内存并预压缩。
 // 压缩使用 gzip.BestSpeed：压缩率略低但 CPU 开销最小，适合大 HTML 文件的一次性预压缩。
 func loadTemplateCache() {
@@ -5466,6 +5485,13 @@ func staticFileHandler() http.HandlerFunc {
 		name := path.Base(r.URL.Path)
 		if name == "/" || name == "." {
 			name = "index.html"
+		}
+		// 拥有独立 RBAC 路由的模板禁止经兜底路由以子路径/尾斜杠访问：
+		// /x/vault.html、/vault.html/ 都会落到这里仅验登录、不验权限点（如 vault:view），
+		// 必须一律 404，逼调用方走带 RBAC 与 securityMiddleware 的精确路由
+		if rbacTemplatePages[strings.ToLower(name)] && r.URL.Path != "/"+name {
+			http.NotFound(w, r)
+			return
 		}
 		if strings.HasSuffix(strings.ToLower(name), ".html") && !publicTemplatePages[strings.ToLower(name)] {
 			if _, ok := getSessionFromRequest(r); !ok {
@@ -6013,6 +6039,9 @@ func formatBytes(kb uint64) string {
 
 // ==================== 主函数 ====================
 
+// httpServerRef 主 HTTPS 服务实例：退出协程用它做优雅 Shutdown（排空在途请求）
+var httpServerRef *http.Server
+
 // main 主宰整个程序的挂载，驱动所有路由装配及守望守护协程开启
 func main() {
 	// 子命令模式：本地 MCP 多地址故障转移桥接 / 零明文密钥注入 / 本机运维管理 Vault
@@ -6130,11 +6159,19 @@ func main() {
 		}
 	}()
 
-	// 监听退出信号
+	// 监听退出信号：先排空 HTTP 在途请求，再停后台任务并等待结束，最后关库，避免写事务被硬杀
 	go func() {
 		c := make(chan os.Signal, 1)
 		signal.Notify(c, os.Interrupt, syscall.SIGTERM)
 		<-c
+		log.Println("收到退出信号，开始优雅关闭…")
+		if httpServerRef != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			if err := httpServerRef.Shutdown(ctx); err != nil {
+				log.Printf("HTTP 服务排空超时/失败: %v", err)
+			}
+			cancel()
+		}
 		saveData()
 		saveIPAccess()
 		if trojanClient != nil {
@@ -6142,6 +6179,7 @@ func main() {
 				log.Printf("关闭 Trojan-Go 客户端失败: %v", err)
 			}
 		}
+		vaultAuditHub.CloseAll()
 		StopVaultDigestLoop()
 		StopVaultBackupLoop()
 		if vaultStore != nil {
@@ -6418,10 +6456,18 @@ func main() {
 		Addr: listenAddr,
 		// 全链路按 IP 记账（/api/ipinfo 数据源），再进入默认路由
 		Handler: ipAccessMiddleware(http.DefaultServeMux),
+		// 慢速连接防护：读头限时 + 空闲连接回收
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 		TLSConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			NextProtos: []string{"http/1.1"},
 		},
 	}
-	log.Fatal(srv.ListenAndServeTLS(tlsCertFile, tlsKeyFile))
+	httpServerRef = srv
+	if err := srv.ListenAndServeTLS(tlsCertFile, tlsKeyFile); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("HTTPS 服务异常退出: %v", err)
+	}
+	// Shutdown 触发后给退出协程一点时间完成存盘与关库
+	time.Sleep(2 * time.Second)
 }

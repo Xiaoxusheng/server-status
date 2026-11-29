@@ -113,5 +113,6 @@ func vaultBackupDownloadHandler(w http.ResponseWriter, r *http.Request) {
 	vaultStore.RecordAccessLog("web_user", user, ip, "backup.download", "vault", name, "allow", "", true)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", "attachment; filename=\""+filepath.Base(full)+"\"")
+	w.Header().Set("Cache-Control", "no-store")
 	http.ServeContent(w, r, filepath.Base(full), info.ModTime(), f)
 }

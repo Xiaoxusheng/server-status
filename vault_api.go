@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -127,6 +128,12 @@ func vaultDecodeJSON(w http.ResponseWriter, r *http.Request, dst interface{}) bo
 		writeJSONError(w, http.StatusBadRequest, "请求 JSON 格式无效")
 		return false
 	}
+	// 校验尾随数据：{"a":1} garbage 之类畸形请求不得只解析第一段就放行
+	var extra interface{}
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		writeJSONError(w, http.StatusBadRequest, "请求 JSON 含尾随数据")
+		return false
+	}
 	return true
 }
 
@@ -157,10 +164,8 @@ func vaultWebActor(r *http.Request) (string, string) {
 }
 
 func vaultMCPPublicURL(r *http.Request) string {
+	// 服务仅以 TLS 暴露，scheme 恒为 https；不信任 X-Forwarded-Proto（与 getClientIP 不信 XFF 同立场）
 	scheme := "https"
-	if r != nil && r.TLS == nil && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "http") {
-		scheme = "http"
-	}
 	if r != nil && r.Host != "" {
 		return fmt.Sprintf("%s://%s/mcp", scheme, r.Host)
 	}
@@ -563,7 +568,23 @@ func vaultDigestSendHandler(w http.ResponseWriter, r *http.Request) {
 		Hours int  `json:"hours"`
 		Force bool `json:"force"`
 	}
-	_ = vaultDecodeJSON(w, r, &body)
+	// 空 body 允许（走默认 24h 窗口）；畸形/超限/尾随数据必须终止，不得既写错误响应又继续发信
+	raw, rerr := io.ReadAll(http.MaxBytesReader(w, r.Body, vaultMaxWebBodyBytes))
+	if rerr != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(rerr, &mbe) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "请求体超过大小限制")
+		} else {
+			writeJSONError(w, http.StatusBadRequest, "读取请求体失败")
+		}
+		return
+	}
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		if err := json.Unmarshal(raw, &body); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "请求 JSON 格式无效")
+			return
+		}
+	}
 	if body.Hours <= 0 {
 		body.Hours = 24
 	}

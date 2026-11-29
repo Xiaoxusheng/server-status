@@ -210,3 +210,36 @@ func TestMqttScreenPagePublicAndCredentialFree(t *testing.T) {
 		}
 	}
 }
+
+// 拥有独立 RBAC 路由的模板禁止经兜底路由以子路径/尾斜杠访问——已登录但权限不足的用户
+// 不能借 path.Base 绕过权限点校验（vault:view 等）拿到页面外壳。
+func TestStaticPageRBACTemplateSubpathBlocked(t *testing.T) {
+	setupSecurityEnv(t)
+	useRealTemplatesDir(t)
+	h := staticFileHandler()
+	sess := newTestSession("admin") // 已登录会话；权限点校验在各自独立路由上，此处只验证路径封锁
+
+	for _, p := range []string{
+		"/x/vault.html", "/vault.html/", "/a/b/vault.html",
+		"/x/shell.html", "/shell.html/",
+		"/x/private.html", "/private.html/",
+		"/x/trojan.html", "/x/security.html", "/security.html/",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, staticPageReq(sess, p))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s 子路径/尾斜杠应 404（防 RBAC 绕过），实际 %d", p, rec.Code)
+			continue
+		}
+		if strings.Contains(readBody(t, rec), "<html") {
+			t.Errorf("%s 被 404 拒绝却返回了页面内容", p)
+		}
+	}
+
+	// 精确路径不受影响（已登录可继续按原路由访问，权限校验在各自独立路由上）
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, staticPageReq(sess, "/vault.html"))
+	if rec.Code != http.StatusOK {
+		t.Errorf("/vault.html 精确路径已登录应 200（RBAC 在独立路由校验），实际 %d", rec.Code)
+	}
+}

@@ -10,15 +10,18 @@ package main
 //   - recent_alerts: 告警中心触发事件与安全中心未解决发现项
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var (
@@ -26,15 +29,59 @@ var (
 	// 对容器日志中可能出现的常见凭证键值对（含 DB_PASSWORD/OPENAI_API_KEY 等带前缀变量名）、Bearer Token 与数据库连接串密码做保守脱敏
 	vaultLogKVSecretRe = regexp.MustCompile(`(?i)(\b[A-Za-z0-9_]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret)\b\s*[:=]\s*["']?)([^\s"',;}{]+)`)
 	vaultLogBearerRe   = regexp.MustCompile(`(?i)(Bearer\s+)([A-Za-z0-9._~+/-]{8,}=*)`)
-	vaultLogDSNRe      = regexp.MustCompile(`(?i)((?:postgres|postgresql|mysql|redis|mongodb|amqp)://[^:\s/@]+:)([^@\s]+)(@)`)
+	vaultLogDSNRe      = regexp.MustCompile(`(?i)((?:postgres|postgresql|mysql|rediss?|mongodb|amqp|https?)://[^:\s/@]+:)([^@\s]+)(@)`)
+	// 裸令牌前缀（svt_/sk-/ghp_/github_pat_）与 JWT 三段式：无键名上下文的独立凭证
+	vaultLogBareTokenRe = regexp.MustCompile(`(?i)\b((?:svt_|sk-[A-Za-z0-9]|ghp_|github_pat_)[A-Za-z0-9_.-]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})`)
+	vaultLogPEMBlockRe  = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)
+	// 日志采集总字节上限：--tail 只限行数不限单行字节，超大单行曾致整段输出全量进内存
+	vaultDockerLogMaxBytes = 2 * 1024 * 1024
+	vaultDockerLogKeepTail = 24 * 1024
 )
 
 // vaultScrubLogSecrets 脱敏容器日志中的常见敏感字段，避免运维排障时误把环境变量或连接串密码透给大模型
 func vaultScrubLogSecrets(raw string) string {
-	s := vaultLogKVSecretRe.ReplaceAllString(raw, "${1}[REDACTED]")
+	s := vaultLogPEMBlockRe.ReplaceAllString(raw, "-----PRIVATE KEY [REDACTED]-----")
+	s = vaultLogKVSecretRe.ReplaceAllString(s, "${1}[REDACTED]")
 	s = vaultLogBearerRe.ReplaceAllString(s, "${1}[REDACTED]")
+	s = vaultLogBareTokenRe.ReplaceAllString(s, "[REDACTED]")
 	s = vaultLogDSNRe.ReplaceAllString(s, "${1}[REDACTED]${3}")
 	return s
+}
+
+// vaultDockerLogsCapped 拉取容器末尾日志：流式读取并按总字节上限截断（防单行超长放大内存），
+// 先截尾到 24KB 再做脱敏；截断点对齐 UTF-8 rune 起点，避免劈断中文。
+func vaultDockerLogsCapped(container string, tail int) (string, error) {
+	lctx, lcancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer lcancel()
+	cmd := exec.CommandContext(lctx, "docker", "logs", "--tail", strconv.Itoa(tail), container)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, io.LimitReader(stdout, int64(vaultDockerLogMaxBytes)))
+	_, _ = io.Copy(&buf, io.LimitReader(stderr, int64(vaultDockerLogMaxBytes)-int64(buf.Len())))
+	waitErr := cmd.Wait()
+	out := buf.Bytes()
+	if len(out) > vaultDockerLogKeepTail {
+		out = out[len(out)-vaultDockerLogKeepTail:]
+		// 对齐 rune 起点
+		for len(out) > 0 && !utf8.RuneStart(out[0]) {
+			out = out[1:]
+		}
+	}
+	logText := vaultScrubLogSecrets(string(out))
+	if waitErr != nil && strings.TrimSpace(logText) == "" {
+		return "", waitErr
+	}
+	return logText, nil
 }
 
 func buildMCPOpsToolsForToken(tok *VaultToken) []mcpToolDef {
@@ -231,16 +278,10 @@ func execMCPDockerStatus(raw json.RawMessage, tok *VaultToken, clientIP string) 
 		} else if !vaultDockerNameRe.MatchString(targetContainer) {
 			resp["logs_note"] = "容器名称格式不受支持"
 		} else {
-			lctx, lcancel := context.WithTimeout(context.Background(), 6*time.Second)
-			defer lcancel()
-			out, lerr := exec.CommandContext(lctx, "docker", "logs", "--tail", strconv.Itoa(tail), targetContainer).CombinedOutput()
-			if lerr != nil && len(out) == 0 {
+			logText, lerr := vaultDockerLogsCapped(targetContainer, tail)
+			if lerr != nil && logText == "" {
 				resp["logs_note"] = "读取日志失败"
 			} else {
-				logText := vaultScrubLogSecrets(string(out))
-				if len(logText) > 24*1024 {
-					logText = logText[len(logText)-24*1024:]
-				}
 				resp["logs_container"] = targetContainer
 				resp["logs_tail"] = tail
 				resp["logs"] = logText

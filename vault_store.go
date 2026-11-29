@@ -1983,8 +1983,16 @@ func normalizeVaultHandoff(in *VaultHandoff) error {
 	if len(in.Notes) > vaultMaxContentBytes {
 		return fmt.Errorf("%w: 备注超过 128KB 限制", vaultErrInvalidArg)
 	}
-	if vaultContainsPrivateKey(in.Summary) || vaultContainsPrivateKey(in.Notes) {
-		return fmt.Errorf("%w: 检测到私钥内容，禁止写入任务接力棒", vaultErrInvalidArg)
+	// 私钥/凭证扫描覆盖全部文本字段（含列表项），防止借接力棒任意字段持久化敏感内容
+	handoffTexts := []string{in.Title, in.Summary, in.Notes, in.Branch, in.SourceAgent}
+	handoffTexts = append(handoffTexts, in.Done...)
+	handoffTexts = append(handoffTexts, in.NextSteps...)
+	handoffTexts = append(handoffTexts, in.Blockers...)
+	handoffTexts = append(handoffTexts, in.TouchedFiles...)
+	for _, s := range handoffTexts {
+		if vaultContainsPrivateKey(s) {
+			return fmt.Errorf("%w: 检测到私钥内容，禁止写入任务接力棒", vaultErrInvalidArg)
+		}
 	}
 	return nil
 }

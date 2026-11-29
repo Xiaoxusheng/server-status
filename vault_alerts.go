@@ -22,12 +22,14 @@ const (
 	vaultAlertDefaultCooldown = 15 * time.Minute
 	vaultAlertMapLimit        = 1024
 	vaultAlertMaxConcurrent   = 4
+	vaultAlertMaxPerHour      = 20
 )
 
 type vaultSecurityNotifier struct {
 	mu           sync.Mutex
 	cooldown     time.Duration
 	lastSent     map[string]time.Time
+	sentHourly   []time.Time
 	sem          chan struct{}
 	mailResolver func() *alertEmailConfig
 	sender       func(mail *alertEmailConfig, subject, htmlBody string) error
@@ -175,12 +177,35 @@ func (n *vaultSecurityNotifier) allowAndMark(dedupeKey string, now time.Time) bo
 			}
 		}
 		if len(n.lastSent) >= vaultAlertMapLimit {
-			n.lastSent = make(map[string]time.Time)
+			// 仍满：淘汰最旧的冷却键。绝不清空整表——清空会抹掉全部冷却状态，
+			// 被用于"填满槽位→重发历史告警"的邮件轰炸放大
+			oldestKey := ""
+			var oldestAt time.Time
+			for k, ts := range n.lastSent {
+				if oldestKey == "" || ts.Before(oldestAt) {
+					oldestKey, oldestAt = k, ts
+				}
+			}
+			if oldestKey != "" {
+				delete(n.lastSent, oldestKey)
+			}
 		}
 	}
 	if prev, ok := n.lastSent[dedupeKey]; ok && now.Sub(prev) < n.cooldown {
 		return false
 	}
+	// 全局每小时发信上限（滚动窗口）：冷却被冲垮后的最后防线
+	kept := n.sentHourly[:0]
+	for _, t := range n.sentHourly {
+		if now.Sub(t) < time.Hour {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= vaultAlertMaxPerHour {
+		n.sentHourly = kept
+		return false
+	}
+	n.sentHourly = append(kept, now)
 	n.lastSent[dedupeKey] = now
 	return true
 }

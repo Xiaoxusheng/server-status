@@ -11,7 +11,9 @@ package main
 // 设计取舍：
 //   - 广播用非阻塞 select，慢客户端丢帧而不是拖住 MCP 主请求（审计写入绝不能被面板拖慢）；
 //   - 鉴权与 /api/vault/audit 完全一致（vault:view / vault:manage + Cookie 会话）；
-//   - 推送字段与列表接口一致，前端可直接插行，不必回查数据库。
+//   - 推送字段与列表接口一致，前端可直接插行，不必回查数据库；
+//   - 读侧设 ReadLimit/ReadDeadline + Pong 续期：异常断网的僵尸连接按超时回收，
+//     不再永久阻塞 ReadMessage 泄漏 goroutine 与 FD；hub 设连接上限并在服务退出时统一 CloseAll。
 
 import (
 	"encoding/json"
@@ -24,9 +26,12 @@ import (
 )
 
 const (
-	vaultAuditStreamBuffer = 32
-	vaultAuditWriteTimeout = 5 * time.Second
-	vaultAuditPingInterval = 30 * time.Second
+	vaultAuditStreamBuffer  = 32
+	vaultAuditWriteTimeout  = 5 * time.Second
+	vaultAuditPingInterval  = 30 * time.Second
+	vaultAuditReadLimit     = 4096
+	vaultAuditMaxClients    = 50
+	vaultAuditReadTimeoutLn = 2 // ReadDeadline = ping 周期的该倍数
 )
 
 type vaultAuditClient struct {
@@ -74,10 +79,15 @@ type vaultAuditStreamHub struct {
 
 var vaultAuditHub = &vaultAuditStreamHub{clients: make(map[*vaultAuditClient]struct{})}
 
-func (h *vaultAuditStreamHub) add(c *vaultAuditClient) {
+// add 注册连接；达到上限返回 false（调用方应拒绝并关闭，防面板被连接数打满）
+func (h *vaultAuditStreamHub) add(c *vaultAuditClient) bool {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.clients) >= vaultAuditMaxClients {
+		return false
+	}
 	h.clients[c] = struct{}{}
-	h.mu.Unlock()
+	return true
 }
 
 func (h *vaultAuditStreamHub) remove(c *vaultAuditClient) {
@@ -86,15 +96,37 @@ func (h *vaultAuditStreamHub) remove(c *vaultAuditClient) {
 	h.mu.Unlock()
 }
 
+// CloseAll 关闭全部订阅连接（服务优雅退出时调用），并清空注册表。
+func (h *vaultAuditStreamHub) CloseAll() {
+	h.mu.Lock()
+	clients := make([]*vaultAuditClient, 0, len(h.clients))
+	for c := range h.clients {
+		clients = append(clients, c)
+	}
+	h.clients = make(map[*vaultAuditClient]struct{})
+	h.mu.Unlock()
+	for _, c := range clients {
+		c.close()
+	}
+}
+
 // broadcast 尽力而为地推给所有订阅者；队列满说明该客户端已经落后，直接丢这一帧。
 func (h *vaultAuditStreamHub) broadcast(entry VaultAccessLog) {
+	h.mu.Lock()
+	if len(h.clients) == 0 {
+		h.mu.Unlock()
+		return // 无订阅者时跳过序列化，省掉每次 MCP 调用的一次 json.Marshal
+	}
+	clients := make([]*vaultAuditClient, 0, len(h.clients))
+	for c := range h.clients {
+		clients = append(clients, c)
+	}
+	h.mu.Unlock()
 	data, err := json.Marshal(entry)
 	if err != nil {
 		return
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for c := range h.clients {
+	for _, c := range clients {
 		select {
 		case c.send <- data:
 		default:
@@ -115,14 +147,23 @@ func vaultAuditWSHandler(w http.ResponseWriter, r *http.Request) {
 		send: make(chan []byte, vaultAuditStreamBuffer),
 		done: make(chan struct{}),
 	}
-	vaultAuditHub.add(c)
+	if !vaultAuditHub.add(c) {
+		_ = conn.Close()
+		return
+	}
+	// 读侧防僵尸连接：帧上限 + 读超时（Pong 到达即续期，正常浏览器每 30s 回 pong）
+	conn.SetReadLimit(vaultAuditReadLimit)
+	_ = conn.SetReadDeadline(time.Now().Add(vaultAuditPingInterval * time.Duration(vaultAuditReadTimeoutLn)))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(vaultAuditPingInterval * time.Duration(vaultAuditReadTimeoutLn)))
+	})
 	go c.writeLoop()
 	defer func() {
 		vaultAuditHub.remove(c)
 		c.close()
 	}()
 
-	// 只读循环：靠对端关闭/出错退出；Pong 由 gorilla 默认处理器消费。
+	// 只读循环：仅用于感知对端关闭/超时；正常浏览器不发送数据帧，超帧即视为异常客户端
 	for {
 		if _, _, err := conn.ReadMessage(); err != nil {
 			return

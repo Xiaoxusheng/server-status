@@ -422,13 +422,17 @@ func TestVaultMCPProtocolSecurityAndTools(t *testing.T) {
 	}
 
 	denyProdRec := mcpCall(t, mux, fullToken, "", `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_secret","arguments":{"name":"prod_root_pass"}}}`)
-	if strings.Contains(denyProdRec.Body.String(), "super-dangerous-prod-password") || !strings.Contains(denyProdRec.Body.String(), "env_not_allowed") {
-		t.Fatalf("prod secret must be denied with env_not_allowed, got: %s", denyProdRec.Body.String())
+	if strings.Contains(denyProdRec.Body.String(), "super-dangerous-prod-password") || strings.Contains(denyProdRec.Body.String(), "env_not_allowed") {
+		// Oracle 收敛：对外仅统一拒绝信息，具体拒绝原因只进审计（防探测枚举）
+		t.Fatalf("prod secret denial must not leak value or reason detail, got: %s", denyProdRec.Body.String())
+	}
+	if !strings.Contains(denyProdRec.Body.String(), "secret access denied") {
+		t.Fatalf("prod secret denial should return unified message, got: %s", denyProdRec.Body.String())
 	}
 
 	denyLockedRec := mcpCall(t, mux, fullToken, "", `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_secret","arguments":{"name":"dev_locked_key"}}}`)
-	if strings.Contains(denyLockedRec.Body.String(), "locked-dev-secret-value") || !strings.Contains(denyLockedRec.Body.String(), "agent_readable_disabled") {
-		t.Fatalf("locked secret must be denied with agent_readable_disabled, got: %s", denyLockedRec.Body.String())
+	if strings.Contains(denyLockedRec.Body.String(), "locked-dev-secret-value") || strings.Contains(denyLockedRec.Body.String(), "agent_readable_disabled") {
+		t.Fatalf("locked secret denial must not leak value or reason detail, got: %s", denyLockedRec.Body.String())
 	}
 
 	// 8. 审计流水不得包含任何密钥明文
@@ -1164,25 +1168,31 @@ func TestVaultFailoverClientSwitchAndProbeBack(t *testing.T) {
 	fc.nowFunc = func() time.Time { return now }
 	fc.logSwitch = nil
 
-	// 1. 主节点 503 -> 自动故障转移到备节点并粘滞
+	// 1. 主节点返回 503（已建立连接）：POST 非幂等，响应原样透传、不换端点重发
 	code, body, used, err := fc.PostJSON(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	if err != nil || code != http.StatusServiceUnavailable || used != srvPrimary.URL || !strings.Contains(string(body), "down") {
+		t.Fatalf("503 response should pass through without failover: code=%d used=%s body=%s err=%v", code, used, string(body), err)
+	}
+
+	// 2. 主节点连接层不可达（服务关闭=网络错误）-> 自动故障转移到备节点并粘滞
+	srvPrimary.Close()
+	code, body, used, err = fc.PostJSON(context.Background(), []byte(`{"jsonrpc":"2.0","id":2,"method":"ping"}`))
 	if err != nil || code != http.StatusOK || used != srvSecondary.URL || !strings.Contains(string(body), "secondary") {
 		t.Fatalf("failover to secondary failed: code=%d used=%s body=%s err=%v", code, used, string(body), err)
 	}
 
-	// 2. 第二次请求直接打粘滞的备节点，不浪费时间打挂掉的主节点
+	// 3. 第二次请求直接打粘滞的备节点，不浪费时间打挂掉的主节点
 	pBefore := primaryHits.Load()
-	code, _, used, err = fc.PostJSON(context.Background(), []byte(`{"jsonrpc":"2.0","id":2,"method":"ping"}`))
+	code, _, used, err = fc.PostJSON(context.Background(), []byte(`{"jsonrpc":"2.0","id":3,"method":"ping"}`))
 	if err != nil || code != http.StatusOK || used != srvSecondary.URL || primaryHits.Load() != pBefore {
 		t.Fatalf("expected sticky secondary without hitting primary: primaryHits %d->%d used=%s", pBefore, primaryHits.Load(), used)
 	}
 
-	// 3. 主节点恢复且超过回探间隔 -> 自动回探并切回主节点
-	primaryUp.Store(true)
+	// 4. 超过回探间隔 -> 回探主节点（已关闭=网络错误）-> 继续粘滞备节点
 	now = now.Add(6 * time.Minute)
-	code, body, used, err = fc.PostJSON(context.Background(), []byte(`{"jsonrpc":"2.0","id":3,"method":"ping"}`))
-	if err != nil || code != http.StatusOK || used != srvPrimary.URL || !strings.Contains(string(body), "primary") {
-		t.Fatalf("probe-back to primary failed: code=%d used=%s body=%s err=%v", code, used, string(body), err)
+	code, _, used, err = fc.PostJSON(context.Background(), []byte(`{"jsonrpc":"2.0","id":4,"method":"ping"}`))
+	if err != nil || code != http.StatusOK || used != srvSecondary.URL {
+		t.Fatalf("probe-back should stay on secondary while primary unreachable: code=%d used=%s err=%v", code, used, err)
 	}
 }
 
@@ -1988,6 +1998,22 @@ func TestVaultFTSSearch(t *testing.T) {
 	}
 	if !strings.Contains(hits[0].Snippet, "【") {
 		t.Fatalf("snippet should highlight with 【】: %q", hits[0].Snippet)
+	}
+
+	// 1b. slug 列已入索引：按标识可搜
+	hits = st.searchMemoriesHybrid("fts-pinned", "", 10)
+	if len(hits) != 1 || hits[0].Key != "fts-pinned" {
+		t.Fatalf("slug search unexpected: %+v", hits)
+	}
+
+	// 1c. 多词查询为 AND 语义（每个词都出现在同一条记忆才命中）
+	hits = st.searchMemoriesHybrid("原子替换 systemctl", "", 10)
+	if len(hits) != 1 || hits[0].Key != "fts-pinned" {
+		t.Fatalf("multi-word AND unexpected: %+v", hits)
+	}
+	hits = st.searchMemoriesHybrid("原子替换 watchdog", "", 10)
+	if len(hits) != 0 {
+		t.Fatalf("AND across memories should not hit: %+v", hits)
 	}
 
 	// 2. 两处都含的关键词：pinned 加权后排前

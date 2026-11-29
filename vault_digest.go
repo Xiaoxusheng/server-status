@@ -969,7 +969,9 @@ type VaultDigestSendResult struct {
 
 type vaultDigestScheduler struct {
 	mu           sync.Mutex
+	sendMu       sync.Mutex // 串行化实际发送：手动触发与定时 tick 并发时不得重复发信
 	cancel       context.CancelFunc
+	done         chan struct{} // 循环退出信号：Stop 时等待在途检查结束，避免与 vaultStore.Close 竞态
 	mailResolver func() *alertEmailConfig
 	sender       func(mail *alertEmailConfig, subject, htmlBody string) error
 	nowFunc      func() time.Time
@@ -995,10 +997,13 @@ func StartVaultDigestLoop(parent context.Context) {
 		vaultDigestRunner.cancel()
 	}
 	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
 	vaultDigestRunner.cancel = cancel
+	vaultDigestRunner.done = done
 	vaultDigestRunner.mu.Unlock()
 
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(vaultDigestCheckInterval)
 		defer ticker.Stop()
 		// 启动后延迟 30s 首次检查，避免与启动初期初始化竞争
@@ -1017,14 +1022,23 @@ func StartVaultDigestLoop(parent context.Context) {
 	}()
 }
 
-// StopVaultDigestLoop 停止每日记忆变更日报后台协程
+// StopVaultDigestLoop 停止每日记忆变更日报后台协程（等待在途检查结束，最多 15 秒兜底）
 func StopVaultDigestLoop() {
 	vaultDigestRunner.mu.Lock()
 	cancel := vaultDigestRunner.cancel
+	done := vaultDigestRunner.done
 	vaultDigestRunner.cancel = nil
+	vaultDigestRunner.done = nil
 	vaultDigestRunner.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			log.Printf("VAULT daily digest loop stop timeout")
+		}
 	}
 }
 
@@ -1050,7 +1064,7 @@ func (d *vaultDigestScheduler) CheckAndSendScheduled(st *VaultStore) *VaultDiges
 	}
 
 	isSunday := now.Weekday() == time.Sunday
-	res, err := d.sendInternal(st, 24, false, isSunday, today)
+	res, err := d.sendInternal(st, 24, false, isSunday, today, true)
 	if err != nil {
 		log.Printf("VAULT daily digest email failed: %v", err)
 		return nil
@@ -1067,10 +1081,13 @@ func (d *vaultDigestScheduler) SendNow(st *VaultStore, hours int, force bool) (*
 		return nil, errors.New("未配置可用 SMTP 邮件通道，请先在「告警中心 → 邮件设置」完成配置")
 	}
 	now := d.nowFunc()
-	return d.sendInternal(st, hours, force, now.Weekday() == time.Sunday, now.Format("2006-01-02"))
+	// isScheduled=false：手动触发不写 LastSentDate——手动测试邮件不应抑制当天的定时日报
+	return d.sendInternal(st, hours, force, now.Weekday() == time.Sunday, now.Format("2006-01-02"), false)
 }
 
-func (d *vaultDigestScheduler) sendInternal(st *VaultStore, hours int, force, includeWeeklyAudit bool, today string) (*VaultDigestSendResult, error) {
+func (d *vaultDigestScheduler) sendInternal(st *VaultStore, hours int, force, includeWeeklyAudit bool, today string, isScheduled bool) (*VaultDigestSendResult, error) {
+	d.sendMu.Lock()
+	defer d.sendMu.Unlock()
 	digest, err := st.BuildAgentMemoryDigest(hours)
 	if err != nil {
 		return nil, err
@@ -1089,7 +1106,9 @@ func (d *vaultDigestScheduler) sendInternal(st *VaultStore, hours int, force, in
 		(weekly != nil && len(weekly.Findings) > 0) ||
 		(ops != nil && ops.TotalCalls > 0)
 	if !force && !hasContent {
-		_ = st.SetMeta(vaultMetaDigestLastDate, today)
+		if isScheduled {
+			_ = st.SetMeta(vaultMetaDigestLastDate, today)
+		}
 		_ = st.SetMeta(vaultMetaDigestLastMsg, "无 Agent 变更与异常，已静默跳过")
 		return &VaultDigestSendResult{
 			Sent:           false,
@@ -1112,7 +1131,10 @@ func (d *vaultDigestScheduler) sendInternal(st *VaultStore, hours int, force, in
 
 	sentAt := now.UTC().Format(time.RFC3339)
 	statusText := fmt.Sprintf("已发送：%d 处改动 / %d 条存疑 / %d 项高危", len(digest.Changes), len(digest.OpenFlags), len(digest.HighFindings))
-	_ = st.SetMeta(vaultMetaDigestLastDate, today)
+	if isScheduled {
+		// 只有定时路径才推进"当日已发"标记，手动测试邮件不得抑制当天定时日报
+		_ = st.SetMeta(vaultMetaDigestLastDate, today)
+	}
 	_ = st.SetMeta(vaultMetaDigestLastAt, sentAt)
 	_ = st.SetMeta(vaultMetaDigestLastMsg, statusText)
 

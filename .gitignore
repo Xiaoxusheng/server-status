@@ -74,3 +74,4 @@ deploy/**
 
 # 本地 agent 记忆与工作目录
 .workbuddy/
+server-status.exe~
