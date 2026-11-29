@@ -62,8 +62,12 @@
 | P0-⑬ 审计 WS：ReadLimit/ReadDeadline/Pong 续期、hub 上限 50、CloseAll、广播零订阅跳过序列化 | done | commit 1 |
 | P0-⑭ 优雅关闭：srv.Shutdown → CloseAll → Stop 等待 done(15s) → Close；Server 补 ReadHeaderTimeout/IdleTimeout | done | commit 1 |
 | P0-⑮ 前端审计 WS：auth.ok 守卫 + document.hidden 暂停/恢复 | done | commit 1 |
-| P0 部署验证 | pending | tag v2.15.0 |
-| P1 全量（TOCTOU 收口/MCP 协议/参数校验/SQL 下推/slug 一致性/digest 性能/杂项/测试盲区/P2） | pending | tag v2.16.0 |
+| P0 部署验证 | done（3f2f9c0 上线） | tag v2.15.0 已推送 |
+| P1a 低风险子集：DSN _pragma/UpdateToken 吊销守卫/rune 截断/LIKE ESCAPE 转义/UpsertHandoff 冲突映射/slug 改名同步子表+归档查询先规范 id/bm25 计分放大 | done | commit 2 |
+| P1b TOCTOU 收口：UpdateMemoryWithActor 拆 wrapper+locked 助手、UpsertMemoryByAgent 全临界区、UpsertHandoff 锁内先查后写、CreateMemoryFlag 锁内去重 | done（全量回归通过） | commit 2 |
+| P1c MCP 协议：parseMCPArgs 统一 15 处参数解析（畸形→错误）、严格 jsonrpc=="2.0"、Content-Type 校验；SMTP 60s deadline、告警先抢槽再写冷却+sender recover | done | commit 2 |
+| P1 部署验证 | pending | tag v2.16.0 |
+| P1 遗留（下轮，见接力棒）：MCP ctx 透传（17 签名）/每 Token 令牌桶/docker 容器白名单+untrusted notice/SQL 下推/digest 单次加载/备份上传流式/OpenList 禁重定向/同秒双后缀/前端 reqId/测试盲区（backup API RBAC、WS CSWSH）/P2 store 拆分 | pending | — |
 | 收尾同步 | pending | |
 
 ### 设计决策记录（三期）
