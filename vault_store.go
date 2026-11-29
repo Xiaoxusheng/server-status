@@ -321,6 +321,7 @@ type VaultSearchHit struct {
 	Region        string   `json:"region,omitempty"`
 	Summary       string   `json:"summary,omitempty"`
 	Snippet       string   `json:"snippet,omitempty"` // FTS5 高亮片段（【】标记关键词）
+	Section       string   `json:"section,omitempty"` // 命中所处的 Markdown 小节标题（便于 get_memory 按节读取）
 	MaskedPreview string   `json:"masked_preview,omitempty"`
 	AgentReadable *bool    `json:"agent_readable,omitempty"`
 	Tags          []string `json:"tags"`

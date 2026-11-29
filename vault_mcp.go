@@ -649,11 +649,13 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "get_memory",
-				Description: "按标识（slug）或 ID 读取单条共享记忆的完整 Markdown 正文、修改来源、锁定状态与未解决存疑标记；include_archive=true 时附带历史归档段落。",
+				Description: "按标识（slug）或 ID 读取单条共享记忆的 Markdown 正文、修改来源、锁定状态与未解决存疑标记；长文档可先用 outline_only=true 查看标题大纲，再用 section 按小节按需读取以节省上下文；include_archive=true 时附带历史归档段落。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
 						"slug":            map[string]interface{}{"type": "string", "description": "记忆唯一标识 slug 或 ID"},
+						"outline_only":    map[string]interface{}{"type": "boolean", "description": "为 true 时仅返回标题大纲（sections 列表，含层级与字数）而不返回完整正文，适合先预览长文档结构"},
+						"section":         map[string]interface{}{"type": "string", "description": "按 Markdown 标题关键字只返回匹配的小节正文（不区分大小写，优先精确匹配，其次子串匹配）"},
 						"include_archive": map[string]interface{}{"type": "boolean", "description": "为 true 时附带该记忆的历史归档段落（默认 false）"},
 					},
 					"required": []string{"slug"},
@@ -1038,6 +1040,8 @@ func execMCPGetMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 	}
 	var args struct {
 		Slug           string `json:"slug"`
+		OutlineOnly    bool   `json:"outline_only"`
+		Section        string `json:"section"`
 		IncludeArchive bool   `json:"include_archive"`
 	}
 	if perr := parseMCPArgs(raw, &args); perr != nil {
@@ -1051,16 +1055,47 @@ func execMCPGetMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", args.Slug, "deny", "not_found", false)
 		return mcpToolJSON(map[string]string{"error": "未找到对应记忆条目: " + args.Slug}, true)
 	}
-	vaultStore.RecordMemoryRead(m.ID)
-	m.ReadCount++ // 本次读取即计入返回值，避免展示滞后一次
-	m.LastReadAt = vaultNowUTC()
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", m.Slug, "allow", "", false)
 
 	type memoryGetPayload struct {
 		*VaultMemory
-		GovernanceNotice string               `json:"governance_notice,omitempty"`
-		Archives         []VaultMemoryArchive `json:"archives,omitempty"`
+		GovernanceNotice string                 `json:"governance_notice,omitempty"`
+		Sections         []VaultMarkdownSection `json:"sections,omitempty"`
+		MatchedSection   string                 `json:"matched_section,omitempty"`
+		TotalChars       int                    `json:"total_chars,omitempty"`
+		Archives         []VaultMemoryArchive   `json:"archives,omitempty"`
 	}
+	var sections []VaultMarkdownSection
+	matchedSection := ""
+	totalChars := 0
+	modeReason := ""
+	if args.OutlineOnly {
+		sections = parseVaultMarkdownSections(m.Content)
+		totalChars = len([]rune(m.Content))
+		m.Content = ""
+		modeReason = "outline_only"
+	} else if secQuery := strings.TrimSpace(args.Section); secQuery != "" {
+		allSections := parseVaultMarkdownSections(m.Content)
+		matched, ok := vaultMatchMarkdownSection(allSections, secQuery)
+		if !ok {
+			avail := make([]string, 0, len(allSections))
+			for _, s := range allSections {
+				avail = append(avail, s.Heading)
+			}
+			return mcpToolJSON(map[string]interface{}{
+				"error":              fmt.Sprintf("未在记忆 %s 中找到匹配小节 %q", m.Slug, secQuery),
+				"available_sections": avail,
+			}, true)
+		}
+		totalChars = len([]rune(m.Content))
+		m.Content = strings.TrimSpace(m.Content[matched.Start:matched.End])
+		matchedSection = matched.Heading
+		modeReason = "section=" + matched.Heading
+	}
+
+	vaultStore.RecordMemoryRead(m.ID)
+	m.ReadCount++ // 本次读取即计入返回值，避免展示滞后一次
+	m.LastReadAt = vaultNowUTC()
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", m.Slug, "allow", modeReason, false)
 	var archives []VaultMemoryArchive
 	if args.IncludeArchive {
 		if list, aerr := vaultStore.ListMemoryArchivesFull(m.ID); aerr == nil {
@@ -1080,7 +1115,7 @@ func execMCPGetMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 		}
 		notice = fmt.Sprintf("提示：该记忆最近由 Agent (%s) 写入，涉及源码/端口/配置等事实请以当前真实环境为准；如有误可修正或调用 flag_memory。", who)
 	}
-	return mcpToolJSON(memoryGetPayload{VaultMemory: m, GovernanceNotice: notice, Archives: archives}, false)
+	return mcpToolJSON(memoryGetPayload{VaultMemory: m, GovernanceNotice: notice, Sections: sections, MatchedSection: matchedSection, TotalChars: totalChars, Archives: archives}, false)
 }
 
 func execMCPFlagMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
@@ -1366,11 +1401,20 @@ func execMCPSaveHandoff(ctx context.Context, raw json.RawMessage, tok *VaultToke
 		return mcpToolJSON(map[string]string{"error": err.Error()}, true)
 	}
 	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.save_handoff", "handoff", saved.Project, "allow", fmt.Sprintf("op=%s status=%s", op, saved.Status), true)
-	return mcpToolJSON(map[string]interface{}{
+	payload := map[string]interface{}{
 		"operation": op,
 		"handoff":   saved,
-		"next_hint": fmt.Sprintf("切换到其他 Agent 时，只需发送：请调用 home-vault 的 get_handoff(project=%q) 接手当前进度继续推进", saved.Project),
-	}, false)
+	}
+	switch saved.Status {
+	case "done":
+		payload["next_hint"] = fmt.Sprintf("任务 %s 已标记完成；如本次排查或改造有长期复用的架构结论、端口变更或踩坑经验，建议调用 upsert_memory 沉淀到共享记忆。", saved.Project)
+		payload["distill_hint"] = "建议提炼关键结论并通过 upsert_memory 写入长期记忆，避免仅留在已完成接力棒中难以检索"
+	case "archived":
+		payload["next_hint"] = fmt.Sprintf("任务 %s 的接力棒已归档，不再出现在默认 active 列表中。", saved.Project)
+	default:
+		payload["next_hint"] = fmt.Sprintf("切换到其他 Agent 时，只需发送：请调用 home-vault 的 get_handoff(project=%q) 接手当前进度继续推进", saved.Project)
+	}
+	return mcpToolJSON(payload, false)
 }
 
 // ==================== MCP 原生 Prompts 协议 & 工具兜底 ====================
@@ -1647,7 +1691,7 @@ func execMCPGetSecret(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 
 func runVaultCLI(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: server-status vault-cli <token-create|server-upsert|memory-upsert|memory-lock|memory-audit|prompt-upsert|secret-unused|memory-cold|audit-archive-stats> ...")
+		fmt.Fprintln(os.Stderr, "用法: server-status vault-cli <token-create|token-temp|server-upsert|memory-upsert|memory-lock|memory-audit|prompt-upsert|secret-unused|memory-cold|audit-archive-stats|backup|backup-list|backup-restore> ...")
 		return 2
 	}
 	st, err := NewVaultStore(dataRoot() + string(os.PathSeparator) + "agent_vault.db")
@@ -1677,6 +1721,23 @@ func runVaultCLI(args []string) int {
 		}
 		st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "token.create", "token", tok.Name, "allow", fmt.Sprintf("scopes=%v envs=%v", tok.Scopes, tok.AllowedEnvs), true)
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]interface{}{"token": tok, "plain_token": plain})
+		return 0
+
+	case "token-temp":
+		// 用法: vault-cli token-temp [--ttl=1h] [--scope=memory:read,ops:read] [--name=temp-xxx] [--env=dev] [--tag=...]
+		tok, plain, ttl, err := issueTempVaultToken(st, args[1:])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "签发临时令牌失败: %v\n", err)
+			return 1
+		}
+		st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "token.create", "token", tok.Name, "allow", fmt.Sprintf("cli_temp ttl=%s scopes=%v envs=%v", ttl, tok.Scopes, tok.AllowedEnvs), true)
+		fmt.Fprintf(os.Stderr, "已签发临时令牌 %s（有效期 %s，到期 %s，scopes=%v）\n", tok.Name, ttl, tok.ExpiresAt, tok.Scopes)
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]interface{}{
+			"token":       tok,
+			"plain_token": plain,
+			"ttl":         ttl.String(),
+			"expires_at":  tok.ExpiresAt,
+		})
 		return 0
 
 	case "server-upsert":
@@ -1920,4 +1981,84 @@ func runVaultCLI(args []string) int {
 		fmt.Fprintf(os.Stderr, "未知子命令: %s\n", args[0])
 		return 2
 	}
+}
+
+// issueTempVaultToken 解析 vault-cli token-temp 参数并签发短时效临时令牌（TTL 限定 1m~72h，用完自动失效）。
+func issueTempVaultToken(st *VaultStore, args []string) (*VaultToken, string, time.Duration, error) {
+	ttl := time.Hour
+	scopes := []string{"memory:read", "ops:read"}
+	var envs []string
+	var tags []string
+	name := ""
+
+	splitCSV := func(s string) []string {
+		parts := strings.Split(s, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if p = strings.TrimSpace(p); p != "" {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		val := ""
+		switch {
+		case strings.HasPrefix(a, "--ttl="):
+			val = strings.TrimPrefix(a, "--ttl=")
+			d, err := time.ParseDuration(strings.TrimSpace(val))
+			if err != nil || d < time.Minute || d > 72*time.Hour {
+				return nil, "", 0, fmt.Errorf("无效 --ttl=%q（支持 Go 时长格式，范围 1m~72h）", val)
+			}
+			ttl = d
+		case a == "--ttl" && i+1 < len(args):
+			i++
+			d, err := time.ParseDuration(strings.TrimSpace(args[i]))
+			if err != nil || d < time.Minute || d > 72*time.Hour {
+				return nil, "", 0, fmt.Errorf("无效 --ttl=%q（支持 Go 时长格式，范围 1m~72h）", args[i])
+			}
+			ttl = d
+		case strings.HasPrefix(a, "--scope="):
+			if s := splitCSV(strings.TrimPrefix(a, "--scope=")); len(s) > 0 {
+				scopes = s
+			}
+		case a == "--scope" && i+1 < len(args):
+			i++
+			if s := splitCSV(args[i]); len(s) > 0 {
+				scopes = s
+			}
+		case strings.HasPrefix(a, "--env="):
+			envs = splitCSV(strings.TrimPrefix(a, "--env="))
+		case a == "--env" && i+1 < len(args):
+			i++
+			envs = splitCSV(args[i])
+		case strings.HasPrefix(a, "--tag="):
+			tags = splitCSV(strings.TrimPrefix(a, "--tag="))
+		case a == "--tag" && i+1 < len(args):
+			i++
+			tags = splitCSV(args[i])
+		case strings.HasPrefix(a, "--name="):
+			name = strings.TrimSpace(strings.TrimPrefix(a, "--name="))
+		case a == "--name" && i+1 < len(args):
+			i++
+			name = strings.TrimSpace(args[i])
+		}
+	}
+	if name == "" {
+		name = "temp-" + time.Now().UTC().Format("20060102-150405")
+	}
+	expiresAt := time.Now().UTC().Add(ttl).Format(time.RFC3339)
+	tok, plain, err := st.CreateToken(VaultTokenInput{
+		Name:        name,
+		Scopes:      scopes,
+		AllowedEnvs: envs,
+		AllowedTags: tags,
+		ExpiresAt:   expiresAt,
+	}, "cli_root")
+	if err != nil {
+		return nil, "", 0, err
+	}
+	return tok, plain, ttl, nil
 }

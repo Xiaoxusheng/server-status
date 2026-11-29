@@ -315,6 +315,28 @@ func (s *VaultStore) RunMemoryAudit(staleDays int) (*VaultMemoryAuditReport, err
 		})
 	}
 
+	// 10. 超期未更新的进行中交接棒（默认 14 天无推进即提醒收敛，避免历史接力棒长期堆积干扰新会话）
+	if handoffs, herr := s.ListHandoffs("active", "", 100); herr == nil {
+		handoffCutoff := now.AddDate(0, 0, -14)
+		for _, h := range handoffs {
+			if h.Status != "in_progress" && h.Status != "blocked" {
+				continue
+			}
+			if ts, terr := time.Parse(time.RFC3339, h.UpdatedAt); terr == nil && ts.Before(handoffCutoff) {
+				days := int(now.Sub(ts).Hours() / 24)
+				addFinding(VaultMemoryAuditFinding{
+					Severity:   "low",
+					Check:      "stale_handoff",
+					MemoryID:   h.ID,
+					Slug:       h.Project,
+					Title:      h.Title,
+					Message:    fmt.Sprintf("接力棒（status=%s）已 %d 天未更新（上次更新 %s）", h.Status, days, ts.Format("2006-01-02")),
+					Suggestion: "若任务已完成请调用 save_handoff(status=done) 并把长期结论沉淀到共享记忆；若已搁置请标记 archived",
+				})
+			}
+		}
+	}
+
 	sort.Slice(report.Findings, func(i, j int) bool {
 		oi, oj := vaultAuditSeverityOrder(report.Findings[i].Severity), vaultAuditSeverityOrder(report.Findings[j].Severity)
 		if oi != oj {

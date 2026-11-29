@@ -189,6 +189,153 @@ func (s *VaultStore) vaultFTSSearchable() bool {
 	return count > 0
 }
 
+// VaultMarkdownSection 共享记忆 Markdown 标题大纲项（供 get_memory outline_only / section 按节读取与检索定位）
+type VaultMarkdownSection struct {
+	Level   int    `json:"level"`
+	Heading string `json:"heading"` // 不含前导 # 的纯标题文本
+	Chars   int    `json:"chars"`   // 该小节（含其下级子节）的字符数
+	Start   int    `json:"-"`       // 字节起点（标题行首）
+	End     int    `json:"-"`       // 字节终点（下一个同级或更高级标题之前，或文末）
+}
+
+// parseVaultMarkdownSections 解析 Markdown 各级标题并计算小节范围，严格跳过 ``` / ~~~ 代码围栏内的 # 注释行。
+func parseVaultMarkdownSections(content string) []VaultMarkdownSection {
+	if content == "" {
+		return nil
+	}
+	var raw []VaultMarkdownSection
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+	lineStart := 0
+	for i := 0; i <= len(content); i++ {
+		if i < len(content) && content[i] != '\n' {
+			continue
+		}
+		line := strings.TrimRight(content[lineStart:i], "\r")
+		trimmed := strings.TrimSpace(line)
+		if !inFence {
+			if len(trimmed) >= 3 && (trimmed[0] == '`' || trimmed[0] == '~') {
+				ch := trimmed[0]
+				n := 0
+				for n < len(trimmed) && trimmed[n] == ch {
+					n++
+				}
+				if n >= 3 && (ch != '`' || !strings.Contains(trimmed[n:], "`")) {
+					inFence = true
+					fenceChar = ch
+					fenceLen = n
+				}
+			} else if strings.HasPrefix(trimmed, "#") {
+				lvl := 0
+				for lvl < len(trimmed) && lvl < 6 && trimmed[lvl] == '#' {
+					lvl++
+				}
+				if lvl >= 1 && lvl < len(trimmed) && (trimmed[lvl] == ' ' || trimmed[lvl] == '\t') {
+					heading := strings.TrimSpace(trimmed[lvl+1:])
+					heading = strings.TrimRight(heading, " \t#")
+					if heading != "" {
+						raw = append(raw, VaultMarkdownSection{
+							Level:   lvl,
+							Heading: heading,
+							Start:   lineStart,
+						})
+					}
+				}
+			}
+		} else if len(trimmed) >= fenceLen && trimmed[0] == fenceChar {
+			n := 0
+			for n < len(trimmed) && trimmed[n] == fenceChar {
+				n++
+			}
+			if n >= fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
+				inFence = false
+			}
+		}
+		lineStart = i + 1
+	}
+	for i := range raw {
+		end := len(content)
+		for j := i + 1; j < len(raw); j++ {
+			if raw[j].Level <= raw[i].Level {
+				end = raw[j].Start
+				break
+			}
+		}
+		raw[i].End = end
+		raw[i].Chars = utf8.RuneCountInString(strings.TrimSpace(content[raw[i].Start:end]))
+	}
+	return raw
+}
+
+// vaultMatchMarkdownSection 按关键字匹配 Markdown 小节（不区分大小写，优先精确匹配，其次子串匹配）。
+func vaultMatchMarkdownSection(sections []VaultMarkdownSection, query string) (*VaultMarkdownSection, bool) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" || len(sections) == 0 {
+		return nil, false
+	}
+	for i := range sections {
+		if strings.ToLower(sections[i].Heading) == q {
+			return &sections[i], true
+		}
+	}
+	for i := range sections {
+		if strings.Contains(strings.ToLower(sections[i].Heading), q) {
+			return &sections[i], true
+		}
+	}
+	return nil, false
+}
+
+// vaultFindSectionHeadingForQuery 定位查询词在正文首次命中时所处的最近 Markdown 标题（无标题或未命中返回空）。
+func vaultFindSectionHeadingForQuery(content, query string) string {
+	if content == "" || strings.TrimSpace(query) == "" {
+		return ""
+	}
+	sections := parseVaultMarkdownSections(content)
+	if len(sections) == 0 {
+		return ""
+	}
+	lowerContent := strings.ToLower(content)
+	matchPos := -1
+	for _, w := range strings.Fields(strings.ToLower(query)) {
+		if w == "" {
+			continue
+		}
+		if idx := strings.Index(lowerContent, w); idx >= 0 {
+			if matchPos < 0 || idx < matchPos {
+				matchPos = idx
+			}
+		}
+	}
+	if matchPos < 0 {
+		return ""
+	}
+	heading := ""
+	for _, sec := range sections {
+		if sec.Start <= matchPos {
+			heading = sec.Heading
+		} else {
+			break
+		}
+	}
+	return heading
+}
+
+// vaultExtractSnippetToken 从 FTS5 返回的【关键词】片段中提取首个高亮词，供定位所属小节标题。
+func vaultExtractSnippetToken(snippet string) string {
+	start := strings.Index(snippet, "【")
+	if start < 0 {
+		return ""
+	}
+	rest := snippet[start+len("【"):]
+	end := strings.Index(rest, "】")
+	if end <= 0 {
+		return ""
+	}
+	return strings.TrimSpace(rest[:end])
+}
+
 // vaultFTSSnippetFor 包含匹配回退路径下的朴素片段：逐 rune 大小写无关查找
 // （不能用 strings.ToLower 的字节下标切原串——大小写折叠会改变字节长度，导致窗口错位劈断 rune）
 func vaultFTSSnippetFor(content, query string, radius int) string {
@@ -272,7 +419,7 @@ func (s *VaultStore) SearchMemoriesFTS(matchExpr, tag string, limit int) ([]Vaul
 		limit = 10
 	}
 	sqlStr := `
-		SELECT m.id, m.slug, m.title, m.category, m.tags_json, m.summary, m.pinned, m.updated_at,
+		SELECT m.id, m.slug, m.title, m.category, m.tags_json, m.summary, m.content, m.pinned, m.updated_at,
 		       snippet(vault_memories_fts, 4, '【', '】', '…', 24) AS frag,
 		       bm25(vault_memories_fts) AS penalty
 		FROM vault_memories_fts
@@ -298,14 +445,17 @@ func (s *VaultStore) SearchMemoriesFTS(matchExpr, tag string, limit int) ([]Vaul
 	hits := make([]VaultSearchHit, 0, limit)
 	for rows.Next() {
 		var h VaultSearchHit
-		var tagsJSON string
+		var tagsJSON, content string
 		var pinned int
 		var penalty float64
-		if err := rows.Scan(&h.ID, &h.Key, &h.Title, &h.Category, &tagsJSON, &h.Summary, &pinned, &h.UpdatedAt, &h.Snippet, &penalty); err != nil {
+		if err := rows.Scan(&h.ID, &h.Key, &h.Title, &h.Category, &tagsJSON, &h.Summary, &content, &pinned, &h.UpdatedAt, &h.Snippet, &penalty); err != nil {
 			return nil, err
 		}
 		h.Tags = vaultUnmarshalStringSlice(tagsJSON)
 		h.Type = "memory"
+		if tok := vaultExtractSnippetToken(h.Snippet); tok != "" {
+			h.Section = vaultFindSectionHeadingForQuery(content, tok)
+		}
 		if h.Summary == "" && h.Snippet != "" {
 			h.Summary = h.Snippet
 		}
@@ -358,6 +508,7 @@ func (s *VaultStore) searchMemoriesLegacy(q, tag string) []VaultSearchHit {
 			Title:     m.Title,
 			Category:  m.Category,
 			Summary:   summary,
+			Section:   vaultFindSectionHeadingForQuery(m.Content, q),
 			Tags:      m.Tags,
 			UpdatedAt: m.UpdatedAt,
 			Score:     score,

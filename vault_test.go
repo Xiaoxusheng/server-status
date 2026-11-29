@@ -2421,3 +2421,131 @@ func TestVaultBackupAPIAndAuditWSGuards(t *testing.T) {
 	}
 	_ = st
 }
+
+// TestVaultBatch1SectionReadSearchAndTempToken 覆盖 Batch 1：
+// 1. get_memory outline_only / section 按节读取（含代码围栏内 # 注释不误判）
+// 2. vault_search 返回命中所处小节标题 section
+// 3. save_handoff(status=done) 返回沉淀引导 distill_hint 与 RunMemoryAudit 检出 stale_handoff
+// 4. issueTempVaultToken 临时令牌签发与非法 TTL 校验
+func TestVaultBatch1SectionReadSearchAndTempToken(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	_, err := st.CreateMemory(VaultMemory{
+		Slug:     "deploy-guide",
+		Title:    "部署手册",
+		Category: "note",
+		Summary:  "服务部署与排障指南",
+		Content: strings.Join([]string{
+			"# 部署手册",
+			"总览说明",
+			"## 环境准备",
+			"安装依赖与配置目录",
+			"```bash",
+			"# 这不是标题，是脚本注释",
+			"echo hello",
+			"```",
+			"## 部署步骤",
+			"执行 systemctl restart server-status 完成发布",
+			"### 回滚方案",
+			"切回上一版本二进制并重启",
+			"## 常见故障",
+			"检查端口冲突与 SQLite 权限",
+		}, "\n"),
+	})
+	if err != nil {
+		t.Fatalf("CreateMemory failed: %v", err)
+	}
+
+	_, plainTok, err := st.CreateToken(VaultTokenInput{
+		Name:   "batch1-agent",
+		Scopes: []string{"memory:read", "memory:write", "ops:read"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken failed: %v", err)
+	}
+
+	// 1. outline_only 仅返回大纲且不返回正文，跳过代码块内 # 注释
+	outRec := mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_memory","arguments":{"slug":"deploy-guide","outline_only":true}}}`)
+	if outRec.Code != http.StatusOK {
+		t.Fatalf("outline_only status=%d body=%s", outRec.Code, outRec.Body.String())
+	}
+	outBody := outRec.Body.String()
+	if !strings.Contains(outBody, "部署步骤") || !strings.Contains(outBody, "常见故障") {
+		t.Fatalf("outline_only should list headings: %s", outBody)
+	}
+	if strings.Contains(outBody, "这不是标题") || strings.Contains(outBody, "systemctl restart") {
+		t.Fatalf("outline_only should skip fenced comment and omit content: %s", outBody)
+	}
+
+	// 2. section 按节读取应包含子节（### 回滚方案）但不包含后续同级节（## 常见故障）
+	secRec := mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_memory","arguments":{"slug":"deploy-guide","section":"部署步骤"}}}`)
+	if secRec.Code != http.StatusOK {
+		t.Fatalf("section status=%d body=%s", secRec.Code, secRec.Body.String())
+	}
+	secBody := secRec.Body.String()
+	if !strings.Contains(secBody, "systemctl restart") || !strings.Contains(secBody, "回滚方案") {
+		t.Fatalf("section should include matched section and subsection: %s", secBody)
+	}
+	if strings.Contains(secBody, "检查端口冲突") {
+		t.Fatalf("section should not include next sibling section: %s", secBody)
+	}
+
+	// 3. 不存在的小节返回错误并附带 available_sections
+	missRec := mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_memory","arguments":{"slug":"deploy-guide","section":"不存在的章节"}}}`)
+	if !strings.Contains(missRec.Body.String(), "available_sections") {
+		t.Fatalf("missing section should return available_sections: %s", missRec.Body.String())
+	}
+
+	// 4. vault_search 返回 section 字段定位命中小节（响应 JSON 序列化可能带空格/转义，按字段名与标题值宽松断言）
+	searchRec := mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"vault_search","arguments":{"query":"systemctl"}}}`)
+	if !strings.Contains(searchRec.Body.String(), "section") || !strings.Contains(searchRec.Body.String(), "部署步骤") {
+		t.Fatalf("vault_search should report matched section heading: %s", searchRec.Body.String())
+	}
+
+	// 5. save_handoff(status=done) 返回 distill_hint
+	doneRec := mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"save_handoff","arguments":{"project":"proj-done","title":"收尾任务","status":"done"}}}`)
+	if !strings.Contains(doneRec.Body.String(), "distill_hint") {
+		t.Fatalf("done handoff should include distill_hint: %s", doneRec.Body.String())
+	}
+
+	// 6. RunMemoryAudit 检出超期未更新的 in_progress 交接棒
+	staleH, _, err := st.UpsertHandoff(VaultHandoff{
+		Project: "proj-stale",
+		Title:   "长期搁置任务",
+		Status:  "in_progress",
+		Summary: "两周前暂停",
+	})
+	if err != nil {
+		t.Fatalf("UpsertHandoff failed: %v", err)
+	}
+	oldTS := time.Now().UTC().AddDate(0, 0, -20).Format(time.RFC3339)
+	if _, err := st.db.Exec(`UPDATE vault_handoffs SET updated_at = ? WHERE id = ?`, oldTS, staleH.ID); err != nil {
+		t.Fatalf("backdate handoff failed: %v", err)
+	}
+	auditRep, err := st.RunMemoryAudit(60)
+	if err != nil {
+		t.Fatalf("RunMemoryAudit failed: %v", err)
+	}
+	foundStaleHandoff := false
+	for _, f := range auditRep.Findings {
+		if f.Check == "stale_handoff" && f.Slug == "proj-stale" {
+			foundStaleHandoff = true
+			break
+		}
+	}
+	if !foundStaleHandoff {
+		t.Fatalf("expected stale_handoff finding for proj-stale, got %+v", auditRep.Findings)
+	}
+
+	// 7. issueTempVaultToken 正常签发与非法 TTL 拒绝
+	tempTok, tempPlain, tempTTL, err := issueTempVaultToken(st, []string{"--ttl=2h", "--scope=ops:read,memory:read", "--name=temp-audit"})
+	if err != nil {
+		t.Fatalf("issueTempVaultToken failed: %v", err)
+	}
+	if tempTTL != 2*time.Hour || !strings.HasPrefix(tempPlain, "svt_") || tempTok.ExpiresAt == "" {
+		t.Fatalf("unexpected temp token result: ttl=%v plain=%s expires=%s", tempTTL, tempPlain, tempTok.ExpiresAt)
+	}
+	if _, _, _, err := issueTempVaultToken(st, []string{"--ttl=200h"}); err == nil {
+		t.Fatal("expected error for ttl > 72h")
+	}
+}
