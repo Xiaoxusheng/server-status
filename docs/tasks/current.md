@@ -105,3 +105,13 @@
 - Search/SearchAllForWeb：vault_store.go:3158-3365
 - vault.html：解构 682-688；memoryColumns 2468-2546；secretColumns 2676-2747；体检抽屉 4024-4101；Ctrl+K 3702-3755
 - 测试基建 setupVaultTestEnv：vault_test.go:22-62（t.TempDir 真实文件库）
+
+## 追加修复：Web 端接力棒时间线（v2.23.1，2026-11-29 晚）
+
+| 项 | 内容 |
+|---|---|
+| 问题 | Web 端编辑（UpdateHandoffByID）与状态流转（UpdateHandoffStatus）不追加 recent_timeline，只有 MCP UpsertHandoff 路径记录 |
+| 修复 | 733f287：内联逻辑提取 buildNextHandoffTimeline 三处复用；两函数补齐 timeline_json 持久化 + 锁内先查后写（沿用 TOCTOU 模式） |
+| 验证 | 全量 go test 绿（新增 Web 路径时间线断言）；-race 因 CGO_ENABLED=0 环境不可用；部署后 healthz v2.23.1/733f287 全绿 |
+| 部署 | vault-cli backup + 二进制备份 bak.20261129224253 → scp md5 双端一致（e45d04c9）→ restart；tag v2.23.1 已推送触发 CI |
+| 备注 | 端口备忘：主服务监听 [::]:9000（HTTPS），/healthz 需走 https://xyx.homes:9000/healthz（HTTP 探测得 400 属协议错配非故障）；server-status.exe 被本机 mcp-bridge 占用，本地验证编译输出到 $TMP |
