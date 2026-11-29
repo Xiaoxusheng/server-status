@@ -1,4 +1,4 @@
-# 当前任务：Agent Vault 运营增强（v2.10.0 → v2.12.0）
+# 当前任务：Agent Vault 运营增强二期（v2.13.0 → v2.14.0）
 
 > 状态文件（唯一），按 agent-dev-workflow / long-task-execution 维护；中断后从此恢复，禁止重新设计。
 
@@ -31,6 +31,18 @@
 | 3 前端 Ctrl+K 高亮 | done（Babel 校验通过） | commit 6 |
 | 3 部署验证 | done（b05e71f 上线；MCP vault_search 实测 snippet【】高亮 + 2 字回退均正常） | tag v2.12.0 |
 | 收尾同步（handoff+memory） | done | |
+
+## 二期（2026-11-29 下午批准：④FTS 全库化 ⑤审计归档 ⑥日报运营摘要 ⑦CLI 巡检）
+
+| Phase | 状态 | 提交/Tag |
+|---|---|---|
+| 4 handoffs/prompts FTS 虚表+触发器+混合检索+Ctrl+K 全类型 snippet | done（TestVaultFTSHandoffsPrompts 通过） | commit 1/2 |
+| 4 部署验证 | pending | tag v2.13.0 |
+| 5 审计归档表 + RecordAccessLog 事务化裁剪 + 365 天保留 | pending | commit 3 |
+| 6 OpsDigestSummary + 日报运营摘要 + hasContent 纳入 | pending | commit 4 |
+| 7 vault-cli secret-unused/memory-cold/audit-archive-stats | pending | commit 5 |
+| 二期部署验证 | pending | tag v2.14.0 |
+| 收尾同步 | pending | |
 
 ## Phase 3 部署实录（2026-11-29）
 
