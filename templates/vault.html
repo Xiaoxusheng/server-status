@@ -5385,9 +5385,8 @@ function App() {
     title: memoryDetail ? memoryDetail.title : '记忆详情',
     open: !!memoryDetail,
     onClose: () => setMemoryDetail(null),
-    width: isMobile ? '95vw' : 780,
-    extra: isMobile ? null : memoryDrawerActions
-  }, memoryDetail && React.createElement("div", null, isMobile && React.createElement("div", {
+    width: isMobile ? '95vw' : 780
+  }, memoryDetail && React.createElement("div", null, React.createElement("div", {
     className: "drawer-actions-m"
   }, memoryDrawerActions), React.createElement(Space, {
     size: 6,
@@ -6312,12 +6311,11 @@ function App() {
   }), revDrawer.viewMode === 'raw' && React.createElement("div", {
     className: "mem-raw-box"
   }, revDrawer.selected.content || '（无正文）'))))), React.createElement(Drawer, {
-    title: handoffDetail ? isMobile ? handoffDetail.title : `${handoffDetail.title} (${handoffDetail.project})` : '任务接力详情',
+    title: handoffDetail ? `${handoffDetail.title} (${handoffDetail.project})` : '任务接力详情',
     open: !!handoffDetail,
     onClose: () => setHandoffDetail(null),
-    width: isMobile ? '95vw' : 700,
-    extra: isMobile ? null : handoffDrawerActions
-  }, handoffDetail && React.createElement("div", null, isMobile && React.createElement("div", {
+    width: isMobile ? '95vw' : 700
+  }, handoffDetail && React.createElement("div", null, React.createElement("div", {
     className: "drawer-actions-m"
   }, handoffDrawerActions), React.createElement(Descriptions, {
     bordered: true,

@@ -3462,11 +3462,11 @@
                         open={!!memoryDetail}
                         onClose={() => setMemoryDetail(null)}
                         width={isMobile ? '95vw' : 780}
-                        extra={isMobile ? null : memoryDrawerActions}
                     >
                         {memoryDetail && (
                             <div>
-                                {isMobile && <div className="drawer-actions-m">{memoryDrawerActions}</div>}
+                                {/* 操作按钮统一放正文顶部工具栏行：挤在 header extra 会与长标题互相压缩 */}
+                                <div className="drawer-actions-m">{memoryDrawerActions}</div>
                                 <Space size={6} wrap style={{ marginBottom: 12 }}>
                                     <span className="code-pill">{memoryDetail.slug}</span>
                                     <Tag color={catMeta(memoryDetail.category).color}>{catMeta(memoryDetail.category).label}</Tag>
@@ -4065,16 +4065,16 @@
                     {/* 任务接力棒详情抽屉 */}
                     <Drawer
                         title={handoffDetail
-                            ? (isMobile ? handoffDetail.title : `${handoffDetail.title} (${handoffDetail.project})`)
+                            ? `${handoffDetail.title} (${handoffDetail.project})`
                             : '任务接力详情'}
                         open={!!handoffDetail}
                         onClose={() => setHandoffDetail(null)}
                         width={isMobile ? '95vw' : 700}
-                        extra={isMobile ? null : handoffDrawerActions}
                     >
                         {handoffDetail && (
                             <div>
-                                {isMobile && <div className="drawer-actions-m">{handoffDrawerActions}</div>}
+                                {/* 操作按钮统一放正文顶部工具栏行（与记忆详情抽屉一致） */}
+                                <div className="drawer-actions-m">{handoffDrawerActions}</div>
                                 <Descriptions bordered size="small" column={isMobile ? 1 : 2} style={{ marginBottom: 14 }}>
                                     <Descriptions.Item label="项目标识"><span className="code-pill">{handoffDetail.project}</span></Descriptions.Item>
                                     <Descriptions.Item label="当前状态"><Tag color={handoffMeta(handoffDetail.status).color}>{handoffMeta(handoffDetail.status).label}</Tag></Descriptions.Item>
