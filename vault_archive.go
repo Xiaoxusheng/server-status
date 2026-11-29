@@ -85,20 +85,37 @@ func vaultArchiveClampDays(days int) int {
 // 段落起点 = 含日期的 1~3 级标题行，终点 = 下一个任意标题行之前或正文末尾。
 func splitVaultDatedSections(content string, days int, now time.Time) []vaultArchiveSection {
 	days = vaultArchiveClampDays(days)
-	// 代码围栏（```）内的 # 行不是 Markdown 标题：先标记围栏字节区间，标题匹配跳过围栏内起点，
-	// 且围栏内的标题不再作为段落边界（否则围栏示例代码会切断真实段落）
+	// 代码围栏（``` / ~~~）内的 # 行不是 Markdown 标题：先标记围栏字节区间，标题匹配跳过围栏内起点，
+	// 且围栏内的标题不再作为段落边界（避免示例代码切断真实段落，同时忽略同行内联 ```code```）
 	fenceRanges := make([][2]int, 0, 4)
 	inFence := false
+	var fenceChar byte
+	fenceLen := 0
 	fenceStart := 0
 	lineStart := 0
 	for i := 0; i <= len(content); i++ {
 		if i == len(content) || content[i] == '\n' {
 			line := strings.TrimSpace(content[lineStart:i])
-			if strings.HasPrefix(line, "```") {
-				if !inFence {
-					inFence = true
-					fenceStart = lineStart
-				} else {
+			if !inFence {
+				if len(line) >= 3 && (line[0] == '`' || line[0] == '~') {
+					ch := line[0]
+					n := 0
+					for n < len(line) && line[n] == ch {
+						n++
+					}
+					if n >= 3 && (ch != '`' || !strings.Contains(line[n:], "`")) {
+						inFence = true
+						fenceChar = ch
+						fenceLen = n
+						fenceStart = lineStart
+					}
+				}
+			} else if len(line) >= fenceLen && line[0] == fenceChar {
+				n := 0
+				for n < len(line) && line[n] == fenceChar {
+					n++
+				}
+				if n >= fenceLen && strings.TrimSpace(line[n:]) == "" {
 					inFence = false
 					fenceRanges = append(fenceRanges, [2]int{fenceStart, i})
 				}

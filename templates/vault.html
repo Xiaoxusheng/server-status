@@ -1551,10 +1551,15 @@
             // 审计流水实时推送：只在「Agent 令牌与审计」页且已登录时订阅，切走/页面隐藏即断开，断线 3s 重连。
             // 兜底仍保留「刷新流水」按钮（后端重启或多标签页并发时不会丢历史）。
             useEffect(() => {
-                if (tab !== 'tokens' || !auth.ok) return;
+                if (tab !== 'tokens' || !auth.ok || !canView) return;
                 let ws = null;
                 let retryTimer = null;
                 let disposed = false;
+                const scheduleReconnect = () => {
+                    if (disposed) return;
+                    if (retryTimer) clearTimeout(retryTimer);
+                    retryTimer = setTimeout(connect, 3000);
+                };
                 const matchFilter = (e) => {
                     const f = auditFilterRef.current;
                     if (f.decision && e.decision !== f.decision) return false;
@@ -1568,7 +1573,8 @@
                         const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
                         ws = new WebSocket(proto + '://' + window.location.host + '/ws/vault-audit');
                     } catch (e) {
-                        retryTimer = setTimeout(connect, 3000);
+                        ws = null;
+                        scheduleReconnect();
                         return;
                     }
                     ws.onopen = () => setAuditLive(true);
@@ -1582,8 +1588,9 @@
                         });
                     };
                     ws.onclose = () => {
+                        ws = null;
                         setAuditLive(false);
-                        if (!disposed) retryTimer = setTimeout(connect, 3000);
+                        scheduleReconnect();
                     };
                     ws.onerror = () => { try { ws.close(); } catch (e) { } };
                 };
@@ -1599,7 +1606,7 @@
                     if (retryTimer) clearTimeout(retryTimer);
                     if (ws) { try { ws.close(); } catch (e) { } }
                 };
-            }, [tab, auth.ok]);
+            }, [tab, auth.ok, canView]);
 
             const loadBackup = useCallback(async () => {
                 const seq = listSeqRef.current.backup = (listSeqRef.current.backup || 0) + 1;
@@ -2064,11 +2071,14 @@
 
             const viewArchiveContent = async (item) => {
                 if (!archiveDrawer.memory) return;
+                const seq = listSeqRef.current.archiveView = (listSeqRef.current.archiveView || 0) + 1;
                 setArchiveDrawer(prev => ({ ...prev, viewing: { id: item.id, title: item.title, loading: true } }));
                 try {
                     const full = await api('/api/vault/memories/' + archiveDrawer.memory.id + '/archives/' + item.id);
+                    if (listSeqRef.current.archiveView !== seq) return;
                     setArchiveDrawer(prev => ({ ...prev, viewing: full }));
                 } catch (e) {
+                    if (listSeqRef.current.archiveView !== seq) return;
                     setArchiveDrawer(prev => ({ ...prev, viewing: null }));
                     message.error(e.message);
                 }
@@ -2154,12 +2164,14 @@
 
             const openMemoryRevisions = async (mem) => {
                 if (!mem) return;
+                const seq = listSeqRef.current.revisions = (listSeqRef.current.revisions || 0) + 1;
                 setRevDrawer({ open: true, loading: true, memory: mem, items: [], selected: null, viewMode: 'diff', rollingBack: false });
                 try {
                     const [latestMem, revs] = await Promise.all([
                         api('/api/vault/memories/' + mem.id),
                         api('/api/vault/memories/' + mem.id + '/revisions')
                     ]);
+                    if (listSeqRef.current.revisions !== seq) return;
                     const list = Array.isArray(revs) ? revs : [];
                     setRevDrawer({
                         open: true,
@@ -2171,6 +2183,7 @@
                         rollingBack: false
                     });
                 } catch (e) {
+                    if (listSeqRef.current.revisions !== seq) return;
                     setRevDrawer(prev => ({ ...prev, loading: false }));
                     message.error(e.message);
                 }
@@ -2492,11 +2505,14 @@
             };
 
             const openTokenPreview = async (record) => {
+                const seq = listSeqRef.current.tokenPreview = (listSeqRef.current.tokenPreview || 0) + 1;
                 setTokenPreview({ open: true, loading: true, data: null });
                 try {
                     const data = await api('/api/vault/tokens/' + record.id + '/preview');
+                    if (listSeqRef.current.tokenPreview !== seq) return;
                     setTokenPreview({ open: true, loading: false, data });
                 } catch (e) {
+                    if (listSeqRef.current.tokenPreview !== seq) return;
                     setTokenPreview({ open: false, loading: false, data: null });
                     message.error(e.message);
                 }

@@ -2416,8 +2416,8 @@ func TestVaultBackupAPIAndAuditWSGuards(t *testing.T) {
 	wsReq2.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
 	wsReq2.Header.Set("Origin", "https://evil.example.com")
 	mux.ServeHTTP(wsEvil, wsReq2)
-	if wsEvil.Code == http.StatusSwitchingProtocols {
-		t.Fatal("audit ws must reject cross-site origin (CSWSH)")
+	if wsEvil.Code != http.StatusForbidden {
+		t.Fatalf("audit ws must reject cross-site origin (CSWSH) with 403, got %d", wsEvil.Code)
 	}
 	_ = st
 }

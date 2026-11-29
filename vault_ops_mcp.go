@@ -232,7 +232,7 @@ func execMCPDockerStatus(ctx context.Context, raw json.RawMessage, tok *VaultTok
 		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
 	containers, err := getVaultDockerContainers(ctx)

@@ -477,20 +477,18 @@ func (s *VaultStore) RunVaultBackup(upload bool) (*VaultBackupResult, error) {
 		return nil, fmt.Errorf("创建备份目录失败: %w", err)
 	}
 
-	stamp := time.Now().Format("20060102-150405")
-	// 同秒重名防碰撞：.db.gz 与 .db.gz.enc 两个后缀都要检查，冲突时递增序号
-	gzProbe := filepath.Join(dir, vaultBackupFilePrefix+stamp+".db.gz")
-	encProbe := gzProbe + ".enc"
-	for seq := 2; fileExists(gzProbe) || fileExists(encProbe); seq++ {
-		stamp = fmt.Sprintf("%s-%02d", stamp, seq)
-		gzProbe = filepath.Join(dir, vaultBackupFilePrefix+stamp+".db.gz")
-		encProbe = gzProbe + ".enc"
-	}
-	// 同一秒内重复触发（手动连点/CLI 与定时撞车）时追加短后缀，避免互相覆盖
-	if _, statErr := os.Stat(filepath.Join(dir, vaultBackupFilePrefix+stamp+".db.gz")); statErr == nil {
+	baseStamp := time.Now().Format("20060102-150405")
+	stamp := baseStamp
+	// 同秒重名防碰撞：.db.gz 与 .db.gz.enc 两个后缀都要检查，冲突时基于 baseStamp 追加 4 位 hex 后缀
+	// （与 vaultBackupNameRe 的 (-[0-9a-f]{4})? 保持一致，避免远端清理遗漏）
+	for i := 0; i < 16; i++ {
+		gzProbe := filepath.Join(dir, vaultBackupFilePrefix+stamp+".db.gz")
+		if !fileExists(gzProbe) && !fileExists(gzProbe+".enc") {
+			break
+		}
 		suffix := make([]byte, 2)
 		_, _ = rand.Read(suffix)
-		stamp += "-" + hex.EncodeToString(suffix)
+		stamp = baseStamp + "-" + hex.EncodeToString(suffix)
 	}
 	tmpDB := filepath.Join(dir, vaultBackupFilePrefix+stamp+".tmp.db")
 	if err := s.createVaultSnapshot(tmpDB); err != nil {
@@ -509,6 +507,7 @@ func (s *VaultStore) RunVaultBackup(upload bool) (*VaultBackupResult, error) {
 	if pass := vaultBackupPassphrase(); pass != "" {
 		plain, rerr := os.ReadFile(gzPath)
 		if rerr != nil {
+			_ = os.Remove(gzPath)
 			return nil, fmt.Errorf("读取压缩包失败: %w", rerr)
 		}
 		enc, eerr := encryptVaultBackup(plain, pass)

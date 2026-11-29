@@ -277,8 +277,13 @@ func vaultMCPMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		}
 		mcpFailLimiter.clear(ip)
 
-		// 认证后每 Token 滑窗限流：写操作与外部命令类工具不得被单令牌高频打满
-		if !vaultTokenRateLimiterInst.allowN("mcp:"+tok.Name, time.Now(), vaultTokenRateMax, vaultTokenRateInterval) {
+		// 认证后每 Token 滑窗限流：以不可变 tok.ID 计数，防单令牌高频打满单连接 SQLite
+		tokKey := "mcp:" + tok.ID
+		if tok.ID == "" {
+			tokKey = "mcp:" + tok.Name
+		}
+		if !vaultTokenRateLimiterInst.allowN(tokKey, time.Now(), vaultTokenRateMax, vaultTokenRateInterval) {
+			vaultStore.RecordAccessLog("agent_token", tok.Name, ip, "mcp.rate_limit", "mcp", "/mcp", "deny", "token_rate_limited", true)
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Retry-After", "60")
 			w.WriteHeader(http.StatusTooManyRequests)
@@ -434,8 +439,25 @@ func vaultMCPPostHandler(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		tokKey := "mcp:" + tok.ID
+		if tok.ID == "" {
+			tokKey = "mcp:" + tok.Name
+		}
 		responses := make([]mcpResponse, 0, len(batch))
 		for i := range batch {
+			if r.Context().Err() != nil {
+				break
+			}
+			// Batch 中第 2 条起逐条扣减令牌桶额度，防止用 20 条 Batch 将限流放大 20 倍
+			if i > 0 && !vaultTokenRateLimiterInst.allowN(tokKey, time.Now(), vaultTokenRateMax, vaultTokenRateInterval) {
+				if !mcpIsNotification(&batch[i]) {
+					responses = append(responses, mcpResponse{
+						JSONRPC: "2.0", ID: batch[i].ID,
+						Error: &mcpRPCError{Code: -32029, Message: "rate limited"},
+					})
+				}
+				continue
+			}
 			if resp := handleSingleMCPRequest(r.Context(), &batch[i], tok, ip); resp != nil {
 				responses = append(responses, *resp)
 			}
