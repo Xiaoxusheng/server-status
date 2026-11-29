@@ -58,6 +58,12 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/vault/digest/config", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDigestConfigHandler))))
 	mux.HandleFunc("POST /api/vault/digest/send", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDigestSendHandler))))
 
+	// Agent 知识库整库备份（本地快照 + 可选云盘上传）
+	mux.HandleFunc("GET /api/vault/backup", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultBackupStatusHandler))))
+	mux.HandleFunc("POST /api/vault/backup/run", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultBackupRunHandler))))
+	mux.HandleFunc("PUT /api/vault/backup/config", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultBackupConfigHandler))))
+	mux.HandleFunc("GET /api/vault/backup/download", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultBackupDownloadHandler))))
+
 	// 跨 Agent 任务接力棒（Task Handoff）
 	mux.HandleFunc("GET /api/vault/handoffs", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListHandoffsHandler))))
 	mux.HandleFunc("POST /api/vault/handoffs", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpsertHandoffHandler))))

@@ -17,6 +17,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -1636,6 +1637,59 @@ func runVaultCLI(args []string) int {
 		}
 		st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "prompt.create", "prompt", created.Name, "allow", "cli_upsert", true)
 		_ = json.NewEncoder(os.Stdout).Encode(created)
+		return 0
+
+	case "backup":
+		// 用法: vault-cli backup [--no-upload]
+		upload := true
+		for _, a := range args[1:] {
+			if a == "--no-upload" {
+				upload = false
+			}
+		}
+		res, err := st.RunVaultBackup(upload)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "备份失败: %v\n", err)
+			return 1
+		}
+		out, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(out))
+		return 0
+
+	case "backup-list":
+		files, err := st.ListBackupFiles()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "读取备份列表失败: %v\n", err)
+			return 1
+		}
+		out, _ := json.MarshalIndent(map[string]interface{}{
+			"dir":       vaultBackupDir(),
+			"encrypted": vaultBackupPassphrase() != "",
+			"files":     files,
+			"config":    st.GetBackupConfig(),
+		}, "", "  ")
+		fmt.Println(string(out))
+		return 0
+
+	case "backup-restore":
+		// 用法: vault-cli backup-restore <备份文件> [--to /path/agent_vault.db]
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "用法: server-status vault-cli backup-restore <备份文件> [--to 目标路径]")
+			return 2
+		}
+		src := args[1]
+		dst := src + ".restored.db"
+		for i := 2; i < len(args); i++ {
+			if args[i] == "--to" && i+1 < len(args) {
+				dst = args[i+1]
+			}
+		}
+		if err := RestoreVaultBackupFile(src, dst, vaultBackupPassphrase()); err != nil {
+			fmt.Fprintf(os.Stderr, "恢复失败: %v\n", err)
+			return 1
+		}
+		fmt.Printf("已还原到 %s\n下一步（会短暂停服）：\nsystemctl stop server-status && cp -a %s %s && chmod 600 %s && systemctl start server-status\n",
+			dst, dst, filepath.Join(dataRoot(), "agent_vault.db"), filepath.Join(dataRoot(), "agent_vault.db"))
 		return 0
 
 	default:

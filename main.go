@@ -6076,6 +6076,7 @@ func main() {
 	initVaultStore()
 	if vaultStore != nil {
 		StartVaultDigestLoop(context.Background())
+		StartVaultBackupLoop(context.Background())
 	}
 
 	// 告警中心：首次启动写入默认规则，然后拉起采样循环
@@ -6142,6 +6143,7 @@ func main() {
 			}
 		}
 		StopVaultDigestLoop()
+		StopVaultBackupLoop()
 		if vaultStore != nil {
 			if err := vaultStore.Close(); err != nil {
 				log.Printf("关闭 Agent 知识密钥库失败: %v", err)

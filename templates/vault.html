@@ -1503,6 +1503,14 @@
                 }
             }, [auditDecision, debouncedAuditQuery]);
 
+            // 整库备份状态（本地快照 + 可选云盘）
+            const [backupInfo, setBackupInfo] = useState({ loading: false, files: [], config: null, encrypted: false, dir: '' });
+            const [backupRunning, setBackupRunning] = useState(false);
+            const [backupSettings, setBackupSettings] = useState({
+                open: false, saving: false, enabled: true, hour: 3,
+                keepLocal: 14, keepRemote: 7, remoteDir: '/home/备份/AgentVault', remoteReady: false
+            });
+
             // 审计流水实时推送：只在「Agent 令牌与审计」页订阅，切走即断开，断线 3s 重连。
             // 兜底仍保留「刷新流水」按钮（后端重启或多标签页并发时不会丢历史）。
             useEffect(() => {
@@ -1550,6 +1558,96 @@
                     if (ws) { try { ws.close(); } catch (e) { } }
                 };
             }, [tab]);
+
+            const loadBackup = useCallback(async () => {
+                setBackupInfo(prev => ({ ...prev, loading: true }));
+                try {
+                    const d = await api('/api/vault/backup');
+                    setBackupInfo({
+                        loading: false,
+                        files: (d && d.files) || [],
+                        config: (d && d.config) || null,
+                        encrypted: !!(d && d.encrypted),
+                        dir: (d && d.dir) || ''
+                    });
+                } catch (e) {
+                    setBackupInfo(prev => ({ ...prev, loading: false }));
+                }
+            }, []);
+
+            useEffect(() => {
+                if (tab === 'tokens' && canView) loadBackup();
+            }, [tab, canView, loadBackup]);
+
+            const runBackupNow = async () => {
+                setBackupRunning(true);
+                try {
+                    const res = await api('/api/vault/backup/run', 'POST', { upload: true });
+                    message.success((res && res.message) || '备份完成');
+                    loadBackup();
+                } catch (e) {
+                    message.error(e.message);
+                } finally {
+                    setBackupRunning(false);
+                }
+            };
+
+            const openBackupSettings = () => {
+                const c = backupInfo.config || {};
+                setBackupSettings({
+                    open: true,
+                    saving: false,
+                    enabled: c.enabled !== false,
+                    hour: typeof c.hour === 'number' ? c.hour : 3,
+                    keepLocal: c.keep_local || 14,
+                    keepRemote: c.keep_remote || 7,
+                    remoteDir: c.remote_dir || '/home/备份/AgentVault',
+                    remoteReady: !!c.remote_ready
+                });
+            };
+
+            const saveBackupSettings = async () => {
+                setBackupSettings(prev => ({ ...prev, saving: true }));
+                try {
+                    await api('/api/vault/backup/config', 'PUT', {
+                        enabled: !!backupSettings.enabled,
+                        hour: Number(backupSettings.hour) || 0,
+                        keep_local: Number(backupSettings.keepLocal) || 14,
+                        keep_remote: Number(backupSettings.keepRemote) || 7,
+                        remote_dir: backupSettings.remoteDir
+                    });
+                    message.success('已保存备份策略');
+                    setBackupSettings(prev => ({ ...prev, saving: false, open: false }));
+                    loadBackup();
+                } catch (e) {
+                    message.error(e.message);
+                    setBackupSettings(prev => ({ ...prev, saving: false }));
+                }
+            };
+
+            const downloadBackup = (name) => {
+                window.open('/api/vault/backup/download?name=' + encodeURIComponent(name), '_blank');
+            };
+
+            const fmtBytes = (n) => {
+                if (!n) return '-';
+                if (n < 1024) return n + ' B';
+                if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+                return (n / 1024 / 1024).toFixed(2) + ' MB';
+            };
+
+            const backupColumns = [
+                {
+                    title: '文件名', dataIndex: 'name', ellipsis: true,
+                    render: v => <span className="code-pill" style={{ fontSize: 12 }}>{v}</span>
+                },
+                { title: '大小', dataIndex: 'size', width: 90, render: v => fmtBytes(v) },
+                { title: '时间', dataIndex: 'mod_time', width: 165, render: v => <span style={{ fontSize: 12 }}>{fmtTime(v)}</span> },
+                {
+                    title: '操作', width: 80,
+                    render: (_, r) => <Button size="small" type="link" onClick={() => downloadBackup(r.name)}>下载</Button>
+                }
+            ];
 
             const reloadAll = useCallback(() => {
                 loadSummary();
@@ -3560,6 +3658,36 @@
                                                             }}
                                                             locale={{ emptyText: <Empty description="暂无审计记录" /> }}
                                                         />
+
+                                                        <Divider orientation="left" style={{ marginTop: 24 }}>Agent 知识库备份（整库快照）</Divider>
+                                                        <div className="toolbar">
+                                                            <div className="toolbar-filters" style={{ flexWrap: 'wrap', gap: 8 }}>
+                                                                <Tag color={backupInfo.config && backupInfo.config.enabled ? 'green' : undefined}>
+                                                                    {backupInfo.config && backupInfo.config.enabled ? `每天 ${fmt2(backupInfo.config.hour)}:00 自动备份` : '自动备份已关闭'}
+                                                                </Tag>
+                                                                <Tag color={backupInfo.config && backupInfo.config.remote_ready ? 'blue' : 'default'}>
+                                                                    {backupInfo.config && backupInfo.config.remote_ready ? '云盘已配置' : '云盘未配置'}
+                                                                </Tag>
+                                                                <Tag color={backupInfo.encrypted ? 'purple' : 'default'}>{backupInfo.encrypted ? 'AES-256-GCM 加密' : '未加密'}</Tag>
+                                                                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                                                    {backupInfo.config && backupInfo.config.last_at ? `上次：${fmtTime(backupInfo.config.last_at)} · ${backupInfo.config.last_status || '-'}` : '尚未执行过备份'}
+                                                                </Typography.Text>
+                                                            </div>
+                                                            <Space size={6}>
+                                                                <Button size="small" icon={<UIIcon name="SettingOutlined" />} onClick={openBackupSettings}>备份设置</Button>
+                                                                <Button size="small" type="primary" icon={<UIIcon name="CloudUploadOutlined" />} loading={backupRunning} onClick={runBackupNow} disabled={!canManage}>立即备份</Button>
+                                                            </Space>
+                                                        </div>
+                                                        <Table
+                                                            rowKey="name"
+                                                            size="small"
+                                                            loading={backupInfo.loading}
+                                                            dataSource={backupInfo.files}
+                                                            columns={backupColumns}
+                                                            scroll={{ x: 560 }}
+                                                            pagination={{ defaultPageSize: 5, hideOnSinglePage: true }}
+                                                            locale={{ emptyText: <Empty description="还没有备份文件" /> }}
+                                                        />
                                                     </div>
                                                 )
                                             }
@@ -3842,6 +3970,53 @@
                             </Form.Item>
                             <Form.Item name="suggested_fix" label="建议修订内容（可选）">
                                 <Input.TextArea rows={3} placeholder="建议修订为的正确描述" />
+                            </Form.Item>
+                        </Form>
+                    </Modal>
+
+                    {/* 备份策略设置 */}
+                    <Modal
+                        title="Agent 知识库备份设置"
+                        open={backupSettings.open}
+                        onCancel={() => setBackupSettings(prev => ({ ...prev, open: false }))}
+                        onOk={saveBackupSettings}
+                        confirmLoading={backupSettings.saving}
+                        okText="保存"
+                        destroyOnClose
+                    >
+                        <div style={{ marginBottom: 12 }}>
+                            <Space size={6} wrap>
+                                <Tag color={backupSettings.remoteReady ? 'blue' : 'default'}>
+                                    {backupSettings.remoteReady ? '云盘凭据已配置' : '云盘凭据未配置（仅本地备份）'}
+                                </Tag>
+                                <Tag color={backupInfo.encrypted ? 'purple' : 'default'}>
+                                    {backupInfo.encrypted ? 'AES-256-GCM 加密' : '未加密'}
+                                </Tag>
+                            </Space>
+                            <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginTop: 6 }}>
+                                云盘凭据与加密口令只从服务端环境变量读取（VAULT_BACKUP_REMOTE / USER / PASS / PASSPHRASE），不写入数据库。
+                            </div>
+                        </div>
+                        <Form layout="vertical">
+                            <Form.Item label="启用每日自动备份">
+                                <Switch checked={backupSettings.enabled} onChange={v => setBackupSettings(prev => ({ ...prev, enabled: v }))} />
+                            </Form.Item>
+                            <Form.Item label="每天执行时间（0~23 点）">
+                                <InputNumber min={0} max={23} value={backupSettings.hour}
+                                    onChange={v => setBackupSettings(prev => ({ ...prev, hour: v }))} style={{ width: 120 }} />
+                            </Form.Item>
+                            <Form.Item label="本地保留份数">
+                                <InputNumber min={1} max={365} value={backupSettings.keepLocal}
+                                    onChange={v => setBackupSettings(prev => ({ ...prev, keepLocal: v }))} style={{ width: 120 }} />
+                            </Form.Item>
+                            <Form.Item label="云端保留份数">
+                                <InputNumber min={1} max={365} value={backupSettings.keepRemote}
+                                    onChange={v => setBackupSettings(prev => ({ ...prev, keepRemote: v }))} style={{ width: 120 }} />
+                            </Form.Item>
+                            <Form.Item label="云端目录（OpenList 内路径）">
+                                <Input value={backupSettings.remoteDir}
+                                    onChange={e => setBackupSettings(prev => ({ ...prev, remoteDir: e.target.value }))}
+                                    placeholder="/home/备份/AgentVault" />
                             </Form.Item>
                         </Form>
                     </Modal>
