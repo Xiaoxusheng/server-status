@@ -1747,3 +1747,163 @@ func TestVaultMemoryHeatAndColdAudit(t *testing.T) {
 		}
 	}
 }
+
+// TestVaultMemoryArchive 记忆归档：日期段落切分 / 预览 / 归档往返 / 快照回滚 / 体检转绿 / API 鉴权
+func TestVaultMemoryArchive(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	oldDate := time.Now().UTC().AddDate(0, 0, -100).Format("2006-01-02")
+	newDate := time.Now().UTC().AddDate(0, 0, -3).Format("2006-01-02")
+	content := "# 项目记忆\n\n## " + oldDate + " 旧排查流水\n- 结论A\n- 结论B\n\n## 部署约定（无日期段保留）\n- 保持最新结论\n\n### " + oldDate + " 旧子段\n- 子段C\n\n## " + newDate + " 近期流水\n- 结论D\n"
+	mem, err := st.CreateMemory(VaultMemory{
+		Slug:     "archive-note",
+		Title:    "归档样例",
+		Category: "note",
+		Content:  content,
+	})
+	if err != nil {
+		t.Fatalf("CreateMemory failed: %v", err)
+	}
+
+	// 1. 切分：日期段 3 个（含 ### 子段），无日期段不入选；边界到下一标题
+	secs := splitVaultDatedSections(content, 90, time.Now().UTC())
+	if len(secs) != 3 {
+		t.Fatalf("expected 3 dated sections, got %d: %+v", len(secs), secs)
+	}
+	if !secs[0].OldEnough || !secs[1].OldEnough || secs[2].OldEnough {
+		t.Fatalf("unexpected old_enough flags: %+v", secs)
+	}
+	if strings.Contains(content[secs[0].Start:secs[0].End], "部署约定") {
+		t.Fatal("section bounds must stop before undated heading")
+	}
+
+	// 2. 预览：hash + 默认建议
+	preview, err := st.PreviewMemoryArchive("archive-note", 90)
+	if err != nil || len(preview.Sections) != 3 || preview.ContentHash == "" {
+		t.Fatalf("PreviewMemoryArchive unexpected: %+v err=%v", preview, err)
+	}
+	if preview.Sections[0].Index != 0 || preview.Sections[2].Index != 2 {
+		t.Fatalf("preview indexes unexpected: %+v", preview.Sections)
+	}
+
+	// 3. 锁定条目拒绝归档
+	if _, err := st.db.Exec(`UPDATE vault_memories SET locked = 1 WHERE id = ?`, mem.ID); err != nil {
+		t.Fatalf("lock memory failed: %v", err)
+	}
+	if _, err := st.ArchiveMemorySections("archive-note", 90, []int{0, 1}, preview.ContentHash, "web_user", "admin"); err == nil {
+		t.Fatal("locked memory must refuse archive")
+	}
+	if _, err := st.db.Exec(`UPDATE vault_memories SET locked = 0 WHERE id = ?`, mem.ID); err != nil {
+		t.Fatalf("unlock memory failed: %v", err)
+	}
+
+	// 4. 内容漂移拒绝
+	if _, err := st.ArchiveMemorySections("archive-note", 90, []int{0, 1}, "deadbeef", "web_user", "admin"); err == nil {
+		t.Fatal("stale content hash must be rejected")
+	}
+
+	// 5. 归档往返：两个超期段落移出，近期段与无日期段保留
+	archive, err := st.ArchiveMemorySections("archive-note", 90, []int{0, 1}, preview.ContentHash, "web_user", "admin")
+	if err != nil || archive.SectionCount != 2 {
+		t.Fatalf("ArchiveMemorySections failed: %+v err=%v", archive, err)
+	}
+	got, err := st.GetMemoryBySlugOrID("archive-note")
+	if err != nil {
+		t.Fatalf("GetMemoryBySlugOrID failed: %v", err)
+	}
+	if strings.Contains(got.Content, "结论A") || strings.Contains(got.Content, "子段C") {
+		t.Fatal("archived sections must be removed from content")
+	}
+	if !strings.Contains(got.Content, "结论D") || !strings.Contains(got.Content, "部署约定") || !strings.Contains(got.Content, "已归档 2 段历史记录") {
+		t.Fatalf("kept content must survive: %s", got.Content)
+	}
+	if len(got.Content) >= len(content) {
+		t.Fatalf("content must shrink: %d -> %d", len(content), len(got.Content))
+	}
+
+	// 6. 归档记录可查，原文保留
+	archives, err := st.ListMemoryArchives("archive-note")
+	if err != nil || len(archives) != 1 || archives[0].SectionCount != 2 {
+		t.Fatalf("ListMemoryArchives unexpected: %+v err=%v", archives, err)
+	}
+	full, err := st.GetMemoryArchive("archive-note", archives[0].ID)
+	if err != nil || !strings.Contains(full.Content, "结论A") || !strings.Contains(full.Content, "子段C") {
+		t.Fatalf("GetMemoryArchive content unexpected: %+v err=%v", full, err)
+	}
+
+	// 7. revisions 快照可回滚还原被归档段落
+	revs, err := st.ListMemoryRevisions(mem.ID, 5)
+	if err != nil || len(revs) == 0 {
+		t.Fatalf("ListMemoryRevisions unexpected: %+v err=%v", revs, err)
+	}
+	if _, _, err := st.RollbackMemoryRevision(mem.ID, revs[0].ID, "admin"); err != nil {
+		t.Fatalf("RollbackMemoryRevision failed: %v", err)
+	}
+	got, err = st.GetMemoryBySlugOrID("archive-note")
+	if err != nil || !strings.Contains(got.Content, "结论A") {
+		t.Fatalf("rollback must restore archived sections: %v", err)
+	}
+
+	// 8. 重新归档后体检不再报 append_bloat（模拟超过 12KB 的膨胀正文）
+	big := content + strings.Repeat("\n- 追加流水行内容用于触发体积阈值测试数据 1234567890abcdefghij", 400)
+	if _, err := st.UpdateMemoryWithActor(mem.ID, VaultMemory{Slug: "archive-note", Title: "归档样例", Category: "note", Content: big, UpdatedByType: "web_user"}, "web_user", "admin", "web.update"); err != nil {
+		t.Fatalf("inflate content failed: %v", err)
+	}
+	rep, err := st.RunMemoryAudit(60)
+	if err != nil {
+		t.Fatalf("RunMemoryAudit failed: %v", err)
+	}
+	bloatFound := false
+	for _, f := range rep.Findings {
+		if f.Check == "append_bloat" && f.Slug == "archive-note" {
+			bloatFound = true
+		}
+	}
+	if !bloatFound {
+		t.Fatal("expected append_bloat before archive")
+	}
+	preview2, err := st.PreviewMemoryArchive(mem.ID, 90)
+	if err != nil {
+		t.Fatalf("PreviewMemoryArchive failed: %v", err)
+	}
+	all := make([]int, 0, len(preview2.Sections))
+	for _, s := range preview2.Sections {
+		all = append(all, s.Index)
+	}
+	if _, err := st.ArchiveMemorySections(mem.ID, 90, all, preview2.ContentHash, "web_user", "admin"); err != nil {
+		t.Fatalf("re-archive failed: %v", err)
+	}
+	rep, err = st.RunMemoryAudit(60)
+	if err != nil {
+		t.Fatalf("RunMemoryAudit failed: %v", err)
+	}
+	for _, f := range rep.Findings {
+		if f.Check == "append_bloat" && f.Slug == "archive-note" {
+			t.Fatalf("append_bloat should clear after archive, msg=%s", f.Message)
+		}
+	}
+
+	// 9. API 鉴权：未登录 401、viewer 403、admin 200
+	noSessRec := httptest.NewRecorder()
+	mux.ServeHTTP(noSessRec, httptest.NewRequest(http.MethodGet, "/api/vault/memories/"+mem.ID+"/archive/preview", nil))
+	if noSessRec.Code != http.StatusUnauthorized {
+		t.Fatalf("preview without session expected 401, got %d", noSessRec.Code)
+	}
+	adminSess := newTestSession("admin")
+	viewerSess := newTestSession("viewer")
+	denyRec := httptest.NewRecorder()
+	mux.ServeHTTP(denyRec, secureReq(viewerSess, http.MethodPost, "/api/vault/memories/"+mem.ID+"/archive", `{"days":90,"sections":[0],"content_hash":"x"}`, true))
+	if denyRec.Code != http.StatusForbidden {
+		t.Fatalf("viewer archive expected 403, got %d", denyRec.Code)
+	}
+	okRec := httptest.NewRecorder()
+	mux.ServeHTTP(okRec, secureReq(adminSess, http.MethodGet, "/api/vault/memories/"+mem.ID+"/archive/preview", "", false))
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("admin preview expected 200, got %d %s", okRec.Code, okRec.Body.String())
+	}
+	listRec := httptest.NewRecorder()
+	mux.ServeHTTP(listRec, secureReq(adminSess, http.MethodGet, "/api/vault/memories/"+mem.ID+"/archives", "", false))
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), "section_count") {
+		t.Fatalf("admin archives list expected 200 with fields, got %d %s", listRec.Code, listRec.Body.String())
+	}
+}

@@ -526,11 +526,12 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "get_memory",
-				Description: "按标识（slug）或 ID 读取单条共享记忆的完整 Markdown 正文、修改来源、锁定状态与未解决存疑标记。",
+				Description: "按标识（slug）或 ID 读取单条共享记忆的完整 Markdown 正文、修改来源、锁定状态与未解决存疑标记；include_archive=true 时附带历史归档段落。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
-						"slug": map[string]interface{}{"type": "string", "description": "记忆唯一标识 slug 或 ID"},
+						"slug":            map[string]interface{}{"type": "string", "description": "记忆唯一标识 slug 或 ID"},
+						"include_archive": map[string]interface{}{"type": "boolean", "description": "为 true 时附带该记忆的历史归档段落（默认 false）"},
 					},
 					"required": []string{"slug"},
 				},
@@ -893,7 +894,8 @@ func execMCPGetMemory(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
 	}
 	var args struct {
-		Slug string `json:"slug"`
+		Slug           string `json:"slug"`
+		IncludeArchive bool   `json:"include_archive"`
 	}
 	_ = json.Unmarshal(raw, &args)
 	if strings.TrimSpace(args.Slug) == "" {
@@ -911,7 +913,14 @@ func execMCPGetMemory(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 
 	type memoryGetPayload struct {
 		*VaultMemory
-		GovernanceNotice string `json:"governance_notice,omitempty"`
+		GovernanceNotice string               `json:"governance_notice,omitempty"`
+		Archives         []VaultMemoryArchive `json:"archives,omitempty"`
+	}
+	var archives []VaultMemoryArchive
+	if args.IncludeArchive {
+		if list, aerr := vaultStore.ListMemoryArchives(m.ID); aerr == nil {
+			archives = list
+		}
 	}
 	notice := ""
 	switch {
@@ -926,7 +935,7 @@ func execMCPGetMemory(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 		}
 		notice = fmt.Sprintf("提示：该记忆最近由 Agent (%s) 写入，涉及源码/端口/配置等事实请以当前真实环境为准；如有误可修正或调用 flag_memory。", who)
 	}
-	return mcpToolJSON(memoryGetPayload{VaultMemory: m, GovernanceNotice: notice}, false)
+	return mcpToolJSON(memoryGetPayload{VaultMemory: m, GovernanceNotice: notice, Archives: archives}, false)
 }
 
 func execMCPFlagMemory(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {

@@ -62,6 +62,7 @@ const (
 var (
 	vaultErrNotFound      = errors.New("记录不存在")
 	vaultErrConflict      = errors.New("标识已存在")
+	vaultErrContentDrift  = errors.New("内容已发生变化")
 	vaultErrInvalidArg    = errors.New("参数无效")
 	vaultErrLocked        = errors.New("该记忆已锁定")
 	vaultErrTokenAuth     = errors.New("令牌无效或已过期")
@@ -543,6 +544,21 @@ func (s *VaultStore) migrate() error {
 			value TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		);`,
+		// 记忆历史段落归档（append-only；删除记忆时随 FK 级联清理）
+		`CREATE TABLE IF NOT EXISTS vault_memory_archives (
+			id TEXT PRIMARY KEY,
+			memory_id TEXT NOT NULL,
+			slug TEXT NOT NULL,
+			title TEXT NOT NULL DEFAULT '',
+			content TEXT NOT NULL,
+			section_count INTEGER NOT NULL DEFAULT 0,
+			char_count INTEGER NOT NULL DEFAULT 0,
+			actor_type TEXT NOT NULL DEFAULT '',
+			actor_name TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			FOREIGN KEY(memory_id) REFERENCES vault_memories(id) ON DELETE CASCADE
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_mem_archives_mid ON vault_memory_archives(memory_id, created_at DESC);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {

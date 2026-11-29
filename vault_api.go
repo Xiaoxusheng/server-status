@@ -53,6 +53,12 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/vault/memories/{id}/revisions", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListMemoryRevisionsHandler))))
 	mux.HandleFunc("POST /api/vault/memories/{id}/revisions/{rev_id}/rollback", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultRollbackMemoryRevisionHandler))))
 
+	// 记忆历史段落归档（体检抽屉一键移出旧日期段，主表只留结论；归档 append-only 可查）
+	mux.HandleFunc("GET /api/vault/memories/{id}/archive/preview", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultArchivePreviewHandler))))
+	mux.HandleFunc("POST /api/vault/memories/{id}/archive", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultArchiveMemoryHandler))))
+	mux.HandleFunc("GET /api/vault/memories/{id}/archives", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListMemoryArchivesHandler))))
+	mux.HandleFunc("GET /api/vault/memories/{id}/archives/{aid}", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultGetMemoryArchiveHandler))))
+
 	// Agent 记忆变更每日 Diff 日报
 	mux.HandleFunc("GET /api/vault/digest/preview", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultDigestPreviewHandler))))
 	mux.HandleFunc("PUT /api/vault/digest/config", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDigestConfigHandler))))
@@ -131,6 +137,8 @@ func vaultWriteStoreError(w http.ResponseWriter, err error) {
 	case errors.Is(err, vaultErrNotFound):
 		writeJSONError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, vaultErrConflict):
+		writeJSONError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, vaultErrContentDrift):
 		writeJSONError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, vaultErrLocked):
 		writeJSONError(w, http.StatusLocked, err.Error())
