@@ -1527,6 +1527,14 @@ function App() {
     savingConfig: false,
     sending: false
   });
+  const [bootstrapDrawer, setBootstrapDrawer] = useState({
+    open: false,
+    loading: false,
+    project: '',
+    scene: 'backend_go',
+    includeFull: true,
+    data: null
+  });
   const [handoffDetail, setHandoffDetail] = useState(null);
   const [handoffModal, setHandoffModal] = useState(null);
   const [handoffForm] = Form.useForm();
@@ -2448,6 +2456,43 @@ function App() {
       }));
       message.error(e.message);
     }
+  };
+  const loadBootstrapPreview = async (project, scene, includeFull) => {
+    const seq = listSeqRef.current.bootstrap = (listSeqRef.current.bootstrap || 0) + 1;
+    setBootstrapDrawer(prev => ({
+      ...prev,
+      open: true,
+      loading: true,
+      project,
+      scene,
+      includeFull
+    }));
+    try {
+      const qs = new URLSearchParams();
+      if ((project || '').trim()) qs.set('project', project.trim());
+      if (scene) qs.set('scene', scene);
+      qs.set('include_full', includeFull ? '1' : '0');
+      const data = await api('/api/vault/bootstrap/preview?' + qs.toString());
+      if (listSeqRef.current.bootstrap !== seq) return;
+      setBootstrapDrawer(prev => ({
+        ...prev,
+        open: true,
+        loading: false,
+        data
+      }));
+    } catch (e) {
+      if (listSeqRef.current.bootstrap !== seq) return;
+      setBootstrapDrawer(prev => ({
+        ...prev,
+        loading: false
+      }));
+      message.error(e.message);
+    }
+  };
+  const openBootstrapDrawer = (projectInit, sceneInit) => {
+    const proj = projectInit !== undefined ? projectInit : bootstrapDrawer.project || handoffs[0] && handoffs[0].project || '';
+    const sc = sceneInit !== undefined ? sceneInit : bootstrapDrawer.scene || 'backend_go';
+    loadBootstrapPreview(proj, sc, bootstrapDrawer.includeFull);
   };
   const openDigestDrawer = async hours => {
     const h = hours || digestDrawer.hours || 24;
@@ -4210,6 +4255,11 @@ function App() {
         size: 6,
         wrap: true
       }, React.createElement(Button, {
+        icon: React.createElement(UIIcon, {
+          name: "RocketOutlined"
+        }),
+        onClick: () => openBootstrapDrawer()
+      }, "\u5F00\u5DE5\u9884\u89C8"), React.createElement(Button, {
         icon: React.createElement(UIIcon, {
           name: "SafetyCertificateOutlined"
         }),
@@ -6390,7 +6440,485 @@ function App() {
     orientation: "left"
   }, "\u8865\u5145\u4EA4\u63A5\u5907\u6CE8"), React.createElement(SafeMarkdownView, {
     content: handoffDetail.notes
-  })))), React.createElement(Drawer, {
+  })), React.createElement(Divider, {
+    orientation: "left"
+  }, "\u6700\u8FD1\u4EA4\u63A5\u65F6\u95F4\u7EBF\uFF08", (handoffDetail.recent_timeline || []).length, "\uFF09"), (handoffDetail.recent_timeline || []).length === 0 ? React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: 'var(--color-text-tertiary)',
+      padding: '4px 0 8px'
+    }
+  }, "\u6682\u65E0\u5386\u53F2\u65F6\u95F4\u7EBF\uFF1B\u4E0B\u6B21\u66F4\u65B0\u63A5\u529B\u68D2\u65F6\u4F1A\u81EA\u52A8\u7559\u5B58\u6700\u8FD1 5 \u6B21\u63A8\u8FDB\u7B80\u53F2\uFF0C\u9632\u6B62\u8986\u76D6\u5199\u4E22\u6389\u5173\u952E\u51B3\u7B56\u3002") : React.createElement("div", {
+    style: {
+      borderLeft: '2px solid var(--color-border)',
+      marginLeft: 6,
+      paddingLeft: 14,
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 10
+    }
+  }, (handoffDetail.recent_timeline || []).map((ev, idx) => React.createElement("div", {
+    key: idx,
+    style: {
+      position: 'relative',
+      background: 'var(--color-bg-subtle)',
+      border: '1px solid var(--color-border)',
+      borderRadius: 6,
+      padding: '8px 10px'
+    }
+  }, React.createElement("span", {
+    style: {
+      position: 'absolute',
+      left: -21,
+      top: 12,
+      width: 10,
+      height: 10,
+      borderRadius: '50%',
+      background: 'var(--color-primary)',
+      border: '2px solid var(--color-bg-container)'
+    }
+  }), React.createElement("div", {
+    style: {
+      display: 'flex',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      gap: 6,
+      flexWrap: 'wrap',
+      marginBottom: 4
+    }
+  }, React.createElement(Space, {
+    size: 4,
+    wrap: true
+  }, React.createElement(Tag, {
+    color: handoffStatusMeta(ev.status).color,
+    style: {
+      marginRight: 0
+    }
+  }, handoffStatusMeta(ev.status).label), ev.agent && React.createElement(Tag, {
+    style: {
+      marginRight: 0
+    }
+  }, ev.agent), ev.branch && React.createElement("span", {
+    className: "code-pill"
+  }, ev.branch)), React.createElement("span", {
+    style: {
+      fontSize: 11,
+      color: 'var(--color-text-tertiary)'
+    }
+  }, fmtTime(ev.at))), React.createElement("div", {
+    style: {
+      fontSize: 13,
+      color: 'var(--color-text-primary)',
+      lineHeight: 1.5
+    }
+  }, ev.summary || '（无摘要）')))), React.createElement("div", {
+    style: {
+      marginTop: 14,
+      display: 'flex',
+      justifyContent: 'flex-end'
+    }
+  }, React.createElement(Button, {
+    size: "small",
+    icon: React.createElement(UIIcon, {
+      name: "RocketOutlined"
+    }),
+    onClick: () => openBootstrapDrawer(handoffDetail.project, 'backend_go')
+  }, "\u9884\u89C8\u8BE5\u9879\u76EE\u7684\u4E00\u952E\u5F00\u5DE5\u4E0A\u4E0B\u6587")))), React.createElement(Drawer, {
+    title: React.createElement(Space, {
+      size: 8
+    }, React.createElement(UIIcon, {
+      name: "RocketOutlined"
+    }), React.createElement("span", null, "AI \u4E00\u952E\u5F00\u5DE5\u4E0A\u4E0B\u6587\u9884\u89C8\uFF08session_bootstrap\uFF09")),
+    open: bootstrapDrawer.open,
+    onClose: () => setBootstrapDrawer(prev => ({
+      ...prev,
+      open: false
+    })),
+    width: isMobile ? '100vw' : 780,
+    extra: React.createElement(Button, {
+      size: "small",
+      icon: React.createElement(UIIcon, {
+        name: "CopyOutlined"
+      }),
+      onClick: () => {
+        const cmd = `请先调用 home-vault 的 session_bootstrap(project=${JSON.stringify(bootstrapDrawer.project || '')}, scene=${JSON.stringify(bootstrapDrawer.scene || '')}) 恢复上下文再开工`;
+        copyText(cmd, '开工口令');
+      }
+    }, "\u590D\u5236\u5F00\u5DE5\u53E3\u4EE4")
+  }, React.createElement("div", {
+    style: {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 12
+    }
+  }, React.createElement("div", {
+    style: {
+      display: 'flex',
+      gap: 8,
+      flexWrap: 'wrap',
+      alignItems: 'center'
+    }
+  }, React.createElement(Input, {
+    style: {
+      width: isMobile ? '100%' : 210
+    },
+    placeholder: "\u9879\u76EE\u540D\uFF08\u5982 server-status\uFF09",
+    value: bootstrapDrawer.project,
+    onChange: e => setBootstrapDrawer(prev => ({
+      ...prev,
+      project: e.target.value
+    })),
+    onPressEnter: () => loadBootstrapPreview(bootstrapDrawer.project, bootstrapDrawer.scene, bootstrapDrawer.includeFull),
+    allowClear: true
+  }), React.createElement(Segmented, {
+    size: "small",
+    value: bootstrapDrawer.scene,
+    options: [{
+      value: '',
+      label: '通用'
+    }, {
+      value: 'backend_go',
+      label: 'Go 后端'
+    }, {
+      value: 'frontend',
+      label: '前端 UI'
+    }, {
+      value: 'testing',
+      label: '测试'
+    }, {
+      value: 'ops',
+      label: '运维'
+    }, {
+      value: 'fullstack',
+      label: '全栈'
+    }],
+    onChange: sc => loadBootstrapPreview(bootstrapDrawer.project, sc, bootstrapDrawer.includeFull)
+  }), React.createElement(Space, {
+    size: 6
+  }, React.createElement(Switch, {
+    size: "small",
+    checked: bootstrapDrawer.includeFull,
+    onChange: v => loadBootstrapPreview(bootstrapDrawer.project, bootstrapDrawer.scene, v)
+  }), React.createElement("span", {
+    style: {
+      fontSize: 12,
+      color: 'var(--color-text-secondary)'
+    }
+  }, bootstrapDrawer.includeFull ? '展开全文' : '仅大纲')), React.createElement(Button, {
+    size: "small",
+    type: "primary",
+    loading: bootstrapDrawer.loading,
+    onClick: () => loadBootstrapPreview(bootstrapDrawer.project, bootstrapDrawer.scene, bootstrapDrawer.includeFull)
+  }, "\u5237\u65B0\u9884\u89C8")), handoffs.length > 0 && React.createElement(Space, {
+    size: 4,
+    wrap: true
+  }, React.createElement("span", {
+    style: {
+      fontSize: 12,
+      color: 'var(--color-text-tertiary)'
+    }
+  }, "\u5FEB\u901F\u9009\u9879\u76EE\uFF1A"), handoffs.slice(0, 6).map(h => React.createElement(Tag, {
+    key: h.id,
+    color: bootstrapDrawer.project === h.project ? 'blue' : undefined,
+    style: {
+      cursor: 'pointer'
+    },
+    onClick: () => loadBootstrapPreview(h.project, bootstrapDrawer.scene, bootstrapDrawer.includeFull)
+  }, h.project))), bootstrapDrawer.loading ? React.createElement("div", {
+    style: {
+      textAlign: 'center',
+      padding: 36
+    }
+  }, React.createElement(Spin, null)) : bootstrapDrawer.data && (() => {
+    const bd = bootstrapDrawer.data;
+    const stds = Array.isArray(bd.standards) ? bd.standards : [];
+    const otherPinned = Array.isArray(bd.other_pinned) ? bd.other_pinned : [];
+    const projMems = Array.isArray(bd.project_memories) ? bd.project_memories : [];
+    const totalChars = Number(bd.total_chars) || 0;
+    const estTokens = Math.max(1, Math.round(totalChars * 0.7));
+    return React.createElement(React.Fragment, null, React.createElement("div", {
+      style: {
+        display: 'grid',
+        gridTemplateColumns: isMobile ? '1fr 1fr' : 'repeat(4, 1fr)',
+        gap: 8
+      }
+    }, React.createElement("div", {
+      style: {
+        background: 'var(--color-bg-subtle)',
+        border: '1px solid var(--color-border)',
+        borderRadius: 6,
+        padding: '8px 10px'
+      }
+    }, React.createElement("div", {
+      style: {
+        fontSize: 11,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, "\u9879\u76EE\u63A5\u529B\u68D2"), React.createElement("div", {
+      style: {
+        fontSize: 15,
+        fontWeight: 600,
+        marginTop: 2
+      }
+    }, bd.handoff ? handoffStatusMeta(bd.handoff.status).label : (bd.active_handoffs || []).length > 0 ? `${bd.active_handoffs.length} 条活跃` : '未命中')), React.createElement("div", {
+      style: {
+        background: 'var(--color-bg-subtle)',
+        border: '1px solid var(--color-border)',
+        borderRadius: 6,
+        padding: '8px 10px'
+      }
+    }, React.createElement("div", {
+      style: {
+        fontSize: 11,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, "\u81EA\u52A8\u6253\u5305\u89C4\u8303"), React.createElement("div", {
+      style: {
+        fontSize: 15,
+        fontWeight: 600,
+        marginTop: 2
+      }
+    }, stds.length, " \u6761\uFF08\u4E0A\u9650 3\uFF09")), React.createElement("div", {
+      style: {
+        background: 'var(--color-bg-subtle)',
+        border: '1px solid var(--color-border)',
+        borderRadius: 6,
+        padding: '8px 10px'
+      }
+    }, React.createElement("div", {
+      style: {
+        fontSize: 11,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, "\u9879\u76EE\u76F8\u5173\u8BB0\u5FC6"), React.createElement("div", {
+      style: {
+        fontSize: 15,
+        fontWeight: 600,
+        marginTop: 2
+      }
+    }, projMems.length, " \u6761")), React.createElement("div", {
+      style: {
+        background: 'var(--color-bg-subtle)',
+        border: '1px solid var(--color-border)',
+        borderRadius: 6,
+        padding: '8px 10px'
+      }
+    }, React.createElement("div", {
+      style: {
+        fontSize: 11,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, "\u9884\u4F30\u4E0A\u4E0B\u6587\u4F53\u91CF"), React.createElement("div", {
+      style: {
+        fontSize: 15,
+        fontWeight: 600,
+        marginTop: 2
+      }
+    }, totalChars, " \u5B57 / ~", estTokens, " tok"))), React.createElement("div", null, React.createElement(Divider, {
+      orientation: "left",
+      style: {
+        margin: '8px 0'
+      }
+    }, "\u2460 \u9879\u76EE\u63A5\u529B\u68D2\uFF08\u9632\u524D\u540E\u5931\u5FC6\uFF09"), bd.handoff ? React.createElement("div", {
+      style: {
+        background: 'var(--color-bg-subtle)',
+        border: '1px solid var(--color-border)',
+        borderRadius: 6,
+        padding: '10px 12px'
+      }
+    }, React.createElement("div", {
+      style: {
+        display: 'flex',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        flexWrap: 'wrap',
+        gap: 6
+      }
+    }, React.createElement(Space, {
+      size: 6,
+      wrap: true
+    }, React.createElement("span", {
+      className: "code-pill"
+    }, bd.handoff.project), React.createElement("strong", null, bd.handoff.title), React.createElement(Tag, {
+      color: handoffStatusMeta(bd.handoff.status).color
+    }, handoffStatusMeta(bd.handoff.status).label), bd.handoff.status === 'done' && React.createElement(Tag, {
+      color: "blue"
+    }, "\u5DF2\u6536\u5C3E\u4ECD\u5E26\u56DE\u9632\u65AD\u5C42")), React.createElement(Button, {
+      size: "small",
+      type: "link",
+      onClick: () => {
+        setBootstrapDrawer(p => ({
+          ...p,
+          open: false
+        }));
+        setHandoffDetail(bd.handoff);
+      }
+    }, "\u67E5\u770B\u8BE6\u60C5")), bd.handoff.summary && React.createElement("div", {
+      style: {
+        fontSize: 13,
+        marginTop: 6
+      }
+    }, bd.handoff.summary), React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: 'var(--color-text-tertiary)',
+        marginTop: 6
+      }
+    }, "\u5386\u53F2\u65F6\u95F4\u7EBF\uFF1A", (bd.handoff.recent_timeline || []).length, " \u6761 \xB7 \u66F4\u65B0\u4E8E ", fmtTime(bd.handoff.updated_at))) : React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, bootstrapDrawer.project ? `未找到项目 ${bootstrapDrawer.project} 的接力棒` : '未指定项目名（将回落返回最多 3 条活跃接力棒）')), React.createElement("div", null, React.createElement(Divider, {
+      orientation: "left",
+      style: {
+        margin: '8px 0'
+      }
+    }, "\u2461 \u81EA\u52A8\u5582\u7ED9 AI \u7684\u89C4\u8303\uFF08\u603B\u7EB2 + \u573A\u666F\u5339\u914D\uFF09"), stds.length === 0 ? React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, "\u6682\u65E0\u7F6E\u9876\u89C4\u8303\u8BB0\u5FC6") : React.createElement("div", {
+      style: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 8
+      }
+    }, stds.map(st => React.createElement("div", {
+      key: st.slug,
+      style: {
+        background: 'var(--color-bg-subtle)',
+        border: '1px solid var(--color-border)',
+        borderRadius: 6,
+        padding: '8px 12px'
+      }
+    }, React.createElement("div", {
+      style: {
+        display: 'flex',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        gap: 6,
+        flexWrap: 'wrap'
+      }
+    }, React.createElement(Space, {
+      size: 6,
+      wrap: true
+    }, React.createElement("span", {
+      className: "code-pill"
+    }, st.slug), React.createElement("strong", null, st.title), st.locked && React.createElement(Tag, {
+      color: "red"
+    }, "\u5DF2\u9501\u5B9A"), st.ttl_expired && React.createElement(Tag, {
+      color: "orange"
+    }, "\u5DF2\u8FC7\u4FDD\u8D28\u671F"), React.createElement(Tag, null, st.chars, " \u5B57")), React.createElement(Button, {
+      size: "small",
+      type: "link",
+      onClick: () => {
+        setBootstrapDrawer(p => ({
+          ...p,
+          open: false
+        }));
+        openMemoryDetail({
+          id: st.id,
+          slug: st.slug,
+          title: st.title
+        });
+      }
+    }, "\u6253\u5F00\u5168\u6587")), st.summary && React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: 'var(--color-text-secondary)',
+        marginTop: 4
+      }
+    }, st.summary), !bootstrapDrawer.includeFull && Array.isArray(st.sections) && st.sections.length > 0 && React.createElement("div", {
+      style: {
+        marginTop: 6,
+        display: 'flex',
+        gap: 4,
+        flexWrap: 'wrap'
+      }
+    }, st.sections.map((sec, i) => React.createElement(Tag, {
+      key: i,
+      color: "geekblue"
+    }, "\xA7 ", sec.heading, " (", sec.chars, "\u5B57)")))))), otherPinned.length > 0 && React.createElement("div", {
+      style: {
+        marginTop: 8,
+        fontSize: 12,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, React.createElement("span", null, "\u5176\u4ED6\u672A\u5C55\u5F00\u7684\u7F6E\u9876\u6761\u76EE\uFF08\u4EC5\u7ED9 AI \u6807\u9898\u7D22\u5F15\uFF09\uFF1A"), React.createElement(Space, {
+      size: 4,
+      wrap: true,
+      style: {
+        marginTop: 4
+      }
+    }, otherPinned.map(p => React.createElement(Tag, {
+      key: p.slug,
+      style: {
+        cursor: 'pointer'
+      },
+      onClick: () => {
+        setBootstrapDrawer(prev => ({
+          ...prev,
+          open: false
+        }));
+        openMemoryDetail({
+          id: p.id,
+          slug: p.slug,
+          title: p.title
+        });
+      }
+    }, p.slug))))), React.createElement("div", null, React.createElement(Divider, {
+      orientation: "left",
+      style: {
+        margin: '8px 0'
+      }
+    }, "\u2462 \u81EA\u52A8\u53EC\u56DE\u7684\u9879\u76EE\u76F8\u5173\u8BB0\u5FC6\uFF08", projMems.length, "\uFF09"), projMems.length === 0 ? React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, "\u6682\u65E0\u5339\u914D\u8BE5\u9879\u76EE\u7684\u5176\u4ED6\u8BB0\u5FC6") : React.createElement("div", {
+      style: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 6
+      }
+    }, projMems.map(hit => React.createElement("div", {
+      key: hit.id,
+      style: {
+        background: 'var(--color-bg-subtle)',
+        border: '1px solid var(--color-border)',
+        borderRadius: 6,
+        padding: '8px 10px',
+        cursor: 'pointer'
+      },
+      onClick: () => {
+        setBootstrapDrawer(prev => ({
+          ...prev,
+          open: false
+        }));
+        openMemoryDetail({
+          id: hit.id,
+          slug: hit.key,
+          title: hit.title
+        });
+      }
+    }, React.createElement(Space, {
+      size: 6,
+      wrap: true
+    }, React.createElement("span", {
+      className: "code-pill"
+    }, hit.key), React.createElement("strong", null, hit.title), hit.section && React.createElement(Tag, {
+      color: "geekblue"
+    }, "\xA7 ", hit.section)), (hit.snippet || hit.summary) && React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: 'var(--color-text-secondary)',
+        marginTop: 4
+      }
+    }, hit.snippet ? renderSnippetHighlight(hit.snippet) : hit.summary))))));
+  })())), React.createElement(Drawer, {
     title: handoffModal?.mode === 'edit' ? '编辑任务接力棒' : '新建任务接力棒',
     open: !!handoffModal,
     onClose: () => setHandoffModal(null),

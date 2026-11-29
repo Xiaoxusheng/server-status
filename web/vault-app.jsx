@@ -621,6 +621,10 @@
                 emailConfigured: false, enabled: true, hour: 9, forceSend: false,
                 savingConfig: false, sending: false
             });
+            const [bootstrapDrawer, setBootstrapDrawer] = useState({
+                open: false, loading: false, project: '', scene: 'backend_go',
+                includeFull: true, data: null
+            });
 
             const [handoffDetail, setHandoffDetail] = useState(null);
             const [handoffModal, setHandoffModal] = useState(null);
@@ -1428,6 +1432,30 @@
                     setArchiveDrawer(prev => ({ ...prev, viewing: null }));
                     message.error(e.message);
                 }
+            };
+
+            const loadBootstrapPreview = async (project, scene, includeFull) => {
+                const seq = listSeqRef.current.bootstrap = (listSeqRef.current.bootstrap || 0) + 1;
+                setBootstrapDrawer(prev => ({ ...prev, open: true, loading: true, project, scene, includeFull }));
+                try {
+                    const qs = new URLSearchParams();
+                    if ((project || '').trim()) qs.set('project', project.trim());
+                    if (scene) qs.set('scene', scene);
+                    qs.set('include_full', includeFull ? '1' : '0');
+                    const data = await api('/api/vault/bootstrap/preview?' + qs.toString());
+                    if (listSeqRef.current.bootstrap !== seq) return;
+                    setBootstrapDrawer(prev => ({ ...prev, open: true, loading: false, data }));
+                } catch (e) {
+                    if (listSeqRef.current.bootstrap !== seq) return;
+                    setBootstrapDrawer(prev => ({ ...prev, loading: false }));
+                    message.error(e.message);
+                }
+            };
+
+            const openBootstrapDrawer = (projectInit, sceneInit) => {
+                const proj = projectInit !== undefined ? projectInit : (bootstrapDrawer.project || (handoffs[0] && handoffs[0].project) || '');
+                const sc = sceneInit !== undefined ? sceneInit : (bootstrapDrawer.scene || 'backend_go');
+                loadBootstrapPreview(proj, sc, bootstrapDrawer.includeFull);
             };
 
             const openDigestDrawer = async (hours) => {
@@ -2736,6 +2764,9 @@
                                                                 />
                                                             </div>
                                                             <Space size={6} wrap>
+                                                                <Button icon={<UIIcon name="RocketOutlined" />} onClick={() => openBootstrapDrawer()}>
+                                                                    开工预览
+                                                                </Button>
                                                                 <Button icon={<UIIcon name="SafetyCertificateOutlined" />} onClick={() => openAuditDrawer(60)}>
                                                                     记忆体检
                                                                 </Button>
@@ -4124,8 +4155,261 @@
                                         <SafeMarkdownView content={handoffDetail.notes} />
                                     </React.Fragment>
                                 )}
+
+                                <Divider orientation="left">
+                                    最近交接时间线（{(handoffDetail.recent_timeline || []).length}）
+                                </Divider>
+                                {(handoffDetail.recent_timeline || []).length === 0 ? (
+                                    <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', padding: '4px 0 8px' }}>
+                                        暂无历史时间线；下次更新接力棒时会自动留存最近 5 次推进简史，防止覆盖写丢掉关键决策。
+                                    </div>
+                                ) : (
+                                    <div style={{ borderLeft: '2px solid var(--color-border)', marginLeft: 6, paddingLeft: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                                        {(handoffDetail.recent_timeline || []).map((ev, idx) => (
+                                            <div key={idx} style={{ position: 'relative', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                                <span style={{ position: 'absolute', left: -21, top: 12, width: 10, height: 10, borderRadius: '50%', background: 'var(--color-primary)', border: '2px solid var(--color-bg-container)' }} />
+                                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 4 }}>
+                                                    <Space size={4} wrap>
+                                                        <Tag color={handoffStatusMeta(ev.status).color} style={{ marginRight: 0 }}>{handoffStatusMeta(ev.status).label}</Tag>
+                                                        {ev.agent && <Tag style={{ marginRight: 0 }}>{ev.agent}</Tag>}
+                                                        {ev.branch && <span className="code-pill">{ev.branch}</span>}
+                                                    </Space>
+                                                    <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>{fmtTime(ev.at)}</span>
+                                                </div>
+                                                <div style={{ fontSize: 13, color: 'var(--color-text-primary)', lineHeight: 1.5 }}>{ev.summary || '（无摘要）'}</div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+
+                                <div style={{ marginTop: 14, display: 'flex', justifyContent: 'flex-end' }}>
+                                    <Button size="small" icon={<UIIcon name="RocketOutlined" />} onClick={() => openBootstrapDrawer(handoffDetail.project, 'backend_go')}>
+                                        预览该项目的一键开工上下文
+                                    </Button>
+                                </div>
                             </div>
                         )}
+                    </Drawer>
+
+                    {/* 一键开工上下文可视化预览抽屉（直观展示 session_bootstrap 会喂给 AI 的完整打包内容） */}
+                    <Drawer
+                        title={
+                            <Space size={8}>
+                                <UIIcon name="RocketOutlined" />
+                                <span>AI 一键开工上下文预览（session_bootstrap）</span>
+                            </Space>
+                        }
+                        open={bootstrapDrawer.open}
+                        onClose={() => setBootstrapDrawer(prev => ({ ...prev, open: false }))}
+                        width={isMobile ? '100vw' : 780}
+                        extra={
+                            <Button
+                                size="small"
+                                icon={<UIIcon name="CopyOutlined" />}
+                                onClick={() => {
+                                    const cmd = `请先调用 home-vault 的 session_bootstrap(project=${JSON.stringify(bootstrapDrawer.project || '')}, scene=${JSON.stringify(bootstrapDrawer.scene || '')}) 恢复上下文再开工`;
+                                    copyText(cmd, '开工口令');
+                                }}
+                            >
+                                复制开工口令
+                            </Button>
+                        }
+                    >
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                                <Input
+                                    style={{ width: isMobile ? '100%' : 210 }}
+                                    placeholder="项目名（如 server-status）"
+                                    value={bootstrapDrawer.project}
+                                    onChange={e => setBootstrapDrawer(prev => ({ ...prev, project: e.target.value }))}
+                                    onPressEnter={() => loadBootstrapPreview(bootstrapDrawer.project, bootstrapDrawer.scene, bootstrapDrawer.includeFull)}
+                                    allowClear
+                                />
+                                <Segmented
+                                    size="small"
+                                    value={bootstrapDrawer.scene}
+                                    options={[
+                                        { value: '', label: '通用' },
+                                        { value: 'backend_go', label: 'Go 后端' },
+                                        { value: 'frontend', label: '前端 UI' },
+                                        { value: 'testing', label: '测试' },
+                                        { value: 'ops', label: '运维' },
+                                        { value: 'fullstack', label: '全栈' }
+                                    ]}
+                                    onChange={sc => loadBootstrapPreview(bootstrapDrawer.project, sc, bootstrapDrawer.includeFull)}
+                                />
+                                <Space size={6}>
+                                    <Switch
+                                        size="small"
+                                        checked={bootstrapDrawer.includeFull}
+                                        onChange={v => loadBootstrapPreview(bootstrapDrawer.project, bootstrapDrawer.scene, v)}
+                                    />
+                                    <span style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>
+                                        {bootstrapDrawer.includeFull ? '展开全文' : '仅大纲'}
+                                    </span>
+                                </Space>
+                                <Button
+                                    size="small"
+                                    type="primary"
+                                    loading={bootstrapDrawer.loading}
+                                    onClick={() => loadBootstrapPreview(bootstrapDrawer.project, bootstrapDrawer.scene, bootstrapDrawer.includeFull)}
+                                >
+                                    刷新预览
+                                </Button>
+                            </div>
+
+                            {handoffs.length > 0 && (
+                                <Space size={4} wrap>
+                                    <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>快速选项目：</span>
+                                    {handoffs.slice(0, 6).map(h => (
+                                        <Tag
+                                            key={h.id}
+                                            color={bootstrapDrawer.project === h.project ? 'blue' : undefined}
+                                            style={{ cursor: 'pointer' }}
+                                            onClick={() => loadBootstrapPreview(h.project, bootstrapDrawer.scene, bootstrapDrawer.includeFull)}
+                                        >
+                                            {h.project}
+                                        </Tag>
+                                    ))}
+                                </Space>
+                            )}
+
+                            {bootstrapDrawer.loading ? (
+                                <div style={{ textAlign: 'center', padding: 36 }}><Spin /></div>
+                            ) : bootstrapDrawer.data && (() => {
+                                const bd = bootstrapDrawer.data;
+                                const stds = Array.isArray(bd.standards) ? bd.standards : [];
+                                const otherPinned = Array.isArray(bd.other_pinned) ? bd.other_pinned : [];
+                                const projMems = Array.isArray(bd.project_memories) ? bd.project_memories : [];
+                                const totalChars = Number(bd.total_chars) || 0;
+                                const estTokens = Math.max(1, Math.round(totalChars * 0.7));
+                                return (
+                                    <React.Fragment>
+                                        <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr 1fr' : 'repeat(4, 1fr)', gap: 8 }}>
+                                            <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                                <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>项目接力棒</div>
+                                                <div style={{ fontSize: 15, fontWeight: 600, marginTop: 2 }}>
+                                                    {bd.handoff ? handoffStatusMeta(bd.handoff.status).label : ((bd.active_handoffs || []).length > 0 ? `${bd.active_handoffs.length} 条活跃` : '未命中')}
+                                                </div>
+                                            </div>
+                                            <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                                <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>自动打包规范</div>
+                                                <div style={{ fontSize: 15, fontWeight: 600, marginTop: 2 }}>{stds.length} 条（上限 3）</div>
+                                            </div>
+                                            <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                                <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>项目相关记忆</div>
+                                                <div style={{ fontSize: 15, fontWeight: 600, marginTop: 2 }}>{projMems.length} 条</div>
+                                            </div>
+                                            <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                                <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>预估上下文体量</div>
+                                                <div style={{ fontSize: 15, fontWeight: 600, marginTop: 2 }}>{totalChars} 字 / ~{estTokens} tok</div>
+                                            </div>
+                                        </div>
+
+                                        <div>
+                                            <Divider orientation="left" style={{ margin: '8px 0' }}>① 项目接力棒（防前后失忆）</Divider>
+                                            {bd.handoff ? (
+                                                <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '10px 12px' }}>
+                                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                                                        <Space size={6} wrap>
+                                                            <span className="code-pill">{bd.handoff.project}</span>
+                                                            <strong>{bd.handoff.title}</strong>
+                                                            <Tag color={handoffStatusMeta(bd.handoff.status).color}>{handoffStatusMeta(bd.handoff.status).label}</Tag>
+                                                            {bd.handoff.status === 'done' && <Tag color="blue">已收尾仍带回防断层</Tag>}
+                                                        </Space>
+                                                        <Button size="small" type="link" onClick={() => { setBootstrapDrawer(p => ({ ...p, open: false })); setHandoffDetail(bd.handoff); }}>
+                                                            查看详情
+                                                        </Button>
+                                                    </div>
+                                                    {bd.handoff.summary && <div style={{ fontSize: 13, marginTop: 6 }}>{bd.handoff.summary}</div>}
+                                                    <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginTop: 6 }}>
+                                                        历史时间线：{(bd.handoff.recent_timeline || []).length} 条 · 更新于 {fmtTime(bd.handoff.updated_at)}
+                                                    </div>
+                                                </div>
+                                            ) : (
+                                                <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>
+                                                    {bootstrapDrawer.project ? `未找到项目 ${bootstrapDrawer.project} 的接力棒` : '未指定项目名（将回落返回最多 3 条活跃接力棒）'}
+                                                </div>
+                                            )}
+                                        </div>
+
+                                        <div>
+                                            <Divider orientation="left" style={{ margin: '8px 0' }}>② 自动喂给 AI 的规范（总纲 + 场景匹配）</Divider>
+                                            {stds.length === 0 ? (
+                                                <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>暂无置顶规范记忆</div>
+                                            ) : (
+                                                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                                                    {stds.map(st => (
+                                                        <div key={st.slug} style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 12px' }}>
+                                                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                                                <Space size={6} wrap>
+                                                                    <span className="code-pill">{st.slug}</span>
+                                                                    <strong>{st.title}</strong>
+                                                                    {st.locked && <Tag color="red">已锁定</Tag>}
+                                                                    {st.ttl_expired && <Tag color="orange">已过保质期</Tag>}
+                                                                    <Tag>{st.chars} 字</Tag>
+                                                                </Space>
+                                                                <Button size="small" type="link" onClick={() => { setBootstrapDrawer(p => ({ ...p, open: false })); openMemoryDetail({ id: st.id, slug: st.slug, title: st.title }); }}>
+                                                                    打开全文
+                                                                </Button>
+                                                            </div>
+                                                            {st.summary && <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 4 }}>{st.summary}</div>}
+                                                            {!bootstrapDrawer.includeFull && Array.isArray(st.sections) && st.sections.length > 0 && (
+                                                                <div style={{ marginTop: 6, display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                                                                    {st.sections.map((sec, i) => (
+                                                                        <Tag key={i} color="geekblue">§ {sec.heading} ({sec.chars}字)</Tag>
+                                                                    ))}
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
+                                            {otherPinned.length > 0 && (
+                                                <div style={{ marginTop: 8, fontSize: 12, color: 'var(--color-text-tertiary)' }}>
+                                                    <span>其他未展开的置顶条目（仅给 AI 标题索引）：</span>
+                                                    <Space size={4} wrap style={{ marginTop: 4 }}>
+                                                        {otherPinned.map(p => (
+                                                            <Tag key={p.slug} style={{ cursor: 'pointer' }} onClick={() => { setBootstrapDrawer(prev => ({ ...prev, open: false })); openMemoryDetail({ id: p.id, slug: p.slug, title: p.title }); }}>
+                                                                {p.slug}
+                                                            </Tag>
+                                                        ))}
+                                                    </Space>
+                                                </div>
+                                            )}
+                                        </div>
+
+                                        <div>
+                                            <Divider orientation="left" style={{ margin: '8px 0' }}>③ 自动召回的项目相关记忆（{projMems.length}）</Divider>
+                                            {projMems.length === 0 ? (
+                                                <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>暂无匹配该项目的其他记忆</div>
+                                            ) : (
+                                                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                                    {projMems.map(hit => (
+                                                        <div
+                                                            key={hit.id}
+                                                            style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px', cursor: 'pointer' }}
+                                                            onClick={() => { setBootstrapDrawer(prev => ({ ...prev, open: false })); openMemoryDetail({ id: hit.id, slug: hit.key, title: hit.title }); }}
+                                                        >
+                                                            <Space size={6} wrap>
+                                                                <span className="code-pill">{hit.key}</span>
+                                                                <strong>{hit.title}</strong>
+                                                                {hit.section && <Tag color="geekblue">§ {hit.section}</Tag>}
+                                                            </Space>
+                                                            {(hit.snippet || hit.summary) && (
+                                                                <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 4 }}>
+                                                                    {hit.snippet ? renderSnippetHighlight(hit.snippet) : hit.summary}
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
+                                        </div>
+                                    </React.Fragment>
+                                );
+                            })()}
+                        </div>
                     </Drawer>
 
                     {/* 任务接力棒新增/编辑抽屉 */}

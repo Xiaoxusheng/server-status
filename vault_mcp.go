@@ -934,53 +934,47 @@ func vaultMemoryMatchesScene(m VaultMemory, keywords []string) bool {
 	return false
 }
 
-func execMCPSessionBootstrap(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
-	if !tok.HasScope("memory:read") {
-		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.session_bootstrap", "memory", "", "deny", "missing_scope_memory_read", true)
-		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
-	}
-	var args struct {
-		Project              string `json:"project"`
-		Scene                string `json:"scene"`
-		IncludeFullStandards *bool  `json:"include_full_standards"`
-	}
-	if perr := parseMCPArgs(raw, &args); perr != nil {
-		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
-	}
-	project := strings.TrimSpace(args.Project)
-	scene := strings.ToLower(strings.TrimSpace(args.Scene))
-	includeFull := true
-	if args.IncludeFullStandards != nil {
-		includeFull = *args.IncludeFullStandards
-	}
+// buildSessionBootstrapData 构造一键开工上下文包（供 MCP session_bootstrap 与 Web 端开工预览共用）。
+// recordRead=false 时仅做预览，不递增记忆被读次数。
+func buildSessionBootstrapData(project, scene string, includeFull, recordRead bool, tok *VaultToken) (map[string]interface{}, int) {
+	project = strings.TrimSpace(project)
+	scene = strings.ToLower(strings.TrimSpace(scene))
 
 	resp := map[string]interface{}{
 		"project": project,
 		"scene":   scene,
 	}
+	totalChars := 0
 
 	// 1. 项目最新接力棒（不限状态：即使刚标 done/archived 也能看到收尾内容与最近 5 次时间线）
 	if project != "" {
 		if h, herr := vaultStore.GetHandoff(project); herr == nil && h != nil {
 			resp["handoff"] = h
+			totalChars += len([]rune(h.Summary)) + len([]rune(h.Notes))
 		}
 	} else if active, herr := vaultStore.ListHandoffs("active", "", 3); herr == nil && len(active) > 0 {
 		resp["active_handoffs"] = active
+		for _, h := range active {
+			totalChars += len([]rune(h.Summary))
+		}
 	}
 
 	// 2. 置顶总纲 + 按场景匹配的置顶子规范（正文最多打包 3 条，其余置顶作为轻量索引返回）
 	type bootstrapStandard struct {
+		ID         string                 `json:"id"`
 		Slug       string                 `json:"slug"`
 		Title      string                 `json:"title"`
 		Category   string                 `json:"category"`
 		Locked     bool                   `json:"locked"`
 		Summary    string                 `json:"summary,omitempty"`
 		Content    string                 `json:"content,omitempty"`
+		Chars      int                    `json:"chars"`
 		Sections   []VaultMarkdownSection `json:"sections,omitempty"`
 		TTLExpired bool                   `json:"ttl_expired,omitempty"`
 		UpdatedAt  string                 `json:"updated_at"`
 	}
 	type pinnedBrief struct {
+		ID      string `json:"id"`
 		Slug    string `json:"slug"`
 		Title   string `json:"title"`
 		Summary string `json:"summary,omitempty"`
@@ -1004,7 +998,6 @@ func execMCPSessionBootstrap(ctx context.Context, raw json.RawMessage, tok *Vaul
 		selected = append(selected, m)
 	}
 
-	// 优先纳入总纲/索引记忆（slug 含 index，或第一条 locked 的置顶记忆）
 	for _, m := range pinned {
 		sl := strings.ToLower(m.Slug)
 		if strings.Contains(sl, "index") && !strings.Contains(sl, "projects-master") {
@@ -1020,7 +1013,6 @@ func execMCPSessionBootstrap(ctx context.Context, raw json.RawMessage, tok *Vaul
 			}
 		}
 	}
-	// 按场景匹配对应置顶子规范
 	if kws := vaultBootstrapSceneKeywords[scene]; len(kws) > 0 {
 		for _, m := range pinned {
 			if vaultMemoryMatchesScene(m, kws) {
@@ -1031,12 +1023,15 @@ func execMCPSessionBootstrap(ctx context.Context, raw json.RawMessage, tok *Vaul
 
 	standards := make([]bootstrapStandard, 0, len(selected))
 	for _, m := range selected {
+		chars := len([]rune(m.Content))
 		item := bootstrapStandard{
+			ID:        m.ID,
 			Slug:      m.Slug,
 			Title:     m.Title,
 			Category:  m.Category,
 			Locked:    m.Locked,
 			Summary:   m.Summary,
+			Chars:     chars,
 			UpdatedAt: m.UpdatedAt,
 		}
 		if m.TTLDays > 0 {
@@ -1052,9 +1047,13 @@ func execMCPSessionBootstrap(ctx context.Context, raw json.RawMessage, tok *Vaul
 		}
 		if includeFull {
 			item.Content = m.Content
-			vaultStore.RecordMemoryRead(m.ID)
+			totalChars += chars
+			if recordRead {
+				vaultStore.RecordMemoryRead(m.ID)
+			}
 		} else {
 			item.Sections = parseVaultMarkdownSections(m.Content)
+			totalChars += len([]rune(m.Summary)) + len(item.Sections)*16
 		}
 		standards = append(standards, item)
 	}
@@ -1064,6 +1063,7 @@ func execMCPSessionBootstrap(ctx context.Context, raw json.RawMessage, tok *Vaul
 			continue
 		}
 		otherPinned = append(otherPinned, pinnedBrief{
+			ID:      m.ID,
 			Slug:    m.Slug,
 			Title:   m.Title,
 			Summary: m.Summary,
@@ -1076,13 +1076,25 @@ func execMCPSessionBootstrap(ctx context.Context, raw json.RawMessage, tok *Vaul
 
 	// 3. 与当前项目相关的最近记忆摘要（去重已返回的标准条目）
 	if project != "" {
-		if hits, serr := vaultStore.Search(tok, project, "memory", "", 8); serr == nil && len(hits) > 0 {
+		var hits []VaultSearchHit
+		if tok != nil {
+			hits, _ = vaultStore.Search(tok, project, "memory", "", 8)
+		} else {
+			webHits, _ := vaultStore.SearchAllForWeb(project, 12)
+			for _, h := range webHits {
+				if h.Type == "memory" {
+					hits = append(hits, h)
+				}
+			}
+		}
+		if len(hits) > 0 {
 			projHits := make([]VaultSearchHit, 0, 5)
 			for _, h := range hits {
 				if selectedSlugs[h.Key] {
 					continue
 				}
 				projHits = append(projHits, h)
+				totalChars += len([]rune(h.Summary))
 				if len(projHits) >= 5 {
 					break
 				}
@@ -1093,12 +1105,34 @@ func execMCPSessionBootstrap(ctx context.Context, raw json.RawMessage, tok *Vaul
 		}
 	}
 
+	resp["total_chars"] = totalChars
 	resp["tip"] = "阶段完成、准备切 Agent 或上下文即将压缩前，请调用 save_handoff 更新项目接力棒（系统会自动保留最近 5 次更新简史）。"
-	target := project
+	return resp, len(standards)
+}
+
+func execMCPSessionBootstrap(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("memory:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.session_bootstrap", "memory", "", "deny", "missing_scope_memory_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
+	}
+	var args struct {
+		Project              string `json:"project"`
+		Scene                string `json:"scene"`
+		IncludeFullStandards *bool  `json:"include_full_standards"`
+	}
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
+	includeFull := true
+	if args.IncludeFullStandards != nil {
+		includeFull = *args.IncludeFullStandards
+	}
+	resp, stdCount := buildSessionBootstrapData(args.Project, args.Scene, includeFull, true, tok)
+	target := strings.TrimSpace(args.Project)
 	if target == "" {
 		target = "*"
 	}
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.session_bootstrap", "memory", target, "allow", fmt.Sprintf("scene=%s stds=%d", scene, len(standards)), false)
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.session_bootstrap", "memory", target, "allow", fmt.Sprintf("scene=%s stds=%d", strings.ToLower(strings.TrimSpace(args.Scene)), stdCount), false)
 	return mcpToolJSON(resp, false)
 }
 

@@ -62,6 +62,7 @@ func registerVaultRoutes(mux *http.ServeMux) {
 
 	// Agent 记忆变更每日 Diff 日报
 	mux.HandleFunc("GET /api/vault/digest/preview", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultDigestPreviewHandler))))
+	mux.HandleFunc("GET /api/vault/bootstrap/preview", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultBootstrapPreviewHandler))))
 	mux.HandleFunc("PUT /api/vault/digest/config", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDigestConfigHandler))))
 	mux.HandleFunc("POST /api/vault/digest/send", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDigestSendHandler))))
 
@@ -1061,4 +1062,17 @@ func vaultDeleteTokenHandler(w http.ResponseWriter, r *http.Request) {
 	user, ip := vaultWebActor(r)
 	vaultStore.RecordAccessLog("web_user", user, ip, "token.delete", "token", deleted.Name, "allow", "", true)
 	writeJSON(w, http.StatusOK, "令牌已删除", map[string]string{"id": deleted.ID})
+}
+
+// vaultBootstrapPreviewHandler 供 Web 面板直观预览 session_bootstrap 会打包给 AI 的开工上下文（只读、不增加被读次数）
+func vaultBootstrapPreviewHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	project := strings.TrimSpace(r.URL.Query().Get("project"))
+	scene := strings.TrimSpace(r.URL.Query().Get("scene"))
+	includeFull := r.URL.Query().Get("include_full") != "0"
+	data, _ := buildSessionBootstrapData(project, scene, includeFull, false, nil)
+	writeJSON(w, http.StatusOK, "ok", data)
 }
