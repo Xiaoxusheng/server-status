@@ -11,12 +11,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log"
 	"mime"
+	"mime/quotedprintable"
 	"net"
 	"net/smtp"
 	"os"
@@ -394,23 +396,43 @@ func sendAlertEmail(mail *alertEmailConfig, subject, htmlBody string) error {
 	if err != nil {
 		return fmt.Errorf("打开数据通道失败: %w", err)
 	}
-	// 邮件头：主题按 RFC 2047 Q 编码支持中文；HTML 正文 UTF-8
-	msg := strings.Join([]string{
-		"From: " + mail.From,
-		"To: " + strings.Join(mail.To, ", "),
-		"Subject: " + mime.QEncoding.Encode("utf-8", subject),
-		"Date: " + time.Now().Format(time.RFC1123Z),
-		"MIME-Version: 1.0",
-		"Content-Type: text/html; charset=UTF-8",
-		"X-Mailer: server-status docker-guard",
-		"",
-		htmlBody,
-	}, "\r\n")
-	if _, err := writer.Write([]byte(msg)); err != nil {
+	msg, err := buildAlertEmailMessage(mail, subject, htmlBody)
+	if err != nil {
+		writer.Close()
+		return fmt.Errorf("构造邮件内容失败: %w", err)
+	}
+	if _, err := writer.Write(msg); err != nil {
 		return fmt.Errorf("写入邮件内容失败: %w", err)
 	}
 	if err := writer.Close(); err != nil {
 		return fmt.Errorf("发送邮件失败: %w", err)
 	}
 	return client.Quit()
+}
+
+// buildAlertEmailMessage 构造完整 MIME 邮件报文（头 + 正文）。
+// 正文统一用 quoted-printable 编码：RFC 5321 规定单行不得超过 998 字节，
+// 而记忆日报/体检报告里的长表格与长中文段落很容易超限（QQ 邮箱会直接
+// 以 500 "Line too long" 拒收）。QP 会在 76 列处软换行，并按需转义非 ASCII。
+func buildAlertEmailMessage(mail *alertEmailConfig, subject, htmlBody string) ([]byte, error) {
+	var body bytes.Buffer
+	qp := quotedprintable.NewWriter(&body)
+	if _, err := qp.Write([]byte(htmlBody)); err != nil {
+		return nil, err
+	}
+	if err := qp.Close(); err != nil {
+		return nil, err
+	}
+	header := strings.Join([]string{
+		"From: " + mail.From,
+		"To: " + strings.Join(mail.To, ", "),
+		"Subject: " + mime.QEncoding.Encode("utf-8", subject),
+		"Date: " + time.Now().Format(time.RFC1123Z),
+		"MIME-Version: 1.0",
+		"Content-Type: text/html; charset=UTF-8",
+		"Content-Transfer-Encoding: quoted-printable",
+		"X-Mailer: server-status docker-guard",
+		"",
+	}, "\r\n")
+	return []byte(header + "\r\n" + body.String()), nil
 }
