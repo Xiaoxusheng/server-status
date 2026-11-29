@@ -278,6 +278,24 @@ func mcpCall(t *testing.T, mux *http.ServeMux, token, origin, body string) *http
 	return rec
 }
 
+// mcpToolText 提取 tools/call 响应里 content[0].text 的内层文本。
+// MCP 工具结果是「JSON-RPC result.content[].text 再包一层 JSON 字符串」，
+// 直接对原始 body 断言会因转义（\"deduplicated\": false）而永远匹配不到。
+func mcpToolText(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var resp struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || len(resp.Result.Content) == 0 {
+		return rec.Body.String()
+	}
+	return resp.Result.Content[0].Text
+}
+
 func TestVaultMCPProtocolSecurityAndTools(t *testing.T) {
 	st, mux := setupVaultTestEnv(t)
 
@@ -1244,5 +1262,307 @@ func TestVaultEnvFetchRedactorAndDotEnv(t *testing.T) {
 	dotenv := formatDotEnvFile(fetched.Vars, fetched.SourceSecrets)
 	if !strings.Contains(dotenv, `APP_MODE="staging test"`) || !strings.Contains(dotenv, "OPENAI_API_KEY=sk-test-abcdef123456") {
 		t.Fatalf("unexpected dotenv output:\n%s", dotenv)
+	}
+}
+
+func TestVaultMemoryLockingAndSourceTracking(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	// 1. 拒绝含异常控制字符的写入，防止转义污染入库
+	if _, err := st.CreateMemory(VaultMemory{
+		Slug:     "dirty-mem",
+		Title:    "污染测试",
+		Category: "note",
+		Content:  "bad \x07gent_vault.db and \x00600",
+	}); err == nil {
+		t.Fatal("expected control-character memory to be rejected")
+	}
+
+	// 2. 管理员创建核心记忆并记录来源
+	mem, err := st.CreateMemoryWithActor(VaultMemory{
+		Slug:     "core-rules",
+		Title:    "全局核心规范",
+		Category: "preference",
+		Summary:  "代码与实机高于记忆",
+		Content:  "规则第一版",
+		Pinned:   true,
+	}, "web_user", "admin")
+	if err != nil {
+		t.Fatalf("CreateMemoryWithActor failed: %v", err)
+	}
+	if mem.UpdatedByType != "web_user" || mem.UpdatedBy != "admin" || mem.Locked {
+		t.Fatalf("unexpected initial source/lock state: %+v", mem)
+	}
+
+	// 3. Web API 锁定：viewer -> 403，admin + CSRF -> 200
+	viewerSess := newTestSession("viewer")
+	adminSess := newTestSession("admin")
+	denyLock := httptest.NewRecorder()
+	mux.ServeHTTP(denyLock, secureReq(viewerSess, http.MethodPost, "/api/vault/memories/"+mem.ID+"/lock", `{"locked":true}`, true))
+	if denyLock.Code != http.StatusForbidden {
+		t.Fatalf("viewer lock expected 403, got %d", denyLock.Code)
+	}
+	okLock := httptest.NewRecorder()
+	mux.ServeHTTP(okLock, secureReq(adminSess, http.MethodPost, "/api/vault/memories/"+mem.ID+"/lock", `{"locked":true}`, true))
+	if okLock.Code != http.StatusOK {
+		t.Fatalf("admin lock expected 200, got %d %s", okLock.Code, okLock.Body.String())
+	}
+
+	// 4. Web 普通编辑不传 locked 字段时，必须保持原锁定状态
+	updBody := `{"slug":"core-rules","title":"全局核心规范","category":"preference","summary":"代码与实机高于记忆","content":"规则第二版","pinned":true}`
+	updRec := httptest.NewRecorder()
+	mux.ServeHTTP(updRec, secureReq(adminSess, http.MethodPut, "/api/vault/memories/"+mem.ID, updBody, true))
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("admin update expected 200, got %d %s", updRec.Code, updRec.Body.String())
+	}
+	afterUpd, err := st.GetMemoryBySlugOrID(mem.ID)
+	if err != nil || !afterUpd.Locked || afterUpd.Content != "规则第二版" {
+		t.Fatalf("web update should preserve locked=true: %+v err=%v", afterUpd, err)
+	}
+
+	// 5. MCP upsert_memory 尝试修改/追加已锁定记忆必须被拦截并提示 flag_memory
+	_, rwToken, err := st.CreateToken(VaultTokenInput{
+		Name:   "codex-writer",
+		Scopes: []string{"memory:read", "memory:write"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken failed: %v", err)
+	}
+	lockBlockRec := mcpCall(t, mux, rwToken, "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"upsert_memory","arguments":{"slug":"core-rules","content":"尝试覆写","append":true}}}`)
+	if !strings.Contains(lockBlockRec.Body.String(), `"isError":true`) || !strings.Contains(lockBlockRec.Body.String(), "memory_locked") || !strings.Contains(lockBlockRec.Body.String(), "flag_memory") {
+		t.Fatalf("expected locked memory upsert to fail with memory_locked & flag_memory hint, got: %s", lockBlockRec.Body.String())
+	}
+
+	// 6. 解锁后 Agent 写入成功，且 updated_by_type / updated_by 正确追踪为 agent_token
+	if _, err := st.SetMemoryLocked(mem.ID, false); err != nil {
+		t.Fatalf("SetMemoryLocked(false) failed: %v", err)
+	}
+	agentWriteRec := mcpCall(t, mux, rwToken, "", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"upsert_memory","arguments":{"slug":"core-rules","content":"Agent 补充条款","append":true,"reason":"实测验证"}}}`)
+	if agentWriteRec.Code != http.StatusOK || strings.Contains(agentWriteRec.Body.String(), `"isError":true`) {
+		t.Fatalf("unlocked agent upsert failed: %s", agentWriteRec.Body.String())
+	}
+	afterAgent, err := st.GetMemoryBySlugOrID(mem.ID)
+	if err != nil || afterAgent.UpdatedByType != "agent_token" || afterAgent.UpdatedBy != "codex-writer" {
+		t.Fatalf("expected agent source tracking, got: %+v err=%v", afterAgent, err)
+	}
+	agentList, err := st.ListMemoriesFiltered("", "", "", false, false, "agent_token", 10)
+	if err != nil || len(agentList) != 1 || agentList[0].Slug != "core-rules" {
+		t.Fatalf("ListMemoriesFiltered(agent_token) unexpected: %+v err=%v", agentList, err)
+	}
+}
+
+func TestVaultMemoryFlagsAndMCPGovernance(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	mem, err := st.CreateMemoryWithActor(VaultMemory{
+		Slug:     "server-topology",
+		Title:    "服务器拓扑",
+		Category: "server",
+		Summary:  "端口 8080",
+		Content:  "服务监听 8080",
+		Locked:   true,
+	}, "web_user", "admin")
+	if err != nil {
+		t.Fatalf("CreateMemoryWithActor failed: %v", err)
+	}
+
+	_, roToken, err := st.CreateToken(VaultTokenInput{
+		Name:   "readonly-scout",
+		Scopes: []string{"memory:read"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken failed: %v", err)
+	}
+
+	// 1. 只读 Agent 亦可调用 flag_memory 吹哨标记，且同原因幂等去重
+	flagBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"flag_memory","arguments":{"slug":"server-topology","reason":"线上端口已改为 9000","evidence":"ss -tlnp 显示 :9000","suggested_fix":"将 8080 更新为 9000"}}}`
+	f1 := mcpCall(t, mux, roToken, "", flagBody)
+	if f1.Code != http.StatusOK || strings.Contains(f1.Body.String(), `"isError":true`) || !strings.Contains(mcpToolText(t, f1), `"deduplicated": false`) {
+		t.Fatalf("first flag_memory failed: %s", f1.Body.String())
+	}
+	f2 := mcpCall(t, mux, roToken, "", flagBody)
+	if f2.Code != http.StatusOK || !strings.Contains(mcpToolText(t, f2), `"deduplicated": true`) {
+		t.Fatalf("duplicate flag_memory should deduplicate: %s", f2.Body.String())
+	}
+
+	// 2. get_memory 返回 open_flags 与 governance_notice 警告
+	getRec := mcpCall(t, mux, roToken, "", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_memory","arguments":{"slug":"server-topology"}}}`)
+	if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), "governance_notice") || !strings.Contains(getRec.Body.String(), "线上端口已改为 9000") {
+		t.Fatalf("get_memory should include open_flags and governance_notice: %s", getRec.Body.String())
+	}
+
+	// 3. list_memories(flagged_only=true) 精准筛出存疑条目
+	listRec := mcpCall(t, mux, roToken, "", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_memories","arguments":{"flagged_only":true}}}`)
+	listText := mcpToolText(t, listRec)
+	if !strings.Contains(listText, `"server-topology"`) || !strings.Contains(listText, `"open_flags_count": 1`) {
+		t.Fatalf("list_memories flagged_only mismatch: %s", listRec.Body.String())
+	}
+
+	// 4. Web API 核实解决存疑标记后，open_flags_count 归零
+	flags, err := st.ListMemoryFlags(mem.ID, "open", 10)
+	if err != nil || len(flags) != 1 {
+		t.Fatalf("expected 1 open flag, got %d err=%v", len(flags), err)
+	}
+	adminSess := newTestSession("admin")
+	resRec := httptest.NewRecorder()
+	mux.ServeHTTP(resRec, secureReq(adminSess, http.MethodPost, "/api/vault/memory-flags/"+flags[0].ID+"/resolve", `{"status":"resolved","resolve_note":"已核实修正"}`, true))
+	if resRec.Code != http.StatusOK {
+		t.Fatalf("resolve flag expected 200, got %d %s", resRec.Code, resRec.Body.String())
+	}
+	after, err := st.GetMemoryBySlugOrID(mem.ID)
+	if err != nil || after.OpenFlagsCount != 0 {
+		t.Fatalf("expected open_flags_count=0 after resolve, got %+v err=%v", after, err)
+	}
+}
+
+func TestVaultMemoryStaticAuditAndBuiltinPrompt(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	// 1. 验证内置 memory-quality-audit Prompt 自动幂等预置并可渲染
+	p, err := st.GetPromptByNameOrID("memory-quality-audit")
+	if err != nil || !p.Enabled {
+		t.Fatalf("expected builtin memory-quality-audit prompt to exist and be enabled: %+v err=%v", p, err)
+	}
+	rendered, err := RenderVaultPrompt(p, map[string]string{"scope": "server-status", "stale_days": "30"})
+	if err != nil || !strings.Contains(rendered, "server-status") || !strings.Contains(rendered, "代码/实机高于记忆") {
+		t.Fatalf("unexpected rendered audit prompt: err=%v len=%d", err, len(rendered))
+	}
+
+	// 2. 构造多种待检异常：疑似密钥（绝不回显）、空正文、重复标题、异常控制字符（模拟历史遗留脏行）
+	_, _ = st.CreateMemory(VaultMemory{
+		Slug: "dup-a", Title: "重复标题", Category: "note", Summary: "", Content: "",
+	})
+	_, _ = st.CreateMemory(VaultMemory{
+		Slug: "dup-b", Title: "重复标题", Category: "note", Summary: "含疑似凭据",
+		Content: "token=ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+	})
+	legacyMem, err := st.CreateMemory(VaultMemory{
+		Slug: "legacy-dirty", Title: "历史脏数据", Category: "project", Summary: "待清理", Content: "clean",
+	})
+	if err != nil {
+		t.Fatalf("CreateMemory legacy-dirty failed: %v", err)
+	}
+	// 直接模拟升级前的控制字符污染行
+	if _, err := st.db.Exec(`UPDATE vault_memories SET content = ? WHERE id = ?`, "bad \x07gent_vault.db", legacyMem.ID); err != nil {
+		t.Fatalf("inject legacy control char failed: %v", err)
+	}
+
+	report, err := st.RunMemoryAudit(60)
+	if err != nil {
+		t.Fatalf("RunMemoryAudit failed: %v", err)
+	}
+	checks := map[string]bool{}
+	for _, f := range report.Findings {
+		checks[f.Check] = true
+		if strings.Contains(f.Message, "ghp_1234567890") {
+			t.Fatalf("audit finding must never echo plaintext secret: %s", f.Message)
+		}
+	}
+	for _, want := range []string{"dirty_control_chars", "possible_secret", "empty_content", "duplicate_title", "missing_summary"} {
+		if !checks[want] {
+			t.Errorf("expected audit check %q in findings, got checks=%v", want, checks)
+		}
+	}
+
+	// 3. MCP audit_memories 与 Web /api/vault/memories/audit 均正常返回
+	_, roToken, _ := st.CreateToken(VaultTokenInput{Name: "audit-reader", Scopes: []string{"memory:read"}}, "admin")
+	mcpRec := mcpCall(t, mux, roToken, "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"audit_memories","arguments":{"stale_days":30}}}`)
+	if mcpRec.Code != http.StatusOK || !strings.Contains(mcpRec.Body.String(), "dirty_control_chars") {
+		t.Fatalf("MCP audit_memories failed: %s", mcpRec.Body.String())
+	}
+	viewerSess := newTestSession("viewer")
+	webRec := httptest.NewRecorder()
+	mux.ServeHTTP(webRec, secureReq(viewerSess, http.MethodGet, "/api/vault/memories/audit?stale_days=30", "", false))
+	if webRec.Code != http.StatusOK || !strings.Contains(webRec.Body.String(), "memory-quality-audit") {
+		t.Fatalf("Web audit API failed: code=%d body=%s", webRec.Code, webRec.Body.String())
+	}
+}
+
+func TestVaultAgentMemoryDigestAndAPI(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	// 1. 行级 Diff 基础校验
+	added, removed, preview := computeVaultLineDiff("line1\nold\nline3", "line1\nnew1\nnew2\nline3", 10)
+	if added != 2 || removed != 1 || len(preview) != 3 {
+		t.Fatalf("unexpected diff result: +%d -%d preview=%+v", added, removed, preview)
+	}
+
+	// 2. 空窗口时自动日报应静默跳过；force=true 时允许发送
+	var sentCount int
+	var lastSubject, lastBody string
+	sched := &vaultDigestScheduler{
+		mailResolver: func() *alertEmailConfig {
+			return &alertEmailConfig{To: []string{"ops@example.com"}}
+		},
+		sender: func(_ *alertEmailConfig, subject, htmlBody string) error {
+			sentCount++
+			lastSubject = subject
+			lastBody = htmlBody
+			return nil
+		},
+		nowFunc: func() time.Time {
+			return time.Date(2026, 11, 30, 10, 0, 0, 0, time.Local) // 周一 10:00
+		},
+	}
+
+	skipRes, err := sched.SendNow(st, 24, false)
+	if err != nil || skipRes.Sent || !skipRes.Skipped || sentCount != 0 {
+		t.Fatalf("expected silent skip when no changes: res=%+v err=%v sent=%d", skipRes, err, sentCount)
+	}
+
+	// 3. Agent 新建 + 更新记忆 + 提交吹哨后，Digest 精准聚合 Diff 并发送邮件
+	_, _, err = st.UpsertMemoryByAgent(VaultMemory{
+		Slug: "agent-new-note", Title: "Agent 新建笔记", Category: "note", Content: "第一行\n第二行",
+	}, false, "codex-win", "记录新结论")
+	if err != nil {
+		t.Fatalf("agent create failed: %v", err)
+	}
+	baseMem, err := st.CreateMemoryWithActor(VaultMemory{
+		Slug: "shared-ops", Title: "运维备忘", Category: "server", Content: "old-port=8080",
+	}, "web_user", "admin")
+	if err != nil {
+		t.Fatalf("admin create failed: %v", err)
+	}
+	_, _, err = st.UpsertMemoryByAgent(VaultMemory{
+		Slug: "shared-ops", Content: "new-port=9000",
+	}, true, "zcode-win", "端口迁移核实")
+	if err != nil {
+		t.Fatalf("agent append failed: %v", err)
+	}
+	_, _, err = st.CreateMemoryFlag(baseMem.ID, "请复核防火墙放行", "firewall-cmd --list-ports", "", "agent_token", "zcode-win")
+	if err != nil {
+		t.Fatalf("CreateMemoryFlag failed: %v", err)
+	}
+
+	digest, err := st.BuildAgentMemoryDigest(24)
+	if err != nil {
+		t.Fatalf("BuildAgentMemoryDigest failed: %v", err)
+	}
+	if len(digest.Changes) != 2 || len(digest.OpenFlags) != 1 {
+		t.Fatalf("unexpected digest counts: changes=%d flags=%d", len(digest.Changes), len(digest.OpenFlags))
+	}
+
+	sendRes, err := sched.SendNow(st, 24, false)
+	if err != nil || !sendRes.Sent || sentCount != 1 {
+		t.Fatalf("expected digest email sent: res=%+v err=%v sent=%d", sendRes, err, sentCount)
+	}
+	if !strings.Contains(lastSubject, "2 处改动") || !strings.Contains(lastBody, "new-port=9000") || !strings.Contains(lastBody, "请复核防火墙放行") {
+		t.Fatalf("unexpected digest email content: subject=%q", lastSubject)
+	}
+
+	// 4. Web API 预览与配置保存
+	adminSess := newTestSession("admin")
+	cfgRec := httptest.NewRecorder()
+	mux.ServeHTTP(cfgRec, secureReq(adminSess, http.MethodPut, "/api/vault/digest/config", `{"enabled":true,"hour":8}`, true))
+	if cfgRec.Code != http.StatusOK {
+		t.Fatalf("save digest config expected 200, got %d %s", cfgRec.Code, cfgRec.Body.String())
+	}
+	if got := st.GetDigestConfig(); !got.Enabled || got.Hour != 8 {
+		t.Fatalf("unexpected saved digest config: %+v", got)
+	}
+	prevRec := httptest.NewRecorder()
+	mux.ServeHTTP(prevRec, secureReq(adminSess, http.MethodGet, "/api/vault/digest/preview?hours=24", "", false))
+	if prevRec.Code != http.StatusOK || !strings.Contains(prevRec.Body.String(), "agent-new-note") {
+		t.Fatalf("digest preview API failed: code=%d body=%s", prevRec.Code, prevRec.Body.String())
 	}
 }

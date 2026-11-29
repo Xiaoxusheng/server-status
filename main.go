@@ -6074,6 +6074,9 @@ func main() {
 
 	// 初始化 Agent 记忆与密钥库（独立 SQLite agent_vault.db + MCP 服务端）
 	initVaultStore()
+	if vaultStore != nil {
+		StartVaultDigestLoop(context.Background())
+	}
 
 	// 告警中心：首次启动写入默认规则，然后拉起采样循环
 	if opsStore != nil {
@@ -6138,6 +6141,7 @@ func main() {
 				log.Printf("关闭 Trojan-Go 客户端失败: %v", err)
 			}
 		}
+		StopVaultDigestLoop()
 		if vaultStore != nil {
 			if err := vaultStore.Close(); err != nil {
 				log.Printf("关闭 Agent 知识密钥库失败: %v", err)

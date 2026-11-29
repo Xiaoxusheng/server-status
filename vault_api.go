@@ -36,14 +36,25 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/vault/servers/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpdateServerHandler))))
 	mux.HandleFunc("DELETE /api/vault/servers/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteServerHandler))))
 
-	// 跨 Agent 共享记忆 CRUD 与历史版本回滚
+	// 跨 Agent 共享记忆 CRUD、锁定保护、存疑吹哨标记、历史版本回滚与静态体检
 	mux.HandleFunc("GET /api/vault/memories", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListMemoriesHandler))))
+	mux.HandleFunc("GET /api/vault/memories/audit", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultAuditMemoriesHandler))))
 	mux.HandleFunc("GET /api/vault/memories/{id}", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultGetMemoryHandler))))
 	mux.HandleFunc("POST /api/vault/memories", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultCreateMemoryHandler))))
 	mux.HandleFunc("PUT /api/vault/memories/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpdateMemoryHandler))))
 	mux.HandleFunc("DELETE /api/vault/memories/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteMemoryHandler))))
+	mux.HandleFunc("POST /api/vault/memories/{id}/lock", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultToggleMemoryLockHandler))))
+	mux.HandleFunc("GET /api/vault/memories/{id}/flags", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListMemoryFlagsHandler))))
+	mux.HandleFunc("POST /api/vault/memories/{id}/flags", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultCreateMemoryFlagHandler))))
+	mux.HandleFunc("GET /api/vault/memory-flags", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListAllMemoryFlagsHandler))))
+	mux.HandleFunc("POST /api/vault/memory-flags/{flag_id}/resolve", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultResolveMemoryFlagHandler))))
 	mux.HandleFunc("GET /api/vault/memories/{id}/revisions", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListMemoryRevisionsHandler))))
 	mux.HandleFunc("POST /api/vault/memories/{id}/revisions/{rev_id}/rollback", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultRollbackMemoryRevisionHandler))))
+
+	// Agent 记忆变更每日 Diff 日报
+	mux.HandleFunc("GET /api/vault/digest/preview", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultDigestPreviewHandler))))
+	mux.HandleFunc("PUT /api/vault/digest/config", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDigestConfigHandler))))
+	mux.HandleFunc("POST /api/vault/digest/send", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDigestSendHandler))))
 
 	// 跨 Agent 任务接力棒（Task Handoff）
 	mux.HandleFunc("GET /api/vault/handoffs", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListHandoffsHandler))))
@@ -113,6 +124,8 @@ func vaultWriteStoreError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, vaultErrConflict):
 		writeJSONError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, vaultErrLocked):
+		writeJSONError(w, http.StatusLocked, err.Error())
 	default:
 		log.Printf("VAULT store error: %v", err)
 		writeJSONError(w, http.StatusInternalServerError, "服务器内部错误")
@@ -293,12 +306,31 @@ func vaultListMemoriesHandler(w http.ResponseWriter, r *http.Request) {
 	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 {
 		limit = n
 	}
-	items, err := vaultStore.ListMemories(q.Get("category"), q.Get("tag"), q.Get("q"), limit)
+	flaggedOnly := q.Get("flagged") == "1" || strings.EqualFold(q.Get("flagged"), "true")
+	lockedOnly := q.Get("locked") == "1" || strings.EqualFold(q.Get("locked"), "true")
+	items, err := vaultStore.ListMemoriesFiltered(q.Get("category"), q.Get("tag"), q.Get("q"), flaggedOnly, lockedOnly, q.Get("updated_by_type"), limit)
 	if err != nil {
 		vaultWriteStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, "ok", items)
+}
+
+func vaultAuditMemoriesHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	staleDays := 60
+	if n, err := strconv.Atoi(r.URL.Query().Get("stale_days")); err == nil && n > 0 {
+		staleDays = n
+	}
+	report, err := vaultStore.RunMemoryAudit(staleDays)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", report)
 }
 
 func vaultGetMemoryHandler(w http.ResponseWriter, r *http.Request) {
@@ -323,12 +355,12 @@ func vaultCreateMemoryHandler(w http.ResponseWriter, r *http.Request) {
 	if !vaultDecodeJSON(w, r, &in) {
 		return
 	}
-	item, err := vaultStore.CreateMemory(in)
+	user, ip := vaultWebActor(r)
+	item, err := vaultStore.CreateMemoryWithActor(in, "web_user", user)
 	if err != nil {
 		vaultWriteStoreError(w, err)
 		return
 	}
-	user, ip := vaultWebActor(r)
 	vaultStore.RecordAccessLog("web_user", user, ip, "memory.create", "memory", item.Slug, "allow", "", true)
 	writeJSON(w, http.StatusOK, "创建记忆成功", item)
 }
@@ -344,6 +376,10 @@ func vaultUpdateMemoryHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, ip := vaultWebActor(r)
+	// 锁定状态只能通过专用 /lock 接口切换，普通编辑始终沿用原值，避免编辑表单误解锁
+	if existing, gerr := vaultStore.GetMemoryBySlugOrID(id); gerr == nil {
+		in.Locked = existing.Locked
+	}
 	item, err := vaultStore.UpdateMemoryWithActor(id, in, "web_user", user, "web.update")
 	if err != nil {
 		vaultWriteStoreError(w, err)
@@ -351,6 +387,178 @@ func vaultUpdateMemoryHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	vaultStore.RecordAccessLog("web_user", user, ip, "memory.update", "memory", item.Slug, "allow", "", true)
 	writeJSON(w, http.StatusOK, "更新记忆成功", item)
+}
+
+func vaultToggleMemoryLockHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var body struct {
+		Locked bool `json:"locked"`
+	}
+	if !vaultDecodeJSON(w, r, &body) {
+		return
+	}
+	item, err := vaultStore.SetMemoryLocked(r.PathValue("id"), body.Locked)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "memory.lock", "memory", item.Slug, "allow", fmt.Sprintf("locked=%v", item.Locked), true)
+	msg := "已解除锁定，允许授权 Agent 写入"
+	if item.Locked {
+		msg = "已锁定该记忆，禁止 Agent 直接覆写（Agent 仍可调用 flag_memory 提建议）"
+	}
+	writeJSON(w, http.StatusOK, msg, item)
+}
+
+func vaultListMemoryFlagsHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	status := r.URL.Query().Get("status")
+	items, err := vaultStore.ListMemoryFlags(r.PathValue("id"), status, 50)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", items)
+}
+
+func vaultCreateMemoryFlagHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var body struct {
+		Reason       string `json:"reason"`
+		Evidence     string `json:"evidence"`
+		SuggestedFix string `json:"suggested_fix"`
+	}
+	if !vaultDecodeJSON(w, r, &body) {
+		return
+	}
+	user, ip := vaultWebActor(r)
+	flag, _, err := vaultStore.CreateMemoryFlag(r.PathValue("id"), body.Reason, body.Evidence, body.SuggestedFix, "web_user", user)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	vaultStore.RecordAccessLog("web_user", user, ip, "memory.flag", "memory", flag.Slug, "allow", flag.Reason, true)
+	writeJSON(w, http.StatusOK, "已标记存疑", flag)
+}
+
+func vaultListAllMemoryFlagsHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	q := r.URL.Query()
+	limit := 80
+	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 {
+		limit = n
+	}
+	items, err := vaultStore.ListMemoryFlags("", q.Get("status"), limit)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", items)
+}
+
+func vaultResolveMemoryFlagHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var body struct {
+		Status      string `json:"status"`
+		ResolveNote string `json:"resolve_note"`
+	}
+	if !vaultDecodeJSON(w, r, &body) {
+		return
+	}
+	user, ip := vaultWebActor(r)
+	flag, err := vaultStore.ResolveMemoryFlag(r.PathValue("flag_id"), body.Status, user, body.ResolveNote)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	vaultStore.RecordAccessLog("web_user", user, ip, "memory.flag_resolve", "memory", flag.Slug, "allow", "status="+flag.Status, true)
+	msg := "已标记该存疑已核实解决"
+	if flag.Status == "dismissed" {
+		msg = "已驳回该存疑标记"
+	}
+	writeJSON(w, http.StatusOK, msg, flag)
+}
+
+func vaultDigestPreviewHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	hours := 24
+	if n, err := strconv.Atoi(r.URL.Query().Get("hours")); err == nil && n > 0 {
+		hours = n
+	}
+	digest, err := vaultStore.BuildAgentMemoryDigest(hours)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", map[string]interface{}{
+		"digest":           digest,
+		"config":           vaultStore.GetDigestConfig(),
+		"email_configured": vaultSecurityAlertEmailConfigured(),
+	})
+}
+
+func vaultDigestConfigHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var body struct {
+		Enabled bool `json:"enabled"`
+		Hour    int  `json:"hour"`
+	}
+	if !vaultDecodeJSON(w, r, &body) {
+		return
+	}
+	cfg, err := vaultStore.SaveDigestConfig(body.Enabled, body.Hour)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "digest.config", "vault", "daily_digest", "allow", fmt.Sprintf("enabled=%v hour=%d", cfg.Enabled, cfg.Hour), true)
+	writeJSON(w, http.StatusOK, "已保存每日记忆变更日报设置", cfg)
+}
+
+func vaultDigestSendHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var body struct {
+		Hours int  `json:"hours"`
+		Force bool `json:"force"`
+	}
+	_ = vaultDecodeJSON(w, r, &body)
+	if body.Hours <= 0 {
+		body.Hours = 24
+	}
+	res, err := vaultDigestRunner.SendNow(vaultStore, body.Hours, body.Force)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "digest.send", "vault", "daily_digest", "allow", fmt.Sprintf("sent=%v changes=%d flags=%d", res.Sent, res.ChangesCount, res.OpenFlagsCount), true)
+	writeJSON(w, http.StatusOK, res.Message, res)
 }
 
 func vaultDeleteMemoryHandler(w http.ResponseWriter, r *http.Request) {

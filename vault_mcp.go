@@ -425,10 +425,10 @@ func handleMCPInitialize(req *mcpRequest, tok *VaultToken, clientIP string) *mcp
 
 	instructions := "这是用户的家庭服务器共享知识与密钥库（home-vault）。请优先使用 vault_search / list_servers / list_memories / list_secrets 检索元数据；仅在确实需要某条密钥值时再按名称调用 get_secret，且切勿将明文密钥写入代码仓库、提交记录或公开日志。"
 	if tok.HasScope("memory:read") {
-		instructions += "跨 Agent 切换开发同一项目时，优先调用 list_handoffs / get_handoff 读取最近的任务接力棒；执行代码审查、走查或发版总结等标准化流程时，可通过 MCP Prompts（prompts/list & prompts/get 或 list_prompts & get_prompt）复用团队模板。"
+		instructions += "共享记忆仅作上下文线索而非绝对真理，凡涉及源码、路径、端口、配置或线上实态，一律以代码/实机为准；若发现记忆有误、过时或遇到已锁定核心条目，必须指出冲突并调用 flag_memory 吹哨标记附实测证据。跨 Agent 切换开发同一项目时，优先调用 list_handoffs / get_handoff 读取任务接力棒；执行代码审查、走查、发版或记忆质检时，可通过 MCP Prompts（prompts/list & prompts/get 或 list_prompts & get_prompt）复用团队模板，或调用 audit_memories 执行静态体检。"
 	}
 	if tok.HasScope("memory:write") {
-		instructions += "当前令牌已授权 memory:write：沉淀跨项目重要结论或用户要求记住信息时可调用 upsert_memory 写回共享记忆（更新已有条目优先传 append: true，严禁写入密码、Token 或私钥）；阶段暂停或准备交接给其他 Agent 时可调用 save_handoff 更新项目接力棒。"
+		instructions += "当前令牌已授权 memory:write：沉淀跨项目已实测结论或用户要求记住信息时可调用 upsert_memory 写回共享记忆（更新已有条目优先传 append: true 并在 reason 写明验证依据，已锁定条目不可覆写请改用 flag_memory，严禁写入密码、Token 或私钥）；阶段暂停或准备交接给其他 Agent 时可调用 save_handoff 更新项目接力棒。"
 	}
 	if tok.HasScope("ops:read") {
 		instructions += "当前令牌已授权 ops:read（只读运维副驾驶）：排查家庭服务器健康、Docker 容器异常、监听端口冲突或近期告警时，可直接调用 server_health / docker_status / ports_and_services / recent_alerts。"
@@ -510,26 +510,52 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 		tools = append(tools,
 			mcpToolDef{
 				Name:        "list_memories",
-				Description: "列出跨 Agent 共享记忆条目摘要（不含长正文，节省上下文）。",
+				Description: "列出跨 Agent 共享记忆条目摘要（含锁定状态、最后修改来源与未解决存疑数，不含长正文，节省上下文）。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
-						"category": map[string]interface{}{"type": "string", "enum": []string{"server", "project", "network", "account", "command", "preference", "note"}, "description": "按分类过滤"},
-						"tag":      map[string]interface{}{"type": "string", "description": "按标签过滤"},
-						"query":    map[string]interface{}{"type": "string", "description": "关键词过滤"},
-						"limit":    map[string]interface{}{"type": "integer", "description": "返回上限（默认 20，最大 50）"},
+						"category":     map[string]interface{}{"type": "string", "enum": []string{"server", "project", "network", "account", "command", "preference", "note"}, "description": "按分类过滤"},
+						"tag":          map[string]interface{}{"type": "string", "description": "按标签过滤"},
+						"query":        map[string]interface{}{"type": "string", "description": "关键词过滤"},
+						"flagged_only": map[string]interface{}{"type": "boolean", "description": "为 true 时仅返回存在未处理存疑标记的记忆"},
+						"locked_only":  map[string]interface{}{"type": "boolean", "description": "为 true 时仅返回已锁定的核心记忆"},
+						"limit":        map[string]interface{}{"type": "integer", "description": "返回上限（默认 20，最大 50）"},
 					},
 				},
 			},
 			mcpToolDef{
 				Name:        "get_memory",
-				Description: "按标识（slug）或 ID 读取单条共享记忆的完整 Markdown 正文。",
+				Description: "按标识（slug）或 ID 读取单条共享记忆的完整 Markdown 正文、修改来源、锁定状态与未解决存疑标记。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
 						"slug": map[string]interface{}{"type": "string", "description": "记忆唯一标识 slug 或 ID"},
 					},
 					"required": []string{"slug"},
+				},
+			},
+			mcpToolDef{
+				Name:        "flag_memory",
+				Description: "对发现错误、过时、自相矛盾或已锁定核心记忆提交存疑吹哨标记（仅需 memory:read，不直接篡改正文）。后续 Agent 读取该记忆时会收到存疑警告，管理员可在面板一键复核处理。",
+				InputSchema: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"slug":          map[string]interface{}{"type": "string", "description": "存在问题的记忆唯一标识 slug 或 ID"},
+						"reason":        map[string]interface{}{"type": "string", "description": "一句话说明哪里错了、过时了或与实机/代码矛盾（必填，≤300字）"},
+						"evidence":      map[string]interface{}{"type": "string", "description": "实测依据（源码文件路径、行号、命令输出、commit hash 或线上状态，严禁包含密钥）"},
+						"suggested_fix": map[string]interface{}{"type": "string", "description": "建议修订为的正确内容或处理方案（严禁包含密钥/私钥）"},
+					},
+					"required": []string{"slug", "reason"},
+				},
+			},
+			mcpToolDef{
+				Name:        "audit_memories",
+				Description: "对共享记忆库执行零成本静态体检：扫描异常控制字符/转义污染、未解决存疑标记、重复标题、空摘要、Append 堆叠膨胀、超期未核验及疑似密钥漏网，输出结构化质检清单。",
+				InputSchema: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"stale_days": map[string]interface{}{"type": "integer", "description": "判定长期未核验记忆的天数阈值（默认 60，范围 7~365）"},
+					},
 				},
 			},
 			mcpToolDef{
@@ -585,7 +611,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 		tools = append(tools,
 			mcpToolDef{
 				Name:        "upsert_memory",
-				Description: "新增、更新或追加一条跨 Agent 共享记忆（如新项目架构、排障结论、部署约定、个人偏好）。对已有条目增量补充时请优先传 append=true 以保留原内容；严禁写入任何密码、API Key、Token 或私钥。",
+				Description: "新增、更新或追加一条跨 Agent 共享记忆（如新项目架构、排障结论、部署约定、个人偏好）。对已有条目增量补充时优先传 append=true 并在 reason 标明验证依据；若目标条目已锁定（locked=true）将被拒绝，此时请改用 flag_memory 提纠错建议；严禁写入任何密码、API Key、Token 或私钥。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
@@ -594,9 +620,9 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 						"category": map[string]interface{}{"type": "string", "enum": []string{"server", "project", "network", "account", "command", "preference", "note"}, "description": "分类（默认 note，更新时留空保留原分类）"},
 						"tags":     map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "标签列表（append=true 时与原标签合并去重）"},
 						"summary":  map[string]interface{}{"type": "string", "description": "一句话摘要（供其他 Agent 快速检索命中）"},
-						"content":  map[string]interface{}{"type": "string", "description": "Markdown 正文内容（严禁包含密钥/私钥）"},
+						"content":  map[string]interface{}{"type": "string", "description": "Markdown 正文内容（严禁包含密钥/私钥或异常控制字符）"},
 						"append":   map[string]interface{}{"type": "boolean", "description": "为 true 时追加到已有记忆末尾而非整篇覆盖（推荐用于增量补充）"},
-						"reason":   map[string]interface{}{"type": "string", "description": "简短说明本次写入来源或原因（写入审计日志）"},
+						"reason":   map[string]interface{}{"type": "string", "description": "说明本次写入来源与实测依据（如 commit hash / 命令输出，写入审计与日报）"},
 					},
 					"required": []string{"slug", "content"},
 				},
@@ -688,6 +714,10 @@ func handleMCPToolCall(req *mcpRequest, tok *VaultToken, clientIP string) *mcpRe
 		result = execMCPListMemories(params.Arguments, tok, clientIP)
 	case "get_memory":
 		result = execMCPGetMemory(params.Arguments, tok, clientIP)
+	case "flag_memory":
+		result = execMCPFlagMemory(params.Arguments, tok, clientIP)
+	case "audit_memories":
+		result = execMCPAuditMemories(params.Arguments, tok, clientIP)
 	case "upsert_memory":
 		result = execMCPUpsertMemory(params.Arguments, tok, clientIP)
 	case "list_handoffs":
@@ -809,10 +839,12 @@ func execMCPListMemories(raw json.RawMessage, tok *VaultToken, clientIP string) 
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
 	}
 	var args struct {
-		Category string `json:"category"`
-		Tag      string `json:"tag"`
-		Query    string `json:"query"`
-		Limit    int    `json:"limit"`
+		Category    string `json:"category"`
+		Tag         string `json:"tag"`
+		Query       string `json:"query"`
+		FlaggedOnly bool   `json:"flagged_only"`
+		LockedOnly  bool   `json:"locked_only"`
+		Limit       int    `json:"limit"`
 	}
 	_ = json.Unmarshal(raw, &args)
 	if args.Limit <= 0 {
@@ -821,24 +853,30 @@ func execMCPListMemories(raw json.RawMessage, tok *VaultToken, clientIP string) 
 	if args.Limit > 50 {
 		args.Limit = 50
 	}
-	items, err := vaultStore.ListMemories(args.Category, args.Tag, args.Query, args.Limit)
+	items, err := vaultStore.ListMemoriesFiltered(args.Category, args.Tag, args.Query, args.FlaggedOnly, args.LockedOnly, "", args.Limit)
 	if err != nil {
 		return mcpToolJSON(map[string]string{"error": "查询记忆列表失败"}, true)
 	}
 	type memoryBrief struct {
-		Slug      string   `json:"slug"`
-		Title     string   `json:"title"`
-		Category  string   `json:"category"`
-		Tags      []string `json:"tags"`
-		Summary   string   `json:"summary,omitempty"`
-		Pinned    bool     `json:"pinned"`
-		UpdatedAt string   `json:"updated_at"`
+		Slug           string   `json:"slug"`
+		Title          string   `json:"title"`
+		Category       string   `json:"category"`
+		Tags           []string `json:"tags"`
+		Summary        string   `json:"summary,omitempty"`
+		Pinned         bool     `json:"pinned"`
+		Locked         bool     `json:"locked"`
+		UpdatedByType  string   `json:"updated_by_type,omitempty"`
+		UpdatedBy      string   `json:"updated_by,omitempty"`
+		OpenFlagsCount int      `json:"open_flags_count"`
+		UpdatedAt      string   `json:"updated_at"`
 	}
 	briefs := make([]memoryBrief, 0, len(items))
 	for _, m := range items {
 		briefs = append(briefs, memoryBrief{
 			Slug: m.Slug, Title: m.Title, Category: m.Category,
-			Tags: m.Tags, Summary: m.Summary, Pinned: m.Pinned, UpdatedAt: m.UpdatedAt,
+			Tags: m.Tags, Summary: m.Summary, Pinned: m.Pinned, Locked: m.Locked,
+			UpdatedByType: m.UpdatedByType, UpdatedBy: m.UpdatedBy,
+			OpenFlagsCount: m.OpenFlagsCount, UpdatedAt: m.UpdatedAt,
 		})
 	}
 	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_memories", "memory", "*", "allow", fmt.Sprintf("count=%d", len(briefs)), false)
@@ -863,7 +901,85 @@ func execMCPGetMemory(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 		return mcpToolJSON(map[string]string{"error": "未找到对应记忆条目: " + args.Slug}, true)
 	}
 	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", m.Slug, "allow", "", false)
-	return mcpToolJSON(m, false)
+
+	type memoryGetPayload struct {
+		*VaultMemory
+		GovernanceNotice string `json:"governance_notice,omitempty"`
+	}
+	notice := ""
+	switch {
+	case m.OpenFlagsCount > 0:
+		notice = fmt.Sprintf("⚠️ 该记忆存在 %d 条未处理存疑吹哨标记，请先查看 open_flags 并以当前代码/实机核实为准，严禁盲信。", m.OpenFlagsCount)
+	case m.Locked:
+		notice = "该记忆已由管理员锁定（locked=true），Agent 不可直接覆写；若发现与实机/代码冲突，请调用 flag_memory 标记存疑。"
+	case m.UpdatedByType == "agent_token":
+		who := m.UpdatedBy
+		if who == "" {
+			who = "unknown-agent"
+		}
+		notice = fmt.Sprintf("提示：该记忆最近由 Agent (%s) 写入，涉及源码/端口/配置等事实请以当前真实环境为准；如有误可修正或调用 flag_memory。", who)
+	}
+	return mcpToolJSON(memoryGetPayload{VaultMemory: m, GovernanceNotice: notice}, false)
+}
+
+func execMCPFlagMemory(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("memory:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.flag_memory", "memory", "", "deny", "missing_scope_memory_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
+	}
+	var args struct {
+		Slug         string `json:"slug"`
+		Reason       string `json:"reason"`
+		Evidence     string `json:"evidence"`
+		SuggestedFix string `json:"suggested_fix"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return mcpToolJSON(map[string]string{"error": "参数 JSON 格式无效"}, true)
+	}
+	slug := strings.TrimSpace(args.Slug)
+	if slug == "" {
+		return mcpToolJSON(map[string]string{"error": "slug 参数不能为空"}, true)
+	}
+	if vaultContainsPrivateKey(args.Reason) || vaultContainsPrivateKey(args.Evidence) || vaultContainsPrivateKey(args.SuggestedFix) {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.flag_memory", "memory", slug, "deny", "private_key_blocked", true)
+		return mcpToolJSON(map[string]string{"error": "检测到私钥内容，禁止写入存疑标记"}, true)
+	}
+	flag, createdNew, err := vaultStore.CreateMemoryFlag(slug, args.Reason, args.Evidence, args.SuggestedFix, "agent_token", tok.Name)
+	if err != nil {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.flag_memory", "memory", slug, "deny", err.Error(), true)
+		return mcpToolJSON(map[string]string{"error": err.Error()}, true)
+	}
+	detail := "new"
+	if !createdNew {
+		detail = "deduped"
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.flag_memory", "memory", flag.Slug, "allow", detail+": "+flag.Reason, true)
+	msg := "已提交存疑吹哨标记，其他 Agent 读取该记忆时会收到警示，管理员可在 /vault.html 核实处理"
+	if !createdNew {
+		msg = "已存在相同的未处理存疑标记，已自动去重复用"
+	}
+	return mcpToolJSON(map[string]interface{}{
+		"flag":         flag,
+		"deduplicated": !createdNew,
+		"message":      msg,
+	}, false)
+}
+
+func execMCPAuditMemories(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("memory:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.audit_memories", "memory", "*", "deny", "missing_scope_memory_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
+	}
+	var args struct {
+		StaleDays int `json:"stale_days"`
+	}
+	_ = json.Unmarshal(raw, &args)
+	report, err := vaultStore.RunMemoryAudit(args.StaleDays)
+	if err != nil {
+		return mcpToolJSON(map[string]string{"error": "执行记忆库静态体检失败"}, true)
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.audit_memories", "memory", "*", "allow", fmt.Sprintf("findings=%d", len(report.Findings)), false)
+	return mcpToolJSON(report, false)
 }
 
 func execMCPUpsertMemory(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
@@ -904,6 +1020,15 @@ func execMCPUpsertMemory(raw json.RawMessage, tok *VaultToken, clientIP string) 
 		Content:  args.Content,
 	}, args.Append, tok.Name, reasonNote)
 	if err != nil {
+		if errors.Is(err, vaultErrLocked) {
+			vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.upsert_memory", "memory", slug, "deny", "memory_locked", true)
+			return mcpToolJSON(map[string]string{
+				"error":  err.Error(),
+				"reason": "memory_locked",
+				"slug":   slug,
+				"hint":   "该条目已锁定，请改用 flag_memory(slug, reason, evidence, suggested_fix) 提交纠错建议",
+			}, true)
+		}
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.upsert_memory", "memory", slug, "deny", "invalid_input", true)
 		return mcpToolJSON(map[string]string{"error": err.Error()}, true)
 	}
@@ -914,15 +1039,18 @@ func execMCPUpsertMemory(raw json.RawMessage, tok *VaultToken, clientIP string) 
 	}
 	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.upsert_memory", "memory", mem.Slug, "allow", auditDetail, true)
 	return mcpToolJSON(map[string]interface{}{
-		"operation":  op,
-		"id":         mem.ID,
-		"slug":       mem.Slug,
-		"title":      mem.Title,
-		"category":   mem.Category,
-		"tags":       mem.Tags,
-		"pinned":     mem.Pinned,
-		"updated_at": mem.UpdatedAt,
-		"message":    "已同步到家庭服务器共享记忆（旧版本已自动留存快照），所有接入 home-vault 的 Agent 立即可见",
+		"operation":       op,
+		"id":              mem.ID,
+		"slug":            mem.Slug,
+		"title":           mem.Title,
+		"category":        mem.Category,
+		"tags":            mem.Tags,
+		"pinned":          mem.Pinned,
+		"locked":          mem.Locked,
+		"updated_by_type": mem.UpdatedByType,
+		"updated_by":      mem.UpdatedBy,
+		"updated_at":      mem.UpdatedAt,
+		"message":         "已同步到家庭服务器共享记忆（旧版本已自动留存快照，并记录修改来源），所有接入 home-vault 的 Agent 立即可见",
 	}, false)
 }
 
@@ -1353,7 +1481,7 @@ func execMCPGetSecret(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 
 func runVaultCLI(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: server-status vault-cli <token-create|server-upsert|memory-upsert|prompt-upsert> ...")
+		fmt.Fprintln(os.Stderr, "用法: server-status vault-cli <token-create|server-upsert|memory-upsert|memory-lock|memory-audit|prompt-upsert> ...")
 		return 2
 	}
 	st, err := NewVaultStore(dataRoot() + string(os.PathSeparator) + "agent_vault.db")
@@ -1426,8 +1554,16 @@ func runVaultCLI(args []string) int {
 			fmt.Fprintf(os.Stderr, "解析 JSON 失败: %v\n", err)
 			return 1
 		}
+		var rawFields map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &rawFields)
 		if existing, err := st.GetMemoryBySlugOrID(in.Slug); err == nil {
-			updated, uerr := st.UpdateMemoryWithActor(existing.ID, in, "web_user", "cli_root", "cli.upsert")
+			if _, hasLocked := rawFields["locked"]; !hasLocked {
+				in.Locked = existing.Locked
+			}
+			if _, hasPinned := rawFields["pinned"]; !hasPinned {
+				in.Pinned = existing.Pinned
+			}
+			updated, uerr := st.UpdateMemoryWithActor(existing.ID, in, "cli_root", "cli_root", "cli.upsert")
 			if uerr != nil {
 				fmt.Fprintf(os.Stderr, "更新记忆失败: %v\n", uerr)
 				return 1
@@ -1436,13 +1572,39 @@ func runVaultCLI(args []string) int {
 			_ = json.NewEncoder(os.Stdout).Encode(updated)
 			return 0
 		}
-		created, err := st.CreateMemory(in)
+		created, err := st.CreateMemoryWithActor(in, "cli_root", "cli_root")
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "创建记忆失败: %v\n", err)
 			return 1
 		}
 		st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "memory.create", "memory", created.Slug, "allow", "cli_upsert", true)
 		_ = json.NewEncoder(os.Stdout).Encode(created)
+		return 0
+
+	case "memory-lock":
+		if len(args) < 3 {
+			fmt.Fprintln(os.Stderr, "用法: server-status vault-cli memory-lock <slug> <true|false>")
+			return 2
+		}
+		locked := strings.EqualFold(args[2], "true") || args[2] == "1" || strings.EqualFold(args[2], "lock")
+		updated, err := st.SetMemoryLocked(args[1], locked)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "设置记忆锁定状态失败: %v\n", err)
+			return 1
+		}
+		st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "memory.lock", "memory", updated.Slug, "allow", fmt.Sprintf("locked=%v", updated.Locked), true)
+		_ = json.NewEncoder(os.Stdout).Encode(updated)
+		return 0
+
+	case "memory-audit":
+		report, err := st.RunMemoryAudit(60)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "执行记忆静态体检失败: %v\n", err)
+			return 1
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(report)
 		return 0
 
 	case "prompt-upsert":

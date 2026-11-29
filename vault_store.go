@@ -45,6 +45,9 @@ const (
 	vaultMaxHandoffItems    = 30
 	vaultMaxPromptArgs      = 12
 	vaultMaxRevisionsPerMem = 20
+	vaultMaxOpenFlagsPerMem = 20
+	vaultMaxFlagReasonLen   = 300
+	vaultMaxFlagEvidenceLen = 2000
 	vaultMaxAuditRows       = 5000
 	vaultTokenPrefixTag     = "svt_"
 )
@@ -53,6 +56,7 @@ var (
 	vaultErrNotFound      = errors.New("记录不存在")
 	vaultErrConflict      = errors.New("标识已存在")
 	vaultErrInvalidArg    = errors.New("参数无效")
+	vaultErrLocked        = errors.New("该记忆已锁定")
 	vaultErrTokenAuth     = errors.New("令牌无效或已过期")
 	vaultIdentifierRe     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,79}$`)
 	vaultPromptArgRe      = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_-]{0,47}$`)
@@ -63,6 +67,7 @@ var (
 	vaultValidAuthMeth    = map[string]bool{"key": true, "password": true, "ref": true, "other": true}
 	vaultValidScope       = map[string]bool{"server:read": true, "memory:read": true, "memory:write": true, "secret:read": true, "ops:read": true}
 	vaultValidHandoffStat = map[string]bool{"in_progress": true, "blocked": true, "ready_for_review": true, "done": true, "archived": true}
+	vaultValidFlagStat    = map[string]bool{"open": true, "resolved": true, "dismissed": true}
 	vaultPrivateKeyRe     = regexp.MustCompile(`(?i)-----\s*BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY\s*-----`)
 	vaultDefaultEncrypt   = "server_status_user_data_encryption_key_2024"
 )
@@ -98,16 +103,39 @@ type VaultServer struct {
 
 // VaultMemory 跨 Agent 共享记忆条目
 type VaultMemory struct {
-	ID        string   `json:"id"`
-	Slug      string   `json:"slug"`
-	Title     string   `json:"title"`
-	Category  string   `json:"category"`
-	Tags      []string `json:"tags"`
-	Summary   string   `json:"summary,omitempty"`
-	Content   string   `json:"content"`
-	Pinned    bool     `json:"pinned"`
-	CreatedAt string   `json:"created_at"`
-	UpdatedAt string   `json:"updated_at"`
+	ID             string            `json:"id"`
+	Slug           string            `json:"slug"`
+	Title          string            `json:"title"`
+	Category       string            `json:"category"`
+	Tags           []string          `json:"tags"`
+	Summary        string            `json:"summary,omitempty"`
+	Content        string            `json:"content"`
+	Pinned         bool              `json:"pinned"`
+	Locked         bool              `json:"locked"`
+	UpdatedByType  string            `json:"updated_by_type,omitempty"`
+	UpdatedBy      string            `json:"updated_by,omitempty"`
+	OpenFlagsCount int               `json:"open_flags_count"`
+	OpenFlags      []VaultMemoryFlag `json:"open_flags,omitempty"`
+	CreatedAt      string            `json:"created_at"`
+	UpdatedAt      string            `json:"updated_at"`
+}
+
+// VaultMemoryFlag 共享记忆存疑/冲突吹哨标记（只读 Agent 亦可提交，供人工或质检复核）
+type VaultMemoryFlag struct {
+	ID           string `json:"id"`
+	MemoryID     string `json:"memory_id"`
+	Slug         string `json:"slug"`
+	MemoryTitle  string `json:"memory_title,omitempty"`
+	Status       string `json:"status"` // open / resolved / dismissed
+	Reason       string `json:"reason"`
+	Evidence     string `json:"evidence,omitempty"`
+	SuggestedFix string `json:"suggested_fix,omitempty"`
+	ReporterType string `json:"reporter_type"`
+	ReporterName string `json:"reporter_name"`
+	ResolvedBy   string `json:"resolved_by,omitempty"`
+	ResolveNote  string `json:"resolve_note,omitempty"`
+	CreatedAt    string `json:"created_at"`
+	ResolvedAt   string `json:"resolved_at,omitempty"`
 }
 
 // VaultMemoryRevision 共享记忆历史版本快照（每次更新前自动留档，支持 Diff 与一键回滚）
@@ -250,17 +278,22 @@ type VaultAccessLog struct {
 
 // VaultSummary 概览统计
 type VaultSummary struct {
-	ServersCount              int  `json:"servers_count"`
-	MemoriesCount             int  `json:"memories_count"`
-	ActiveHandoffsCount       int  `json:"active_handoffs_count"`
-	PromptsCount              int  `json:"prompts_count"`
-	SecretsCount              int  `json:"secrets_count"`
-	AgentReadableSecretsCount int  `json:"agent_readable_secrets_count"`
-	ExpiringSecretsCount      int  `json:"expiring_secrets_count"`
-	ActiveTokensCount         int  `json:"active_tokens_count"`
-	RecentDenyCount           int  `json:"recent_deny_count"`
-	EncryptKeyConfigured      bool `json:"encrypt_key_configured"`
-	AlertEmailConfigured      bool `json:"alert_email_configured"`
+	ServersCount              int    `json:"servers_count"`
+	MemoriesCount             int    `json:"memories_count"`
+	LockedMemoriesCount       int    `json:"locked_memories_count"`
+	FlaggedMemoriesCount      int    `json:"flagged_memories_count"`
+	OpenFlagsCount            int    `json:"open_flags_count"`
+	ActiveHandoffsCount       int    `json:"active_handoffs_count"`
+	PromptsCount              int    `json:"prompts_count"`
+	SecretsCount              int    `json:"secrets_count"`
+	AgentReadableSecretsCount int    `json:"agent_readable_secrets_count"`
+	ExpiringSecretsCount      int    `json:"expiring_secrets_count"`
+	ActiveTokensCount         int    `json:"active_tokens_count"`
+	RecentDenyCount           int    `json:"recent_deny_count"`
+	EncryptKeyConfigured      bool   `json:"encrypt_key_configured"`
+	AlertEmailConfigured      bool   `json:"alert_email_configured"`
+	DailyDigestEnabled        bool   `json:"daily_digest_enabled"`
+	DailyDigestLastSentAt     string `json:"daily_digest_last_sent_at,omitempty"`
 }
 
 // VaultSearchHit 跨类型检索命中结果（绝不包含密钥明文）
@@ -475,13 +508,171 @@ func (s *VaultStore) migrate() error {
 			updated_at TEXT NOT NULL
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_vault_prompts_enabled ON vault_prompts(enabled, category, name);`,
+		`CREATE TABLE IF NOT EXISTS vault_memory_flags (
+			id TEXT PRIMARY KEY,
+			memory_id TEXT NOT NULL,
+			slug TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT 'open',
+			reason TEXT NOT NULL,
+			evidence TEXT NOT NULL DEFAULT '',
+			suggested_fix TEXT NOT NULL DEFAULT '',
+			reporter_type TEXT NOT NULL DEFAULT 'agent_token',
+			reporter_name TEXT NOT NULL DEFAULT '',
+			resolved_by TEXT NOT NULL DEFAULT '',
+			resolve_note TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			resolved_at TEXT NOT NULL DEFAULT '',
+			FOREIGN KEY(memory_id) REFERENCES vault_memories(id) ON DELETE CASCADE
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_mem_flags_mid ON vault_memory_flags(memory_id, status, created_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_mem_flags_status ON vault_memory_flags(status, created_at DESC);`,
+		`CREATE TABLE IF NOT EXISTS vault_meta (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
 		}
 	}
+	// 增量幂等迁移：为存量 vault_memories 表补齐锁定保护与修改来源列
+	for _, col := range []struct {
+		name string
+		ddl  string
+	}{
+		{"locked", `ALTER TABLE vault_memories ADD COLUMN locked INTEGER NOT NULL DEFAULT 0`},
+		{"updated_by_type", `ALTER TABLE vault_memories ADD COLUMN updated_by_type TEXT NOT NULL DEFAULT ''`},
+		{"updated_by", `ALTER TABLE vault_memories ADD COLUMN updated_by TEXT NOT NULL DEFAULT ''`},
+	} {
+		if err := s.ensureColumn("vault_memories", col.name, col.ddl); err != nil {
+			return err
+		}
+	}
+	// 利用已有历史快照回填缺失的最近修改来源（仅回填 updated_by 为空的旧行）
+	_, _ = s.db.Exec(`
+		UPDATE vault_memories
+		SET updated_by_type = COALESCE((SELECT r.actor_type FROM vault_memory_revisions r WHERE r.memory_id = vault_memories.id ORDER BY r.version DESC LIMIT 1), ''),
+		    updated_by      = COALESCE((SELECT r.actor_name FROM vault_memory_revisions r WHERE r.memory_id = vault_memories.id ORDER BY r.version DESC LIMIT 1), '')
+		WHERE updated_by = '' AND EXISTS (SELECT 1 FROM vault_memory_revisions r WHERE r.memory_id = vault_memories.id)
+	`)
+	s.seedBuiltinPrompts()
 	return nil
+}
+
+// seedBuiltinPrompts 幂等预置内置系统级 Prompt 模板（仅当同名模板不存在时写入，不覆盖用户自定义修改）
+func (s *VaultStore) seedBuiltinPrompts() {
+	if s == nil || s.db == nil {
+		return
+	}
+	var exists int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM vault_prompts WHERE name = ?`, "memory-quality-audit").Scan(&exists); err != nil || exists > 0 {
+		return
+	}
+	now := vaultNowUTC()
+	argsJSON := vaultMarshalJSON([]VaultPromptArg{
+		{Name: "scope", Description: "本次重点巡检范围（如 all / server-status / 某分类，留空默认全库）", Required: false},
+		{Name: "stale_days", Description: "判定长期未核验记忆的天数阈值（默认 60）", Required: false},
+	}, "[]")
+	tagsJSON := vaultMarshalJSON([]string{"memory", "audit", "quality", "home-vault"}, "[]")
+	tmpl := `你现在担任 home-vault 共享记忆库的质检审计师。请按以下流程对共享记忆库执行一次严谨的交叉对账与质检，重点巡检范围：` + "`" + `{{scope}}` + "`" + `（留空则全库巡检），超期未核验阈值：` + "`" + `{{stale_days}}` + "`" + ` 天（留空默认 60 天）。
+
+## 核心铁律（不可违背）
+1. **代码/实机高于记忆**：共享记忆仅作上下文线索而非绝对真理；凡涉及源码、路径、端口、配置、Git 分支/提交或线上运行状态，一律以当前仓库代码与实机探测结果为准。
+2. **冲突必报、只出提案**：未经用户确认，严禁直接覆写任何记忆正文，更不可尝试绕过 ` + "`" + `locked=true` + "`" + ` 核心条目；发现高置信度错误或过时内容时，必须附实测依据并调用 ` + "`" + `flag_memory` + "`" + ` 吹哨落档。
+3. **严守安全红线**：若在普通记忆中发现疑似明文密码、API Key、Token 或私钥，严禁在报告中回显原文，仅报告 slug、位置与凭据类型并建议迁移至「加密密钥」Tab。
+
+## 质检执行步骤
+1. **静态体检**：先调用 ` + "`" + `audit_memories` + "`" + `（传入 ` + "`" + `stale_days` + "`" + `，默认 60）获取全库确定性体检清单（控制字符污染、疑似明文凭证、未解决存疑、重复标题、空正文、Append 膨胀、超期未核验）。
+2. **存疑与近期变更盘点**：调用 ` + "`" + `list_memories(flagged_only=true)` + "`" + ` 查看全部待核存疑条目，再调用 ` + "`" + `list_memories(limit=50)` + "`" + ` 重点排查最近由 Agent 写入（` + "`" + `updated_by_type="agent_token"` + "`" + `）以及与 ` + "`" + `{{scope}}` + "`" + ` 相关的条目。
+3. **代码与实机交叉对账**：
+   - 对项目类记忆：结合本机仓库目录、最新 Git log、配置文件与路由/表结构核验关键描述是否仍与现状一致。
+   - 对服务器/运维类记忆：若当前令牌具备 ` + "`" + `ops:read` + "`" + `，调用 ` + "`" + `server_health` + "`" + `、` + "`" + `docker_status` + "`" + `、` + "`" + `ports_and_services` + "`" + `、` + "`" + `recent_alerts` + "`" + ` 与记忆中的端口、容器、服务状态逐项比对。
+4. **吹哨落档**：对已确认与代码/实机不符、或已锁定但需修订的记忆，调用 ` + "`" + `flag_memory(slug, reason, evidence, suggested_fix)` + "`" + ` 记录实测依据（文件路径/行号/commit/命令输出摘要）与建议修订内容。
+
+## 输出格式：《home-vault 共享记忆质检与修订提案》
+请用简体中文按以下四个分组输出可执行提案（每条注明 ` + "`" + `slug` + "`" + `、问题类型、实测依据、建议动作：` + "`" + `修正` + "`" + ` / ` + "`" + `合并` + "`" + ` / ` + "`" + `归档删除` + "`" + ` / ` + "`" + `加锁保护` + "`" + ` / ` + "`" + `驳回存疑` + "`" + `）：
+1. **高危阻断项**（控制字符/转义损坏、疑似明文凭据、与代码/实机严重冲突的事实错误）
+2. **待核存疑（open_flags）核验结论**（逐条给出核实结果与推荐处理动作）
+3. **膨胀 / 重复 / 过时条目整理建议**（需要压缩合并的 Append 堆叠条目、重复标题或已结案临时记忆）
+4. **核心条目锁定保护建议**（建议设为 ` + "`" + `locked=true` + "`" + ` 防止被 Agent 误覆写的核心规范与拓扑条目）
+
+最后询问用户确认哪些提案需要立即落地，等待确认后再执行具体修订。`
+	_, _ = s.db.Exec(`
+		INSERT OR IGNORE INTO vault_prompts (
+			id, name, title, category, description, tags_json, arguments_json, template, enabled, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+		vaultRandomID("prm"),
+		"memory-quality-audit",
+		"共享记忆库全量质检与实机交叉对账",
+		"ops",
+		"定期交叉核验 home-vault 共享记忆与仓库源码/线上实机状态，输出结构化修订提案（只提建议，不盲目覆写锁定核心条目）",
+		tagsJSON,
+		argsJSON,
+		tmpl,
+		now,
+		now,
+	)
+}
+
+
+func (s *VaultStore) ensureColumn(table, column, alterDDL string) error {
+	rows, err := s.db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if strings.EqualFold(name, column) {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(alterDDL)
+	return err
+}
+
+// GetMeta 读取 vault_meta 键值（不存在返回空字符串与 nil）
+func (s *VaultStore) GetMeta(key string) (string, error) {
+	if s == nil || s.db == nil {
+		return "", nil
+	}
+	var val string
+	err := s.db.QueryRow(`SELECT value FROM vault_meta WHERE key = ? LIMIT 1`, strings.TrimSpace(key)).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return val, err
+}
+
+// SetMeta 写入或更新 vault_meta 键值
+func (s *VaultStore) SetMeta(key, value string) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return vaultErrInvalidArg
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`
+		INSERT INTO vault_meta (key, value, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		key, value, vaultNowUTC(),
+	)
+	return err
 }
 
 // ==================== 加密、脱敏与基础工具 ====================
@@ -916,6 +1107,23 @@ func (s *VaultStore) DeleteServer(id string) (*VaultServer, error) {
 
 // ==================== 共享记忆 CRUD ====================
 
+// vaultFindControlChars 检测文本中不应出现的异常 ASCII 控制字符（如 \0/\a/\b/\v/\f，常见于脚本或 JSON 转义损坏）
+func vaultFindControlChars(text string) []byte {
+	seen := make(map[byte]struct{})
+	out := make([]byte, 0)
+	for i := 0; i < len(text); i++ {
+		b := text[i]
+		if b < 0x20 && b != '\n' && b != '\r' && b != '\t' {
+			if _, ok := seen[b]; !ok {
+				seen[b] = struct{}{}
+				out = append(out, b)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
 func normalizeVaultMemory(in *VaultMemory) error {
 	slug, err := vaultValidateIdentifier(in.Slug, "标识 slug")
 	if err != nil {
@@ -941,30 +1149,51 @@ func normalizeVaultMemory(in *VaultMemory) error {
 	if len(in.Content) > vaultMaxContentBytes {
 		return fmt.Errorf("%w: 正文超过 128KB 限制", vaultErrInvalidArg)
 	}
+	if bad := vaultFindControlChars(in.Title + "\n" + in.Summary + "\n" + in.Content); len(bad) > 0 {
+		codes := make([]string, 0, len(bad))
+		for _, b := range bad {
+			codes = append(codes, fmt.Sprintf("0x%02x", b))
+		}
+		return fmt.Errorf("%w: 文本包含异常控制字符 (%s)，常见于反斜杠转义错误，请检查清理后再保存", vaultErrInvalidArg, strings.Join(codes, ", "))
+	}
 	return nil
 }
 
 func scanVaultMemory(scan func(dest ...interface{}) error) (*VaultMemory, error) {
 	var m VaultMemory
 	var tagsJSON string
-	var pinned int
+	var pinned, locked int
 	if err := scan(
 		&m.ID, &m.Slug, &m.Title, &m.Category, &tagsJSON,
-		&m.Summary, &m.Content, &pinned, &m.CreatedAt, &m.UpdatedAt,
+		&m.Summary, &m.Content, &pinned, &locked,
+		&m.UpdatedByType, &m.UpdatedBy, &m.OpenFlagsCount,
+		&m.CreatedAt, &m.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
 	m.Tags = vaultUnmarshalStringSlice(tagsJSON)
 	m.Pinned = pinned != 0
+	m.Locked = locked != 0
 	return &m, nil
 }
 
+const vaultMemorySelectCols = `
+	m.id, m.slug, m.title, m.category, m.tags_json, m.summary, m.content,
+	m.pinned, m.locked, m.updated_by_type, m.updated_by,
+	(SELECT COUNT(*) FROM vault_memory_flags f WHERE f.memory_id = m.id AND f.status = 'open') AS open_flags_count,
+	m.created_at, m.updated_at`
+
 // ListMemories 列出记忆条目
 func (s *VaultStore) ListMemories(category, tag, query string, limit int) ([]VaultMemory, error) {
+	return s.ListMemoriesFiltered(category, tag, query, false, false, "", limit)
+}
+
+// ListMemoriesFiltered 列出记忆条目（支持按存疑状态、锁定状态与最后修改来源类型过滤）
+func (s *VaultStore) ListMemoriesFiltered(category, tag, query string, flaggedOnly, lockedOnly bool, updatedByType string, limit int) ([]VaultMemory, error) {
 	rows, err := s.db.Query(`
-		SELECT id, slug, title, category, tags_json, summary, content, pinned, created_at, updated_at
-		FROM vault_memories
-		ORDER BY pinned DESC, updated_at DESC, slug ASC`)
+		SELECT ` + vaultMemorySelectCols + `
+		FROM vault_memories m
+		ORDER BY open_flags_count DESC, m.pinned DESC, m.updated_at DESC, m.slug ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -973,12 +1202,22 @@ func (s *VaultStore) ListMemories(category, tag, query string, limit int) ([]Vau
 	category = strings.ToLower(strings.TrimSpace(category))
 	tag = strings.ToLower(strings.TrimSpace(tag))
 	q := strings.ToLower(strings.TrimSpace(query))
+	updatedByType = strings.ToLower(strings.TrimSpace(updatedByType))
 
 	out := make([]VaultMemory, 0, 32)
 	for rows.Next() {
 		m, err := scanVaultMemory(rows.Scan)
 		if err != nil {
 			return nil, err
+		}
+		if flaggedOnly && m.OpenFlagsCount == 0 {
+			continue
+		}
+		if lockedOnly && !m.Locked {
+			continue
+		}
+		if updatedByType != "" && strings.ToLower(m.UpdatedByType) != updatedByType {
+			continue
 		}
 		if category != "" && m.Category != category {
 			continue
@@ -1001,7 +1240,8 @@ func vaultMemoryMatches(m *VaultMemory, q string) bool {
 	if strings.Contains(strings.ToLower(m.Slug), q) ||
 		strings.Contains(strings.ToLower(m.Title), q) ||
 		strings.Contains(strings.ToLower(m.Summary), q) ||
-		strings.Contains(strings.ToLower(m.Content), q) {
+		strings.Contains(strings.ToLower(m.Content), q) ||
+		strings.Contains(strings.ToLower(m.UpdatedBy), q) {
 		return true
 	}
 	for _, t := range m.Tags {
@@ -1012,26 +1252,39 @@ func vaultMemoryMatches(m *VaultMemory, q string) bool {
 	return false
 }
 
-// GetMemoryBySlugOrID 按 slug 或 id 查询记忆详情
+// GetMemoryBySlugOrID 按 slug 或 id 查询记忆详情（附带未解决的存疑吹哨标记）
 func (s *VaultStore) GetMemoryBySlugOrID(key string) (*VaultMemory, error) {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return nil, vaultErrInvalidArg
 	}
 	row := s.db.QueryRow(`
-		SELECT id, slug, title, category, tags_json, summary, content, pinned, created_at, updated_at
-		FROM vault_memories
-		WHERE slug = ? OR id = ?
+		SELECT `+vaultMemorySelectCols+`
+		FROM vault_memories m
+		WHERE m.slug = ? OR m.id = ?
 		LIMIT 1`, key, key)
 	m, err := scanVaultMemory(row.Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, vaultErrNotFound
 	}
-	return m, err
+	if err != nil {
+		return nil, err
+	}
+	if m.OpenFlagsCount > 0 {
+		if flags, ferr := s.listMemoryFlagsByID(m.ID, "open", vaultMaxOpenFlagsPerMem); ferr == nil && len(flags) > 0 {
+			m.OpenFlags = flags
+		}
+	}
+	return m, nil
 }
 
-// CreateMemory 新增记忆
+// CreateMemory 新增记忆（默认记为 web_user）
 func (s *VaultStore) CreateMemory(in VaultMemory) (*VaultMemory, error) {
+	return s.CreateMemoryWithActor(in, "web_user", "")
+}
+
+// CreateMemoryWithActor 新增记忆并记录创建者来源（updated_by_type / updated_by）
+func (s *VaultStore) CreateMemoryWithActor(in VaultMemory, actorType, actorName string) (*VaultMemory, error) {
 	if err := normalizeVaultMemory(&in); err != nil {
 		return nil, err
 	}
@@ -1039,19 +1292,30 @@ func (s *VaultStore) CreateMemory(in VaultMemory) (*VaultMemory, error) {
 	in.ID = vaultRandomID("mem")
 	in.CreatedAt = now
 	in.UpdatedAt = now
+	if actorType == "" {
+		actorType = "web_user"
+	}
+	in.UpdatedByType = actorType
+	in.UpdatedBy = strings.TrimSpace(actorName)
 	pinned := 0
 	if in.Pinned {
 		pinned = 1
+	}
+	locked := 0
+	if in.Locked {
+		locked = 1
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`
 		INSERT INTO vault_memories (
-			id, slug, title, category, tags_json, summary, content, pinned, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, slug, title, category, tags_json, summary, content, pinned, locked,
+			updated_by_type, updated_by, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		in.ID, in.Slug, in.Title, in.Category, vaultMarshalJSON(in.Tags, "[]"),
-		in.Summary, in.Content, pinned, in.CreatedAt, in.UpdatedAt,
+		in.Summary, in.Content, pinned, locked,
+		in.UpdatedByType, in.UpdatedBy, in.CreatedAt, in.UpdatedAt,
 	)
 	if err != nil {
 		if vaultIsUniqueErr(err) {
@@ -1085,9 +1349,14 @@ func (s *VaultStore) UpdateMemoryWithActor(id string, in VaultMemory, actorType,
 	if in.Pinned {
 		pinned = 1
 	}
+	locked := 0
+	if in.Locked {
+		locked = 1
+	}
 	if actorType == "" {
 		actorType = "web_user"
 	}
+	actorName = strings.TrimSpace(actorName)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1129,12 +1398,20 @@ func (s *VaultStore) UpdateMemoryWithActor(id string, in VaultMemory, actorType,
 			)`, existing.ID, existing.ID, vaultMaxRevisionsPerMem)
 	}
 
+	nextActorType := existing.UpdatedByType
+	nextActorName := existing.UpdatedBy
+	if changed || nextActorType == "" {
+		nextActorType = actorType
+		nextActorName = actorName
+	}
+
 	res, err := tx.Exec(`
 		UPDATE vault_memories
-		SET slug = ?, title = ?, category = ?, tags_json = ?, summary = ?, content = ?, pinned = ?, updated_at = ?
+		SET slug = ?, title = ?, category = ?, tags_json = ?, summary = ?, content = ?,
+		    pinned = ?, locked = ?, updated_by_type = ?, updated_by = ?, updated_at = ?
 		WHERE id = ?`,
 		in.Slug, in.Title, in.Category, vaultMarshalJSON(in.Tags, "[]"),
-		in.Summary, in.Content, pinned, now, existing.ID,
+		in.Summary, in.Content, pinned, locked, nextActorType, nextActorName, now, existing.ID,
 	)
 	if err != nil {
 		if vaultIsUniqueErr(err) {
@@ -1149,6 +1426,25 @@ func (s *VaultStore) UpdateMemoryWithActor(id string, in VaultMemory, actorType,
 		return nil, err
 	}
 	tx = nil
+	return s.GetMemoryBySlugOrID(existing.ID)
+}
+
+// SetMemoryLocked 快捷切换核心记忆的锁定保护状态（不影响内容来源追踪与快照）
+func (s *VaultStore) SetMemoryLocked(idOrSlug string, locked bool) (*VaultMemory, error) {
+	existing, err := s.GetMemoryBySlugOrID(idOrSlug)
+	if err != nil {
+		return nil, err
+	}
+	val := 0
+	if locked {
+		val = 1
+	}
+	s.mu.Lock()
+	_, err = s.db.Exec(`UPDATE vault_memories SET locked = ? WHERE id = ?`, val, existing.ID)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	return s.GetMemoryBySlugOrID(existing.ID)
 }
 
@@ -1223,6 +1519,7 @@ func (s *VaultStore) RollbackMemoryRevision(memoryIDOrSlug, revisionID, actorNam
 		Summary:  rev.Summary,
 		Content:  rev.Content,
 		Pinned:   mem.Pinned,
+		Locked:   mem.Locked,
 	}, "web_user", actorName, fmt.Sprintf("rollback to v%d", rev.Version))
 	if err != nil {
 		return nil, 0, err
@@ -1237,8 +1534,9 @@ func vaultContainsPrivateKey(text string) bool {
 
 // UpsertMemoryByAgent 供持有 memory:write 权限的 Agent 创建、更新或追加普通共享记忆。
 // 安全与防误覆盖规则：
-//   - 新建记忆强制 pinned=false（仅管理员在 Web 端可置顶）；
-//   - 更新/追加已有记忆时保留原有 pinned 状态并自动留存旧版快照，未传字段沿用原值；
+//   - 新建记忆强制 pinned=false、locked=false（仅管理员在 Web/CLI 可置顶与锁定）；
+//   - 若目标记忆已由管理员锁定（locked=true），拒绝直接覆写或追加，提示改用 flag_memory；
+//   - 更新/追加已有记忆时保留原有 pinned/locked 状态并自动留存旧版快照，未传字段沿用原值；
 //   - appendMode=true 在原正文末尾安全追加段落，避免覆写丢失历史记录；
 //   - 拦截 PEM 私钥等高危凭据，严禁写入普通记忆表。
 func (s *VaultStore) UpsertMemoryByAgent(in VaultMemory, appendMode bool, actorName, changeNote string) (*VaultMemory, string, error) {
@@ -1261,7 +1559,8 @@ func (s *VaultStore) UpsertMemoryByAgent(in VaultMemory, appendMode bool, actorN
 			in.Title = slug
 		}
 		in.Pinned = false
-		created, cerr := s.CreateMemory(in)
+		in.Locked = false
+		created, cerr := s.CreateMemoryWithActor(in, "agent_token", actorName)
 		if cerr != nil {
 			return nil, "", cerr
 		}
@@ -1269,6 +1568,9 @@ func (s *VaultStore) UpsertMemoryByAgent(in VaultMemory, appendMode bool, actorN
 	}
 	if err != nil {
 		return nil, "", err
+	}
+	if existing.Locked {
+		return nil, "", fmt.Errorf("%w: 记忆 %s 已由管理员锁定，禁止 Agent 直接修改或追加；若发现错误或过时，请调用 flag_memory 吹哨标记并附上实测证据与修改建议", vaultErrLocked, existing.Slug)
 	}
 
 	merged := *existing
@@ -1300,8 +1602,9 @@ func (s *VaultStore) UpsertMemoryByAgent(in VaultMemory, appendMode bool, actorN
 	} else {
 		merged.Content = in.Content
 	}
-	// 始终保持管理员原有的 pinned 设置，防止 Agent 篡改置顶状态
+	// 始终保持管理员原有的 pinned / locked 设置，防止 Agent 篡改置顶或锁定状态
 	merged.Pinned = existing.Pinned
+	merged.Locked = existing.Locked
 
 	note := "agent." + op
 	if strings.TrimSpace(changeNote) != "" {
@@ -1312,6 +1615,226 @@ func (s *VaultStore) UpsertMemoryByAgent(in VaultMemory, appendMode bool, actorN
 		return nil, "", uerr
 	}
 	return updated, op, nil
+}
+
+// ==================== 共享记忆存疑吹哨标记（flag_memory）====================
+
+func scanVaultMemoryFlag(scan func(dest ...interface{}) error) (*VaultMemoryFlag, error) {
+	var f VaultMemoryFlag
+	if err := scan(
+		&f.ID, &f.MemoryID, &f.Slug, &f.MemoryTitle, &f.Status,
+		&f.Reason, &f.Evidence, &f.SuggestedFix,
+		&f.ReporterType, &f.ReporterName,
+		&f.ResolvedBy, &f.ResolveNote, &f.CreatedAt, &f.ResolvedAt,
+	); err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+func (s *VaultStore) listMemoryFlagsByID(memoryID, status string, limit int) ([]VaultMemoryFlag, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	where := []string{"f.memory_id = ?"}
+	args := []interface{}{memoryID}
+	if st := strings.ToLower(strings.TrimSpace(status)); st != "" && st != "all" {
+		where = append(where, "f.status = ?")
+		args = append(args, st)
+	}
+	args = append(args, limit)
+	rows, err := s.db.Query(`
+		SELECT f.id, f.memory_id, f.slug, COALESCE(m.title, ''), f.status,
+		       f.reason, f.evidence, f.suggested_fix,
+		       f.reporter_type, f.reporter_name,
+		       f.resolved_by, f.resolve_note, f.created_at, f.resolved_at
+		FROM vault_memory_flags f
+		LEFT JOIN vault_memories m ON m.id = f.memory_id
+		WHERE `+strings.Join(where, " AND ")+`
+		ORDER BY CASE WHEN f.status = 'open' THEN 0 ELSE 1 END, f.created_at DESC
+		LIMIT ?`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]VaultMemoryFlag, 0, 8)
+	for rows.Next() {
+		item, err := scanVaultMemoryFlag(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *item)
+	}
+	return out, rows.Err()
+}
+
+// CreateMemoryFlag 为指定记忆提交存疑/冲突吹哨标记（同一报告者重复提交相同原因时幂等去重）
+func (s *VaultStore) CreateMemoryFlag(memoryIDOrSlug, reason, evidence, suggestedFix, reporterType, reporterName string) (*VaultMemoryFlag, bool, error) {
+	mem, err := s.GetMemoryBySlugOrID(memoryIDOrSlug)
+	if err != nil {
+		return nil, false, err
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" || utf8.RuneCountInString(reason) > vaultMaxFlagReasonLen {
+		return nil, false, fmt.Errorf("%w: 存疑原因 reason 不能为空且不超过 %d 字", vaultErrInvalidArg, vaultMaxFlagReasonLen)
+	}
+	evidence = strings.TrimSpace(evidence)
+	if utf8.RuneCountInString(evidence) > vaultMaxFlagEvidenceLen {
+		return nil, false, fmt.Errorf("%w: 实测依据 evidence 不超过 %d 字", vaultErrInvalidArg, vaultMaxFlagEvidenceLen)
+	}
+	suggestedFix = strings.TrimSpace(suggestedFix)
+	if utf8.RuneCountInString(suggestedFix) > vaultMaxFlagEvidenceLen {
+		return nil, false, fmt.Errorf("%w: 修订建议 suggested_fix 不超过 %d 字", vaultErrInvalidArg, vaultMaxFlagEvidenceLen)
+	}
+	if vaultContainsPrivateKey(reason) || vaultContainsPrivateKey(evidence) || vaultContainsPrivateKey(suggestedFix) {
+		return nil, false, fmt.Errorf("%w: 检测到私钥内容，禁止写入存疑标记", vaultErrInvalidArg)
+	}
+	if bad := vaultFindControlChars(reason + "\n" + evidence + "\n" + suggestedFix); len(bad) > 0 {
+		return nil, false, fmt.Errorf("%w: 标记文本包含异常控制字符，请清理后重试", vaultErrInvalidArg)
+	}
+	if reporterType == "" {
+		reporterType = "agent_token"
+	}
+	reporterName = strings.TrimSpace(reporterName)
+
+	// 幂等去重：同报告者对同记忆已存在相同原因的 open 标记时直接复用
+	existingOpen, err := s.listMemoryFlagsByID(mem.ID, "open", vaultMaxOpenFlagsPerMem+1)
+	if err != nil {
+		return nil, false, err
+	}
+	for i := range existingOpen {
+		if existingOpen[i].ReporterName == reporterName && strings.EqualFold(existingOpen[i].Reason, reason) {
+			return &existingOpen[i], false, nil
+		}
+	}
+	if len(existingOpen) >= vaultMaxOpenFlagsPerMem {
+		return nil, false, fmt.Errorf("%w: 该记忆未处理存疑标记已达上限（%d 条），请等待管理员处理", vaultErrConflict, vaultMaxOpenFlagsPerMem)
+	}
+
+	now := vaultNowUTC()
+	flag := VaultMemoryFlag{
+		ID:           vaultRandomID("mflg"),
+		MemoryID:     mem.ID,
+		Slug:         mem.Slug,
+		MemoryTitle:  mem.Title,
+		Status:       "open",
+		Reason:       reason,
+		Evidence:     evidence,
+		SuggestedFix: suggestedFix,
+		ReporterType: reporterType,
+		ReporterName: reporterName,
+		CreatedAt:    now,
+	}
+
+	s.mu.Lock()
+	_, err = s.db.Exec(`
+		INSERT INTO vault_memory_flags (
+			id, memory_id, slug, status, reason, evidence, suggested_fix,
+			reporter_type, reporter_name, resolved_by, resolve_note, created_at, resolved_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, '')`,
+		flag.ID, flag.MemoryID, flag.Slug, flag.Status,
+		flag.Reason, flag.Evidence, flag.SuggestedFix,
+		flag.ReporterType, flag.ReporterName, flag.CreatedAt,
+	)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, false, err
+	}
+	return &flag, true, nil
+}
+
+// ListMemoryFlags 列出单条记忆或全库的存疑标记
+func (s *VaultStore) ListMemoryFlags(memoryIDOrSlug, status string, limit int) ([]VaultMemoryFlag, error) {
+	if strings.TrimSpace(memoryIDOrSlug) != "" {
+		mem, err := s.GetMemoryBySlugOrID(memoryIDOrSlug)
+		if err != nil {
+			return nil, err
+		}
+		return s.listMemoryFlagsByID(mem.ID, status, limit)
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 80
+	}
+	where := make([]string, 0, 2)
+	args := make([]interface{}, 0, 4)
+	if st := strings.ToLower(strings.TrimSpace(status)); st != "" && st != "all" {
+		where = append(where, "f.status = ?")
+		args = append(args, st)
+	}
+	sqlStr := `
+		SELECT f.id, f.memory_id, f.slug, COALESCE(m.title, ''), f.status,
+		       f.reason, f.evidence, f.suggested_fix,
+		       f.reporter_type, f.reporter_name,
+		       f.resolved_by, f.resolve_note, f.created_at, f.resolved_at
+		FROM vault_memory_flags f
+		LEFT JOIN vault_memories m ON m.id = f.memory_id`
+	if len(where) > 0 {
+		sqlStr += " WHERE " + strings.Join(where, " AND ")
+	}
+	sqlStr += " ORDER BY CASE WHEN f.status = 'open' THEN 0 ELSE 1 END, f.created_at DESC LIMIT ?"
+	args = append(args, limit)
+	rows, err := s.db.Query(sqlStr, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]VaultMemoryFlag, 0, 16)
+	for rows.Next() {
+		item, err := scanVaultMemoryFlag(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *item)
+	}
+	return out, rows.Err()
+}
+
+// ResolveMemoryFlag 管理员核实解决或驳回存疑标记
+func (s *VaultStore) ResolveMemoryFlag(flagID, status, resolvedBy, resolveNote string) (*VaultMemoryFlag, error) {
+	flagID = strings.TrimSpace(flagID)
+	if flagID == "" {
+		return nil, vaultErrInvalidArg
+	}
+	status = strings.ToLower(strings.TrimSpace(status))
+	if status == "" {
+		status = "resolved"
+	}
+	if status != "resolved" && status != "dismissed" {
+		return nil, fmt.Errorf("%w: 状态仅支持 resolved 或 dismissed", vaultErrInvalidArg)
+	}
+	resolveNote = strings.TrimSpace(resolveNote)
+	if utf8.RuneCountInString(resolveNote) > 500 {
+		resolveNote = string([]rune(resolveNote)[:500])
+	}
+	now := vaultNowUTC()
+
+	s.mu.Lock()
+	res, err := s.db.Exec(`
+		UPDATE vault_memory_flags
+		SET status = ?, resolved_by = ?, resolve_note = ?, resolved_at = ?
+		WHERE id = ?`,
+		status, strings.TrimSpace(resolvedBy), resolveNote, now, flagID,
+	)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, vaultErrNotFound
+	}
+	row := s.db.QueryRow(`
+		SELECT f.id, f.memory_id, f.slug, COALESCE(m.title, ''), f.status,
+		       f.reason, f.evidence, f.suggested_fix,
+		       f.reporter_type, f.reporter_name,
+		       f.resolved_by, f.resolve_note, f.created_at, f.resolved_at
+		FROM vault_memory_flags f
+		LEFT JOIN vault_memories m ON m.id = f.memory_id
+		WHERE f.id = ? LIMIT 1`, flagID)
+	item, err := scanVaultMemoryFlag(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, vaultErrNotFound
+	}
+	return item, err
 }
 
 // ==================== 跨 Agent 任务接力棒（Task Handoff）====================
@@ -3193,10 +3716,17 @@ func (s *VaultStore) Summary() (*VaultSummary, error) {
 	}
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_servers`).Scan(&sum.ServersCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memories`).Scan(&sum.MemoriesCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memories WHERE locked = 1`).Scan(&sum.LockedMemoriesCount)
+	_ = s.db.QueryRow(`SELECT COUNT(DISTINCT memory_id) FROM vault_memory_flags WHERE status = 'open'`).Scan(&sum.FlaggedMemoriesCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memory_flags WHERE status = 'open'`).Scan(&sum.OpenFlagsCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_handoffs WHERE status NOT IN ('done', 'archived')`).Scan(&sum.ActiveHandoffsCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_prompts WHERE enabled = 1`).Scan(&sum.PromptsCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_secrets`).Scan(&sum.SecretsCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_secrets WHERE agent_readable = 1`).Scan(&sum.AgentReadableSecretsCount)
+
+	digestCfg := s.GetDigestConfig()
+	sum.DailyDigestEnabled = digestCfg.Enabled
+	sum.DailyDigestLastSentAt = digestCfg.LastSentAt
 
 	now := time.Now().UTC()
 	soon := now.Add(14 * 24 * time.Hour).Format(time.RFC3339)
