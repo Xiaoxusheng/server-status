@@ -1455,6 +1455,8 @@
             const openBootstrapDrawer = (projectInit, sceneInit) => {
                 const proj = projectInit !== undefined ? projectInit : (bootstrapDrawer.project || (handoffs[0] && handoffs[0].project) || '');
                 const sc = sceneInit !== undefined ? sceneInit : (bootstrapDrawer.scene || 'backend_go');
+                setHandoffDetail(null);
+                setMemoryDetail(null);
                 loadBootstrapPreview(proj, sc, bootstrapDrawer.includeFull);
             };
 
