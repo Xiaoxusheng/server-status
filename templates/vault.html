@@ -3663,15 +3663,15 @@
                                                         <div className="toolbar">
                                                             <div className="toolbar-filters" style={{ flexWrap: 'wrap', gap: 8 }}>
                                                                 <Tag color={backupInfo.config && backupInfo.config.enabled ? 'green' : undefined}>
-                                                                    {backupInfo.config && backupInfo.config.enabled ? `每天 ${fmt2(backupInfo.config.hour)}:00 自动备份` : '自动备份已关闭'}
+                                                                    {backupInfo.config && backupInfo.config.enabled ? `每天 ${String(backupInfo.config.hour).padStart(2, '0')}:00 自动备份` : '自动备份已关闭'}
                                                                 </Tag>
                                                                 <Tag color={backupInfo.config && backupInfo.config.remote_ready ? 'blue' : 'default'}>
                                                                     {backupInfo.config && backupInfo.config.remote_ready ? '云盘已配置' : '云盘未配置'}
                                                                 </Tag>
                                                                 <Tag color={backupInfo.encrypted ? 'purple' : 'default'}>{backupInfo.encrypted ? 'AES-256-GCM 加密' : '未加密'}</Tag>
-                                                                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                                                <span style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>
                                                                     {backupInfo.config && backupInfo.config.last_at ? `上次：${fmtTime(backupInfo.config.last_at)} · ${backupInfo.config.last_status || '-'}` : '尚未执行过备份'}
-                                                                </Typography.Text>
+                                                                </span>
                                                             </div>
                                                             <Space size={6}>
                                                                 <Button size="small" icon={<UIIcon name="SettingOutlined" />} onClick={openBackupSettings}>备份设置</Button>
