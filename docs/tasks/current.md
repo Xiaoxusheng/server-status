@@ -37,10 +37,10 @@
 | Phase | 状态 | 提交/Tag |
 |---|---|---|
 | 4 handoffs/prompts FTS 虚表+触发器+混合检索+Ctrl+K 全类型 snippet | done（TestVaultFTSHandoffsPrompts 通过） | commit 1/2 |
-| 4 部署验证 | pending | tag v2.13.0 |
-| 5 审计归档表 + RecordAccessLog 事务化裁剪 + 365 天保留 | pending | commit 3 |
-| 6 OpsDigestSummary + 日报运营摘要 + hasContent 纳入 | pending | commit 4 |
-| 7 vault-cli secret-unused/memory-cold/audit-archive-stats | pending | commit 5 |
+| 4 部署验证 | done（50784cb 上线；MCP 实测 handoff 命中 + prompt template【】高亮） | tag v2.13.0 已推送 |
+| 5 审计归档表 + RecordAccessLog 事务化裁剪 + 365 天保留 | done（TestVaultAuditArchive 通过；保留子查询补 rowid DESC 决断同秒并列） | commit 3 |
+| 6 OpsDigestSummary + 日报运营摘要 + hasContent 纳入 | done（TestVaultOpsDigestSummary/TestVaultDigestOpsSummaryHasContent 通过） | commit 3 |
+| 7 vault-cli secret-unused/memory-cold/audit-archive-stats | done（TestVaultCLIOpsInspect 通过） | commit 3 |
 | 二期部署验证 | pending | tag v2.14.0 |
 | 收尾同步 | pending | |
 
