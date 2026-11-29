@@ -549,7 +549,7 @@ func handleMCPInitialize(req *mcpRequest, tok *VaultToken, clientIP string) *mcp
 
 	instructions := "这是用户的家庭服务器共享知识与密钥库（home-vault）。请优先使用 vault_search / list_servers / list_memories / list_secrets 检索元数据；仅在确实需要某条密钥值时再按名称调用 get_secret，且切勿将明文密钥写入代码仓库、提交记录或公开日志。"
 	if tok.HasScope("memory:read") {
-		instructions += "共享记忆仅作上下文线索而非绝对真理，凡涉及源码、路径、端口、配置或线上实态，一律以代码/实机为准；若发现记忆有误、过时或遇到已锁定核心条目，必须指出冲突并调用 flag_memory 吹哨标记附实测证据。跨 Agent 切换开发同一项目时，优先调用 list_handoffs / get_handoff 读取任务接力棒；执行代码审查、走查、发版或记忆质检时，可通过 MCP Prompts（prompts/list & prompts/get 或 list_prompts & get_prompt）复用团队模板，或调用 audit_memories 执行静态体检。"
+		instructions += "涉及项目开发或运维任务前，建议优先用 get_memory(slugs=[...]) 一次性拉取置顶总纲及对应场景子规范（最多 5 条）。共享记忆仅作上下文线索而非绝对真理，凡涉及源码、路径、端口、配置或线上实态，一律以代码/实机为准；若发现记忆有误、过时或遇到已锁定核心条目，必须指出冲突并调用 flag_memory 吹哨标记附实测证据。跨 Agent 切换开发同一项目时，优先调用 list_handoffs / get_handoff 读取任务接力棒；执行代码审查、走查、发版或记忆质检时，可通过 MCP Prompts（prompts/list & prompts/get 或 list_prompts & get_prompt）复用团队模板，或调用 audit_memories 执行静态体检。"
 	}
 	if tok.HasScope("memory:write") {
 		instructions += "当前令牌已授权 memory:write：沉淀跨项目已实测结论或用户要求记住信息时可调用 upsert_memory 写回共享记忆（更新已有条目优先传 append: true 并在 reason 写明验证依据，已锁定条目不可覆写请改用 flag_memory，严禁写入密码、Token 或私钥）；阶段暂停或准备交接给其他 Agent 时可调用 save_handoff 更新项目接力棒。"
@@ -643,22 +643,22 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 						"query":        map[string]interface{}{"type": "string", "description": "关键词过滤"},
 						"flagged_only": map[string]interface{}{"type": "boolean", "description": "为 true 时仅返回存在未处理存疑标记的记忆"},
 						"locked_only":  map[string]interface{}{"type": "boolean", "description": "为 true 时仅返回已锁定的核心记忆"},
-						"limit":        map[string]interface{}{"type": "integer", "description": "返回上限（默认 20，最大 50）"},
+						"limit":        map[string]interface{}{"type": "integer", "description": "返回上限（默认 50，最大 100）"},
 					},
 				},
 			},
 			mcpToolDef{
 				Name:        "get_memory",
-				Description: "按标识（slug）或 ID 读取单条共享记忆的 Markdown 正文、修改来源、锁定状态与未解决存疑标记；长文档可先用 outline_only=true 查看标题大纲，再用 section 按小节按需读取以节省上下文；include_archive=true 时附带历史归档段落。",
+				Description: "按标识（slug）或 ID 读取单条共享记忆的 Markdown 正文、修改来源、锁定状态与未解决存疑标记；也支持传 slugs 数组（最多 5 条）一次性批量拉取总纲与对应子规范；长文档可先用 outline_only=true 查看标题大纲（不计入被读次数），再用 section 按小节按需读取；include_archive=true 时附带历史归档段落。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
-						"slug":            map[string]interface{}{"type": "string", "description": "记忆唯一标识 slug 或 ID"},
-						"outline_only":    map[string]interface{}{"type": "boolean", "description": "为 true 时仅返回标题大纲（sections 列表，含层级与字数）而不返回完整正文，适合先预览长文档结构"},
-						"section":         map[string]interface{}{"type": "string", "description": "按 Markdown 标题关键字只返回匹配的小节正文（不区分大小写，优先精确匹配，其次子串匹配）"},
+						"slug":            map[string]interface{}{"type": "string", "description": "单条记忆唯一标识 slug 或 ID（与 slugs 二选一）"},
+						"slugs":           map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "批量读取的记忆 slug/ID 列表（最多 5 条），适合一次拉取总纲与对应场景子规范"},
+						"outline_only":    map[string]interface{}{"type": "boolean", "description": "为 true 时仅返回标题大纲（sections 列表，含层级与字数）而不返回完整正文，不计入被读次数"},
+						"section":         map[string]interface{}{"type": "string", "description": "按 Markdown 标题关键字只返回匹配的小节正文（单条读取生效，不区分大小写）"},
 						"include_archive": map[string]interface{}{"type": "boolean", "description": "为 true 时附带该记忆的历史归档段落（默认 false）"},
 					},
-					"required": []string{"slug"},
 				},
 			},
 			mcpToolDef{
@@ -998,10 +998,10 @@ func execMCPListMemories(ctx context.Context, raw json.RawMessage, tok *VaultTok
 		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
 	}
 	if args.Limit <= 0 {
-		args.Limit = 20
-	}
-	if args.Limit > 50 {
 		args.Limit = 50
+	}
+	if args.Limit > 100 {
+		args.Limit = 100
 	}
 	items, err := vaultStore.ListMemoriesFiltered(args.Category, args.Tag, args.Query, args.FlaggedOnly, args.LockedOnly, "", args.Limit)
 	if err != nil {
@@ -1036,49 +1036,33 @@ func execMCPListMemories(ctx context.Context, raw json.RawMessage, tok *VaultTok
 	return mcpToolJSON(map[string]interface{}{"count": len(briefs), "memories": briefs}, false)
 }
 
-func execMCPGetMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
-	if !tok.HasScope("memory:read") {
-		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", "", "deny", "missing_scope_memory_read", true)
-		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
-	}
-	var args struct {
-		Slug           string `json:"slug"`
-		OutlineOnly    bool   `json:"outline_only"`
-		Section        string `json:"section"`
-		IncludeArchive bool   `json:"include_archive"`
-	}
-	if perr := parseMCPArgs(raw, &args); perr != nil {
-		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
-	}
-	if strings.TrimSpace(args.Slug) == "" {
-		return mcpToolJSON(map[string]string{"error": "slug 参数不能为空"}, true)
-	}
-	m, err := vaultStore.GetMemoryBySlugOrID(args.Slug)
-	if err != nil {
-		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", args.Slug, "deny", "not_found", false)
-		return mcpToolJSON(map[string]string{"error": "未找到对应记忆条目: " + args.Slug}, true)
-	}
+type mcpMemoryGetPayload struct {
+	*VaultMemory
+	GovernanceNotice string                 `json:"governance_notice,omitempty"`
+	VerifiedAgeDays  *int                   `json:"verified_age_days,omitempty"`
+	TTLExpired       bool                   `json:"ttl_expired,omitempty"`
+	Sections         []VaultMarkdownSection `json:"sections,omitempty"`
+	MatchedSection   string                 `json:"matched_section,omitempty"`
+	TotalChars       int                    `json:"total_chars,omitempty"`
+	Archives         []VaultMemoryArchive   `json:"archives,omitempty"`
+}
 
-	type memoryGetPayload struct {
-		*VaultMemory
-		GovernanceNotice string                 `json:"governance_notice,omitempty"`
-		VerifiedAgeDays  *int                   `json:"verified_age_days,omitempty"`
-		TTLExpired       bool                   `json:"ttl_expired,omitempty"`
-		Sections         []VaultMarkdownSection `json:"sections,omitempty"`
-		MatchedSection   string                 `json:"matched_section,omitempty"`
-		TotalChars       int                    `json:"total_chars,omitempty"`
-		Archives         []VaultMemoryArchive   `json:"archives,omitempty"`
+func buildMCPMemoryPayload(slug string, outlineOnly bool, secQuery string, includeArchive bool, tok *VaultToken, clientIP string) (*mcpMemoryGetPayload, map[string]interface{}, bool) {
+	m, err := vaultStore.GetMemoryBySlugOrID(slug)
+	if err != nil {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", slug, "deny", "not_found", false)
+		return nil, map[string]interface{}{"error": "未找到对应记忆条目: " + slug}, true
 	}
 	var sections []VaultMarkdownSection
 	matchedSection := ""
 	totalChars := 0
 	modeReason := ""
-	if args.OutlineOnly {
+	if outlineOnly {
 		sections = parseVaultMarkdownSections(m.Content)
 		totalChars = len([]rune(m.Content))
 		m.Content = ""
 		modeReason = "outline_only"
-	} else if secQuery := strings.TrimSpace(args.Section); secQuery != "" {
+	} else if secQuery != "" {
 		allSections := parseVaultMarkdownSections(m.Content)
 		matched, ok := vaultMatchMarkdownSection(allSections, secQuery)
 		if !ok {
@@ -1086,10 +1070,10 @@ func execMCPGetMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 			for _, s := range allSections {
 				avail = append(avail, s.Heading)
 			}
-			return mcpToolJSON(map[string]interface{}{
+			return nil, map[string]interface{}{
 				"error":              fmt.Sprintf("未在记忆 %s 中找到匹配小节 %q", m.Slug, secQuery),
 				"available_sections": avail,
-			}, true)
+			}, false
 		}
 		totalChars = len([]rune(m.Content))
 		m.Content = strings.TrimSpace(m.Content[matched.Start:matched.End])
@@ -1097,12 +1081,16 @@ func execMCPGetMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 		modeReason = "section=" + matched.Heading
 	}
 
-	vaultStore.RecordMemoryRead(m.ID)
-	m.ReadCount++ // 本次读取即计入返回值，避免展示滞后一次
-	m.LastReadAt = vaultNowUTC()
+	// outline_only 仅预览目录结构，不计入正式被读次数（避免先看大纲再读小节导致 read_count 翻倍）
+	if !outlineOnly {
+		vaultStore.RecordMemoryRead(m.ID)
+		m.ReadCount++
+		m.LastReadAt = vaultNowUTC()
+	}
 	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", m.Slug, "allow", modeReason, false)
+
 	var archives []VaultMemoryArchive
-	if args.IncludeArchive {
+	if includeArchive {
 		if list, aerr := vaultStore.ListMemoryArchivesFull(m.ID); aerr == nil {
 			archives = list
 		}
@@ -1144,7 +1132,7 @@ func execMCPGetMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 			}
 		}
 	}
-	return mcpToolJSON(memoryGetPayload{
+	return &mcpMemoryGetPayload{
 		VaultMemory:      m,
 		GovernanceNotice: notice,
 		VerifiedAgeDays:  verifiedAge,
@@ -1153,7 +1141,71 @@ func execMCPGetMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 		MatchedSection:   matchedSection,
 		TotalChars:       totalChars,
 		Archives:         archives,
-	}, false)
+	}, nil, false
+}
+
+func execMCPGetMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("memory:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", "", "deny", "missing_scope_memory_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
+	}
+	var args struct {
+		Slug           string   `json:"slug"`
+		Slugs          []string `json:"slugs"`
+		OutlineOnly    bool     `json:"outline_only"`
+		Section        string   `json:"section"`
+		IncludeArchive bool     `json:"include_archive"`
+	}
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
+
+	// 批量读取模式：传 slugs 数组时一次性返回最多 5 条记忆（适合同时拉取总纲与对应场景子规范）
+	if len(args.Slugs) > 0 {
+		uniq := make([]string, 0, len(args.Slugs))
+		seen := make(map[string]bool, len(args.Slugs))
+		for _, s := range args.Slugs {
+			s = strings.TrimSpace(s)
+			if s == "" || seen[s] {
+				continue
+			}
+			seen[s] = true
+			uniq = append(uniq, s)
+		}
+		if len(uniq) == 0 {
+			return mcpToolJSON(map[string]string{"error": "slugs 参数不能为空"}, true)
+		}
+		if len(uniq) > 5 {
+			return mcpToolJSON(map[string]string{"error": "slugs 单次最多批量读取 5 条记忆，请拆分请求"}, true)
+		}
+		memories := make([]mcpMemoryGetPayload, 0, len(uniq))
+		notFound := make([]string, 0)
+		for _, s := range uniq {
+			payload, _, missing := buildMCPMemoryPayload(s, args.OutlineOnly, "", args.IncludeArchive, tok, clientIP)
+			if missing || payload == nil {
+				notFound = append(notFound, s)
+				continue
+			}
+			memories = append(memories, *payload)
+		}
+		resp := map[string]interface{}{
+			"count":    len(memories),
+			"memories": memories,
+		}
+		if len(notFound) > 0 {
+			resp["not_found"] = notFound
+		}
+		return mcpToolJSON(resp, len(memories) == 0)
+	}
+
+	if strings.TrimSpace(args.Slug) == "" {
+		return mcpToolJSON(map[string]string{"error": "slug 或 slugs 参数不能为空"}, true)
+	}
+	payload, errObj, _ := buildMCPMemoryPayload(args.Slug, args.OutlineOnly, strings.TrimSpace(args.Section), args.IncludeArchive, tok, clientIP)
+	if errObj != nil {
+		return mcpToolJSON(errObj, true)
+	}
+	return mcpToolJSON(payload, false)
 }
 
 func execMCPFlagMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {

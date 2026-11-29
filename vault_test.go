@@ -2661,3 +2661,63 @@ func TestVaultBatch2AliasesTTLRotationAndDrift(t *testing.T) {
 		t.Fatalf("unexpected Batch 2 audit findings: ttl=%v rot=%v drift=%v badDrift=%v findings=%+v", gotTTL, gotRot, gotDrift, badDrift, rep.Findings)
 	}
 }
+
+// TestVaultMCPGetMemoryBatchAndDefaultLimit 验证：
+// 1. list_memories 默认返回上限提升至 50（25 条不被截断）
+// 2. get_memory slugs 批量读取（最多 5 条、支持部分未命中 not_found、超 5 条报错）
+// 3. outline_only 不虚增 read_count，正式读取才递增 read_count
+func TestVaultMCPGetMemoryBatchAndDefaultLimit(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	for i := 1; i <= 25; i++ {
+		_, err := st.CreateMemory(VaultMemory{
+			Slug:     fmt.Sprintf("mem-item-%02d", i),
+			Title:    fmt.Sprintf("测试记忆 %02d", i),
+			Category: "note",
+			Content:  fmt.Sprintf("# 标题 %02d\n正文内容 %02d", i, i),
+		})
+		if err != nil {
+			t.Fatalf("CreateMemory %d failed: %v", i, err)
+		}
+	}
+
+	_, plainTok, err := st.CreateToken(VaultTokenInput{
+		Name:   "batch-read-agent",
+		Scopes: []string{"memory:read"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken failed: %v", err)
+	}
+
+	// 1. list_memories 默认 limit=50，25 条全部返回
+	listRec := mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_memories","arguments":{}}}`)
+	// 响应 JSON 为转义内嵌且冒号后带空格，按转义形态精确断言
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), `\"count\": 25`) {
+		t.Fatalf("list_memories default limit should return all 25 items: %d %s", listRec.Code, listRec.Body.String())
+	}
+
+	// 2. outline_only 不计入 read_count
+	_ = mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_memory","arguments":{"slug":"mem-item-01","outline_only":true}}}`)
+	m1, err := st.GetMemoryBySlugOrID("mem-item-01")
+	if err != nil || m1.ReadCount != 0 {
+		t.Fatalf("outline_only must not increment read_count, got %d (err=%v)", m1.ReadCount, err)
+	}
+
+	// 3. slugs 批量读取 2 条存在的 + 1 条不存在的
+	batchRec := mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_memory","arguments":{"slugs":["mem-item-01","mem-item-02","mem-missing"]}}}`)
+	body := batchRec.Body.String()
+	if batchRec.Code != http.StatusOK || !strings.Contains(body, "mem-item-01") || !strings.Contains(body, "mem-item-02") || !strings.Contains(body, "mem-missing") {
+		t.Fatalf("batch get_memory unexpected response: %d %s", batchRec.Code, body)
+	}
+	m1, _ = st.GetMemoryBySlugOrID("mem-item-01")
+	m2, _ := st.GetMemoryBySlugOrID("mem-item-02")
+	if m1.ReadCount != 1 || m2.ReadCount != 1 {
+		t.Fatalf("expected both memories read_count=1 after batch read, got m1=%d m2=%d", m1.ReadCount, m2.ReadCount)
+	}
+
+	// 4. 超过 5 条拒绝
+	tooManyRec := mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_memory","arguments":{"slugs":["mem-item-01","mem-item-02","mem-item-03","mem-item-04","mem-item-05","mem-item-06"]}}}`)
+	if !strings.Contains(tooManyRec.Body.String(), "最多批量读取 5 条") {
+		t.Fatalf("expected >5 slugs error, got: %s", tooManyRec.Body.String())
+	}
+}
