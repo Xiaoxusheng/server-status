@@ -138,6 +138,13 @@ func (s *VaultStore) RunMemoryAudit(staleDays int) (*VaultMemoryAuditReport, err
 
 	titleGroups := make(map[string][]VaultMemory, len(memories))
 
+	// 冷记忆体检依赖热度观察期：vault_heat_since 起算满 90 天才产出，避免上线初期全量误报
+	heatSinceRaw, _ := s.GetMeta(vaultMetaHeatSince)
+	heatReady := false
+	if ht, herr := time.Parse(time.RFC3339, strings.TrimSpace(heatSinceRaw)); herr == nil {
+		heatReady = now.Sub(ht) >= vaultHeatObserveDays*24*time.Hour
+	}
+
 	for _, m := range memories {
 		if m.Locked {
 			report.LockedCount++
@@ -259,9 +266,36 @@ func (s *VaultStore) RunMemoryAudit(staleDays int) (*VaultMemoryAuditReport, err
 				})
 			}
 		}
+		// 8. 冷记忆：创建满 90 天且长期无 Agent 读取（观察期未满不产出；锁定/置顶条目跳过）
+		if heatReady && !m.Locked && !m.Pinned {
+			createdDays := vaultAgeDaysRFC3339(m.CreatedAt)
+			cold := false
+			if createdDays >= vaultHeatObserveDays {
+				if lr := strings.TrimSpace(m.LastReadAt); lr == "" {
+					cold = m.ReadCount == 0
+				} else if lt, lerr := time.Parse(time.RFC3339, lr); lerr == nil {
+					cold = now.Sub(lt) >= vaultHeatObserveDays*24*time.Hour
+				}
+			}
+			if cold {
+				lastReadPart := "，从未被读取"
+				if lr := strings.TrimSpace(m.LastReadAt); lr != "" && len(lr) >= 10 {
+					lastReadPart = fmt.Sprintf("，最近读取 %s", lr[:10])
+				}
+				addFinding(VaultMemoryAuditFinding{
+					Severity:   "low",
+					Check:      "cold_memory",
+					MemoryID:   m.ID,
+					Slug:       m.Slug,
+					Title:      m.Title,
+					Message:    fmt.Sprintf("已创建 %d 天，但近 %d 天无任何 Agent 读取（累计被读 %d 次%s）", createdDays, vaultHeatObserveDays, m.ReadCount, lastReadPart),
+					Suggestion: "若仍需保留请更新内容核验时效；确属已完成的一次性上下文建议整理归档或清理",
+				})
+			}
+		}
 	}
 
-	// 8. 重复标题检测
+	// 9. 重复标题检测
 	for _, grp := range titleGroups {
 		if len(grp) < 2 {
 			continue

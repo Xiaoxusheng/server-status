@@ -52,6 +52,13 @@ const (
 	vaultTokenPrefixTag     = "svt_"
 )
 
+// vaultMetaHeatSince 记忆热度统计观察期起点（vault_meta 键）；
+// cold_memory 体检仅在观察期满 90 天后才产出，避免上线初期把全部存量记忆误报为冷记忆。
+const (
+	vaultMetaHeatSince   = "vault_heat_since"
+	vaultHeatObserveDays = 90
+)
+
 var (
 	vaultErrNotFound      = errors.New("记录不存在")
 	vaultErrConflict      = errors.New("标识已存在")
@@ -114,6 +121,8 @@ type VaultMemory struct {
 	Locked         bool              `json:"locked"`
 	UpdatedByType  string            `json:"updated_by_type,omitempty"`
 	UpdatedBy      string            `json:"updated_by,omitempty"`
+	ReadCount      int               `json:"read_count"`
+	LastReadAt     string            `json:"last_read_at,omitempty"`
 	OpenFlagsCount int               `json:"open_flags_count"`
 	OpenFlags      []VaultMemoryFlag `json:"open_flags,omitempty"`
 	CreatedAt      string            `json:"created_at"`
@@ -210,6 +219,9 @@ type VaultSecret struct {
 	ExpiresAt      string            `json:"expires_at,omitempty"`
 	Expired        bool              `json:"expired"`
 	LastAccessedAt string            `json:"last_accessed_at,omitempty"`
+	AccessCount    int               `json:"access_count"`
+	LastAccessedBy string            `json:"last_accessed_by,omitempty"`
+	SuspectUnused  bool              `json:"suspect_unused"`
 	CreatedAt      string            `json:"created_at"`
 	UpdatedAt      string            `json:"updated_at"`
 }
@@ -549,6 +561,34 @@ func (s *VaultStore) migrate() error {
 		if err := s.ensureColumn("vault_memories", col.name, col.ddl); err != nil {
 			return err
 		}
+	}
+	// 增量幂等迁移：密钥使用台账列（被取次数 / 最近使用方）
+	for _, col := range []struct {
+		name string
+		ddl  string
+	}{
+		{"access_count", `ALTER TABLE vault_secrets ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0`},
+		{"last_accessed_by", `ALTER TABLE vault_secrets ADD COLUMN last_accessed_by TEXT NOT NULL DEFAULT ''`},
+	} {
+		if err := s.ensureColumn("vault_secrets", col.name, col.ddl); err != nil {
+			return err
+		}
+	}
+	// 增量幂等迁移：记忆热度列（Agent 被读次数 / 最近读取时间）
+	for _, col := range []struct {
+		name string
+		ddl  string
+	}{
+		{"read_count", `ALTER TABLE vault_memories ADD COLUMN read_count INTEGER NOT NULL DEFAULT 0`},
+		{"last_read_at", `ALTER TABLE vault_memories ADD COLUMN last_read_at TEXT NOT NULL DEFAULT ''`},
+	} {
+		if err := s.ensureColumn("vault_memories", col.name, col.ddl); err != nil {
+			return err
+		}
+	}
+	// 记录热度统计观察期起点（幂等：已有值不覆盖），cold_memory 体检以此判定观察期是否足够
+	if v, _ := s.GetMeta(vaultMetaHeatSince); strings.TrimSpace(v) == "" {
+		_ = s.SetMeta(vaultMetaHeatSince, vaultNowUTC())
 	}
 	// 利用已有历史快照回填缺失的最近修改来源（仅回填 updated_by 为空的旧行）
 	_, _ = s.db.Exec(`
@@ -1165,7 +1205,8 @@ func scanVaultMemory(scan func(dest ...interface{}) error) (*VaultMemory, error)
 	if err := scan(
 		&m.ID, &m.Slug, &m.Title, &m.Category, &tagsJSON,
 		&m.Summary, &m.Content, &pinned, &locked,
-		&m.UpdatedByType, &m.UpdatedBy, &m.OpenFlagsCount,
+		&m.UpdatedByType, &m.UpdatedBy,
+		&m.ReadCount, &m.LastReadAt, &m.OpenFlagsCount,
 		&m.CreatedAt, &m.UpdatedAt,
 	); err != nil {
 		return nil, err
@@ -1179,6 +1220,7 @@ func scanVaultMemory(scan func(dest ...interface{}) error) (*VaultMemory, error)
 const vaultMemorySelectCols = `
 	m.id, m.slug, m.title, m.category, m.tags_json, m.summary, m.content,
 	m.pinned, m.locked, m.updated_by_type, m.updated_by,
+	m.read_count, m.last_read_at,
 	(SELECT COUNT(*) FROM vault_memory_flags f WHERE f.memory_id = m.id AND f.status = 'open') AS open_flags_count,
 	m.created_at, m.updated_at`
 
@@ -1249,6 +1291,16 @@ func vaultMemoryMatches(m *VaultMemory, q string) bool {
 		}
 	}
 	return false
+}
+
+// RecordMemoryRead 记录一次 MCP 记忆读取（热度统计口径：仅 Agent 读取计数，Web 用户查看不计）
+func (s *VaultStore) RecordMemoryRead(id string) {
+	if s == nil || s.db == nil || strings.TrimSpace(id) == "" {
+		return
+	}
+	s.mu.Lock()
+	_, _ = s.db.Exec(`UPDATE vault_memories SET read_count = read_count + 1, last_read_at = ? WHERE id = ?`, vaultNowUTC(), id)
+	s.mu.Unlock()
 }
 
 // GetMemoryBySlugOrID 按 slug 或 id 查询记忆详情（附带未解决的存疑吹哨标记）
@@ -2524,10 +2576,12 @@ func scanVaultSecretMeta(scan func(dest ...interface{}) error) (*VaultSecret, er
 	if err := scan(
 		&sec.ID, &sec.Name, &sec.Title, &sec.SecretType, &sec.Env,
 		&tagsJSON, &sec.Description, &metaJSON, &sec.MaskedPreview,
-		&readable, &sec.ExpiresAt, &sec.LastAccessedAt, &sec.CreatedAt, &sec.UpdatedAt,
+		&readable, &sec.ExpiresAt, &sec.LastAccessedAt,
+		&sec.AccessCount, &sec.LastAccessedBy, &sec.CreatedAt, &sec.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
+	sec.SuspectUnused = vaultSecretSuspectUnused(sec.LastAccessedAt, sec.CreatedAt)
 	sec.Tags = vaultUnmarshalStringSlice(tagsJSON)
 	if strings.TrimSpace(metaJSON) != "" {
 		_ = json.Unmarshal([]byte(metaJSON), &sec.Meta)
@@ -2544,7 +2598,8 @@ func scanVaultSecretMeta(scan func(dest ...interface{}) error) (*VaultSecret, er
 func (s *VaultStore) ListSecrets(env, secretType, tag, query string, onlyAgentReadable bool) ([]VaultSecret, error) {
 	rows, err := s.db.Query(`
 		SELECT id, name, title, secret_type, env, tags_json, description, meta_json,
-		       masked_preview, agent_readable, expires_at, last_accessed_at, created_at, updated_at
+		       masked_preview, agent_readable, expires_at, last_accessed_at,
+		       access_count, last_accessed_by, created_at, updated_at
 		FROM vault_secrets
 		ORDER BY updated_at DESC, name ASC`)
 	if err != nil {
@@ -2612,7 +2667,8 @@ func (s *VaultStore) GetSecretMetaByNameOrID(key string) (*VaultSecret, error) {
 	}
 	row := s.db.QueryRow(`
 		SELECT id, name, title, secret_type, env, tags_json, description, meta_json,
-		       masked_preview, agent_readable, expires_at, last_accessed_at, created_at, updated_at
+		       masked_preview, agent_readable, expires_at, last_accessed_at,
+		       access_count, last_accessed_by, created_at, updated_at
 		FROM vault_secrets
 		WHERE name = ? OR id = ?
 		LIMIT 1`, key, key)
@@ -2623,8 +2679,9 @@ func (s *VaultStore) GetSecretMetaByNameOrID(key string) (*VaultSecret, error) {
 	return sec, err
 }
 
-// RevealSecret 解密单条密钥明文并刷新 last_accessed_at（调用方必须已完成鉴权与审计）
-func (s *VaultStore) RevealSecret(key string) (*VaultSecretReveal, error) {
+// RevealSecret 解密单条密钥明文并刷新使用台账（last_accessed_at / access_count / last_accessed_by；
+// 调用方必须已完成鉴权与审计，actor 为令牌名或 Web 账号，仅用于台账展示，绝不落密钥明文）
+func (s *VaultStore) RevealSecret(key string, actor string) (*VaultSecretReveal, error) {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return nil, vaultErrInvalidArg
@@ -2635,13 +2692,15 @@ func (s *VaultStore) RevealSecret(key string) (*VaultSecretReveal, error) {
 	var blob []byte
 	err := s.db.QueryRow(`
 		SELECT id, name, title, secret_type, env, tags_json, description, meta_json,
-		       masked_preview, value_enc, agent_readable, expires_at, last_accessed_at, created_at, updated_at
+		       masked_preview, value_enc, agent_readable, expires_at, last_accessed_at,
+		       access_count, last_accessed_by, created_at, updated_at
 		FROM vault_secrets
 		WHERE name = ? OR id = ?
 		LIMIT 1`, key, key).Scan(
 		&sec.ID, &sec.Name, &sec.Title, &sec.SecretType, &sec.Env,
 		&tagsJSON, &sec.Description, &metaJSON, &sec.MaskedPreview,
-		&blob, &readable, &sec.ExpiresAt, &sec.LastAccessedAt, &sec.CreatedAt, &sec.UpdatedAt,
+		&blob, &readable, &sec.ExpiresAt, &sec.LastAccessedAt,
+		&sec.AccessCount, &sec.LastAccessedBy, &sec.CreatedAt, &sec.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, vaultErrNotFound
@@ -2664,12 +2723,38 @@ func (s *VaultStore) RevealSecret(key string) (*VaultSecretReveal, error) {
 	sec.Expired = vaultIsExpired(sec.ExpiresAt)
 	now := vaultNowUTC()
 	sec.LastAccessedAt = now
+	sec.AccessCount++
+	sec.LastAccessedBy = strings.TrimSpace(actor)
 
 	s.mu.Lock()
-	_, _ = s.db.Exec(`UPDATE vault_secrets SET last_accessed_at = ? WHERE id = ?`, now, sec.ID)
+	_, _ = s.db.Exec(`UPDATE vault_secrets SET last_accessed_at = ?, access_count = access_count + 1, last_accessed_by = ? WHERE id = ?`, now, sec.LastAccessedBy, sec.ID)
 	s.mu.Unlock()
 
 	return &VaultSecretReveal{VaultSecret: sec, Value: plain}, nil
+}
+
+// vaultSecretUnusedDays 密钥「疑似废弃」判定阈值：创建满 90 天且最近 90 天无任何成功取用
+const vaultSecretUnusedDays = 90
+
+// vaultAgeDaysRFC3339 返回 RFC3339 时间字符串距今天数（解析失败返回 -1）
+func vaultAgeDaysRFC3339(ts string) int {
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(ts))
+	if err != nil {
+		return -1
+	}
+	return int(time.Since(t).Hours() / 24)
+}
+
+// vaultSecretSuspectUnused 创建未满 90 天的一律不判定（观察期保护）
+func vaultSecretSuspectUnused(lastAccessedAt, createdAt string) bool {
+	if vaultAgeDaysRFC3339(createdAt) < vaultSecretUnusedDays {
+		return false
+	}
+	if strings.TrimSpace(lastAccessedAt) == "" {
+		return true // 从未被取用
+	}
+	lastAge := vaultAgeDaysRFC3339(lastAccessedAt)
+	return lastAge < 0 || lastAge >= vaultSecretUnusedDays
 }
 
 // CreateSecret 加密写入新密钥

@@ -901,6 +901,7 @@ func execMCPGetMemory(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", args.Slug, "deny", "not_found", false)
 		return mcpToolJSON(map[string]string{"error": "未找到对应记忆条目: " + args.Slug}, true)
 	}
+	vaultStore.RecordMemoryRead(m.ID)
 	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", m.Slug, "allow", "", false)
 
 	type memoryGetPayload struct {
@@ -1448,7 +1449,7 @@ func execMCPGetSecret(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 		}, true)
 	}
 
-	rev, err := vaultStore.RevealSecret(meta.ID)
+	rev, err := vaultStore.RevealSecret(meta.ID, tok.Name)
 	if err != nil {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_secret", "secret", meta.Name, "deny", "decrypt_failed", true)
 		return mcpToolJSON(map[string]string{"error": "密钥解密失败，请联系管理员检查服务端加密密钥"}, true)

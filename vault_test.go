@@ -191,7 +191,7 @@ func TestVaultCRUDAndFourGateSecretAuth(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpdateSecret without value failed: %v", err)
 	}
-	rev, err := st.RevealSecret("openai_dev")
+	rev, err := st.RevealSecret("openai_dev", "admin")
 	if err != nil || rev.Value != "sk-dev-1234567890wxyz" {
 		t.Fatalf("expected original value preserved, got %q err=%v", rev.Value, err)
 	}
@@ -1564,5 +1564,186 @@ func TestVaultAgentMemoryDigestAndAPI(t *testing.T) {
 	mux.ServeHTTP(prevRec, secureReq(adminSess, http.MethodGet, "/api/vault/digest/preview?hours=24", "", false))
 	if prevRec.Code != http.StatusOK || !strings.Contains(prevRec.Body.String(), "agent-new-note") {
 		t.Fatalf("digest preview API failed: code=%d body=%s", prevRec.Code, prevRec.Body.String())
+	}
+}
+
+// TestVaultSecretUsageLedger 密钥使用台账：取用计数 / 最近使用方 / 疑似废弃判定与观察期保护
+func TestVaultSecretUsageLedger(t *testing.T) {
+	st, _ := setupVaultTestEnv(t)
+
+	sec, err := st.CreateSecret(VaultSecretInput{
+		Name:          "ledger_key",
+		Title:         "台账样例",
+		SecretType:    "api_key",
+		Env:           "dev",
+		Tags:          []string{"ledger"},
+		Value:         "sk-ledger-1234567890",
+		AgentReadable: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateSecret failed: %v", err)
+	}
+
+	// 初始：未取用、观察期不足不判废弃
+	meta, err := st.GetSecretMetaByNameOrID("ledger_key")
+	if err != nil {
+		t.Fatalf("GetSecretMetaByNameOrID failed: %v", err)
+	}
+	if meta.AccessCount != 0 || meta.LastAccessedBy != "" || meta.SuspectUnused {
+		t.Fatalf("unexpected initial ledger: count=%d by=%q suspect=%v", meta.AccessCount, meta.LastAccessedBy, meta.SuspectUnused)
+	}
+
+	// 两次取用（Web + Agent 各一笔），台账应累加并记录最近使用方
+	if _, err = st.RevealSecret("ledger_key", "admin"); err != nil {
+		t.Fatalf("RevealSecret(web) failed: %v", err)
+	}
+	rev, err := st.RevealSecret(sec.ID, "antigravity-win")
+	if err != nil || rev.Value != "sk-ledger-1234567890" {
+		t.Fatalf("RevealSecret(agent) failed: rev=%+v err=%v", rev, err)
+	}
+	if rev.AccessCount != 2 || rev.LastAccessedBy != "antigravity-win" || rev.LastAccessedAt == "" {
+		t.Fatalf("unexpected reveal ledger: %+v", rev)
+	}
+	if meta, err = st.GetSecretMetaByNameOrID("ledger_key"); err != nil || meta.AccessCount != 2 || meta.LastAccessedBy != "antigravity-win" {
+		t.Fatalf("ledger not persisted: %+v err=%v", meta, err)
+	}
+
+	// 疑似废弃判定：创建满 90 天且长期未取用 → true
+	stale := time.Now().UTC().AddDate(0, 0, -100).Format(time.RFC3339)
+	if _, err := st.db.Exec(`UPDATE vault_secrets SET created_at = ? WHERE id = ?`, stale, sec.ID); err != nil {
+		t.Fatalf("backdate created_at failed: %v", err)
+	}
+	if _, err := st.db.Exec(`UPDATE vault_secrets SET last_accessed_at = ? WHERE id = ?`, stale, sec.ID); err != nil {
+		t.Fatalf("backdate last_accessed_at failed: %v", err)
+	}
+	if meta, err = st.GetSecretMetaByNameOrID("ledger_key"); err != nil || !meta.SuspectUnused {
+		t.Fatalf("expected suspect_unused=true, got %+v err=%v", meta, err)
+	}
+	// 最近取用过 → false
+	fresh := time.Now().UTC().Format(time.RFC3339)
+	if _, err := st.db.Exec(`UPDATE vault_secrets SET last_accessed_at = ? WHERE id = ?`, fresh, sec.ID); err != nil {
+		t.Fatalf("refresh last_accessed_at failed: %v", err)
+	}
+	if meta, err = st.GetSecretMetaByNameOrID("ledger_key"); err != nil || meta.SuspectUnused {
+		t.Fatalf("expected suspect_unused=false after fresh access, got %+v err=%v", meta, err)
+	}
+	// 观察期保护：新建密钥即使 last_accessed_at 很老也不判废弃
+	if _, err := st.db.Exec(`UPDATE vault_secrets SET created_at = ? WHERE id = ?`, fresh, sec.ID); err != nil {
+		t.Fatalf("restore created_at failed: %v", err)
+	}
+	if meta, err = st.GetSecretMetaByNameOrID("ledger_key"); err != nil || meta.SuspectUnused {
+		t.Fatalf("expected suspect_unused=false for young secret, got %+v err=%v", meta, err)
+	}
+
+	// ListSecrets 应带出台账字段
+	list, err := st.ListSecrets("", "", "", "", false)
+	if err != nil || len(list) == 0 {
+		t.Fatalf("ListSecrets failed: n=%d err=%v", len(list), err)
+	}
+	found := false
+	for _, s := range list {
+		if s.ID == sec.ID {
+			found = true
+			if s.AccessCount != 2 || s.LastAccessedBy != "antigravity-win" {
+				t.Fatalf("unexpected list ledger: %+v", s)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("secret missing from ListSecrets")
+	}
+}
+
+// TestVaultMemoryHeatAndColdAudit 记忆热度计数与 cold_memory 体检观察期保护
+func TestVaultMemoryHeatAndColdAudit(t *testing.T) {
+	st, _ := setupVaultTestEnv(t)
+
+	mem, err := st.CreateMemory(VaultMemory{
+		Slug:     "heat-note",
+		Title:    "热度样例",
+		Category: "note",
+		Content:  "被 Agent 反复读取的正文",
+	})
+	if err != nil {
+		t.Fatalf("CreateMemory failed: %v", err)
+	}
+
+	// 初始热度为 0
+	got, err := st.GetMemoryBySlugOrID("heat-note")
+	if err != nil || got.ReadCount != 0 || got.LastReadAt != "" {
+		t.Fatalf("unexpected initial heat: %+v err=%v", got, err)
+	}
+
+	// MCP 读取计数累加
+	st.RecordMemoryRead(got.ID)
+	st.RecordMemoryRead(got.ID)
+	if got, err = st.GetMemoryBySlugOrID("heat-note"); err != nil || got.ReadCount != 2 || got.LastReadAt == "" {
+		t.Fatalf("expected read_count=2, got %+v err=%v", got, err)
+	}
+	list, err := st.ListMemories("", "", "", 0)
+	if err != nil {
+		t.Fatalf("ListMemories failed: %v", err)
+	}
+	heated := false
+	for _, m := range list {
+		if m.ID == mem.ID {
+			heated = m.ReadCount == 2 && m.LastReadAt != ""
+		}
+	}
+	if !heated {
+		t.Fatal("list_memories did not carry heat fields")
+	}
+
+	// 观察期未满：即使 created_at 很老也不产出 cold_memory
+	old := time.Now().UTC().AddDate(0, 0, -100).Format(time.RFC3339)
+	if _, err := st.db.Exec(`UPDATE vault_memories SET created_at = ? WHERE id = ?`, old, mem.ID); err != nil {
+		t.Fatalf("backdate created_at failed: %v", err)
+	}
+	rep, err := st.RunMemoryAudit(60)
+	if err != nil {
+		t.Fatalf("RunMemoryAudit failed: %v", err)
+	}
+	for _, f := range rep.Findings {
+		if f.Check == "cold_memory" && f.Slug == "heat-note" {
+			t.Fatal("cold_memory must not fire before observation window")
+		}
+	}
+
+	// 观察期起点回拨 100 天 + 最近读取也回拨 100 天（累计 2 次但近期无人读）→ 产出 cold_memory
+	if err := st.SetMeta(vaultMetaHeatSince, old); err != nil {
+		t.Fatalf("SetMeta heat_since failed: %v", err)
+	}
+	if _, err := st.db.Exec(`UPDATE vault_memories SET last_read_at = ? WHERE id = ?`, old, mem.ID); err != nil {
+		t.Fatalf("backdate last_read_at failed: %v", err)
+	}
+	rep, err = st.RunMemoryAudit(60)
+	if err != nil {
+		t.Fatalf("RunMemoryAudit failed: %v", err)
+	}
+	found := false
+	for _, f := range rep.Findings {
+		if f.Check == "cold_memory" && f.Slug == "heat-note" {
+			found = true
+			if !strings.Contains(f.Message, "累计被读 2 次") {
+				t.Fatalf("cold_memory message missing heat count: %s", f.Message)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected cold_memory finding after observation window")
+	}
+
+	// 置顶条目跳过冷记忆体检
+	if _, err := st.db.Exec(`UPDATE vault_memories SET pinned = 1 WHERE id = ?`, mem.ID); err != nil {
+		t.Fatalf("pin memory failed: %v", err)
+	}
+	rep, err = st.RunMemoryAudit(60)
+	if err != nil {
+		t.Fatalf("RunMemoryAudit failed: %v", err)
+	}
+	for _, f := range rep.Findings {
+		if f.Check == "cold_memory" && f.Slug == "heat-note" {
+			t.Fatal("pinned memory must be skipped by cold_memory")
+		}
 	}
 }

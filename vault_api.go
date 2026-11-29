@@ -899,12 +899,12 @@ func vaultRevealSecretHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	rev, err := vaultStore.RevealSecret(r.PathValue("id"))
+	user, ip := vaultWebActor(r)
+	rev, err := vaultStore.RevealSecret(r.PathValue("id"), user)
 	if err != nil {
 		vaultWriteStoreError(w, err)
 		return
 	}
-	user, ip := vaultWebActor(r)
 	vaultStore.RecordAccessLog("web_user", user, ip, "web.reveal", "secret", rev.Name, "allow", "env="+rev.Env, true)
 	writeJSON(w, http.StatusOK, "ok", rev)
 }
