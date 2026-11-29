@@ -49,6 +49,7 @@ const (
 	vaultMaxFlagReasonLen   = 300
 	vaultMaxFlagEvidenceLen = 2000
 	vaultMaxAuditRows       = 5000
+	vaultAuditArchiveDays   = 365
 	vaultTokenPrefixTag     = "svt_"
 )
 
@@ -560,6 +561,21 @@ func (s *VaultStore) migrate() error {
 			FOREIGN KEY(memory_id) REFERENCES vault_memories(id) ON DELETE CASCADE
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_vault_mem_archives_mid ON vault_memory_archives(memory_id, created_at DESC);`,
+		// 审计流水长期归档：滚动裁剪被移出的行按原结构留档，保留 365 天（vaultAuditArchiveDays）
+		`CREATE TABLE IF NOT EXISTS vault_audit_archive (
+			id TEXT PRIMARY KEY,
+			created_at TEXT NOT NULL,
+			actor_type TEXT NOT NULL DEFAULT '',
+			actor_name TEXT NOT NULL DEFAULT '',
+			client_ip TEXT NOT NULL DEFAULT '',
+			action TEXT NOT NULL DEFAULT '',
+			target_type TEXT NOT NULL DEFAULT '',
+			target_name TEXT NOT NULL DEFAULT '',
+			decision TEXT NOT NULL DEFAULT '',
+			reason TEXT NOT NULL DEFAULT '',
+			archived_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_audit_archive_time ON vault_audit_archive(created_at DESC);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -2766,14 +2782,70 @@ func vaultAgeDaysRFC3339(ts string) int {
 
 // vaultSecretSuspectUnused 创建未满 90 天的一律不判定（观察期保护）
 func vaultSecretSuspectUnused(lastAccessedAt, createdAt string) bool {
-	if vaultAgeDaysRFC3339(createdAt) < vaultSecretUnusedDays {
+	return vaultSecretSuspectUnusedDays(lastAccessedAt, createdAt, vaultSecretUnusedDays)
+}
+
+// vaultSecretSuspectUnusedDays 阈值可参数化版本（vault-cli secret-unused 自定义阈值用）
+func vaultSecretSuspectUnusedDays(lastAccessedAt, createdAt string, days int) bool {
+	if vaultAgeDaysRFC3339(createdAt) < days {
 		return false
 	}
 	if strings.TrimSpace(lastAccessedAt) == "" {
 		return true // 从未被取用
 	}
 	lastAge := vaultAgeDaysRFC3339(lastAccessedAt)
-	return lastAge < 0 || lastAge >= vaultSecretUnusedDays
+	return lastAge < 0 || lastAge >= days
+}
+
+// ListSuspectUnusedSecrets 按阈值列出疑似废弃密钥（vault-cli secret-unused 用；days<=0 时用默认 90 天）
+func (s *VaultStore) ListSuspectUnusedSecrets(days int) ([]VaultSecret, error) {
+	if days <= 0 {
+		days = vaultSecretUnusedDays
+	}
+	list, err := s.ListSecrets("", "", "", "", false)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]VaultSecret, 0, len(list))
+	for i := range list {
+		if vaultSecretSuspectUnusedDays(list[i].LastAccessedAt, list[i].CreatedAt, days) {
+			out = append(out, list[i])
+		}
+	}
+	return out, nil
+}
+
+// ListColdMemories 冷记忆候选即时预览（vault-cli memory-cold 用）：创建满 days 且长期无 Agent 读取，
+// 跳过置顶/锁定。与体检 cold_memory 的区别：不检查观察期，纯 what-if 预览，不做任何删除。
+func (s *VaultStore) ListColdMemories(days int) ([]VaultMemory, error) {
+	if days <= 0 {
+		days = vaultHeatObserveDays
+	}
+	memories, err := s.ListMemories("", "", "", 0)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	cutoff := time.Duration(days) * 24 * time.Hour
+	out := make([]VaultMemory, 0, 8)
+	for _, m := range memories {
+		if m.Pinned || m.Locked {
+			continue
+		}
+		if vaultAgeDaysRFC3339(m.CreatedAt) < days {
+			continue
+		}
+		cold := false
+		if lr := strings.TrimSpace(m.LastReadAt); lr == "" {
+			cold = m.ReadCount == 0
+		} else if lt, lerr := time.Parse(time.RFC3339, lr); lerr == nil {
+			cold = now.Sub(lt) >= cutoff
+		}
+		if cold {
+			out = append(out, m)
+		}
+	}
+	return out, nil
 }
 
 // CreateSecret 加密写入新密钥
@@ -3555,13 +3627,11 @@ func (s *VaultStore) RecordAccessLog(actorType, actorName, clientIP, action, tar
 	)
 	if err == nil {
 		s.auditWrites++
-		// 每写入 100 条做一次滚动清理，避免日志表无限增长
+		// 每写入 100 条做一次滚动清理：被裁的行先搬入 vault_audit_archive 长期留档，再删主表（同一事务原子完成）
 		if s.auditWrites%100 == 0 {
-			_, _ = s.db.Exec(`
-				DELETE FROM vault_access_logs
-				WHERE id NOT IN (
-					SELECT id FROM vault_access_logs ORDER BY created_at DESC LIMIT ?
-				)`, vaultMaxAuditRows)
+			if err := s.archiveRotatedAuditLogs(); err != nil {
+				log.Printf("VAULT 审计归档失败（仅影响留档完整性，不影响审计主流程）: %v", err)
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -3590,6 +3660,85 @@ func (s *VaultStore) RecordAccessLog(actorType, actorName, clientIP, action, tar
 		}
 		writeAuditEntry(actorName, clientIP, "vault."+action, detail)
 	}
+}
+
+// archiveRotatedAuditLogs 把滚动裁剪将删除的审计行搬入 vault_audit_archive（同一事务内先归档再删除，
+// 保证"要么留在主表、要么进了归档"，不会凭空消失），并顺手清理超期归档行。调用方必须已持有 s.mu。
+func (s *VaultStore) archiveRotatedAuditLogs() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	if _, err := tx.Exec(`
+		INSERT INTO vault_audit_archive (
+			id, created_at, actor_type, actor_name, client_ip, action, target_type, target_name, decision, reason, archived_at
+		)
+		SELECT id, created_at, actor_type, actor_name, client_ip, action, target_type, target_name, decision, reason, ?
+		FROM vault_access_logs
+		WHERE id NOT IN (
+			SELECT id FROM vault_access_logs ORDER BY created_at DESC, rowid DESC LIMIT ?
+		)`, vaultNowUTC(), vaultMaxAuditRows); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		DELETE FROM vault_access_logs
+		WHERE id NOT IN (
+			SELECT id FROM vault_access_logs ORDER BY created_at DESC, rowid DESC LIMIT ?
+		)`, vaultMaxAuditRows); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM vault_audit_archive WHERE created_at < ?`,
+		time.Now().UTC().AddDate(0, 0, -vaultAuditArchiveDays).Format(time.RFC3339)); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	tx = nil
+	return nil
+}
+
+// VaultNameCount 通用名称计数对（运营摘要 TOP、归档按月分布等）
+type VaultNameCount struct {
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
+// VaultAuditArchiveStats 审计流水与归档的规模统计（vault-cli audit-archive-stats 用）
+type VaultAuditArchiveStats struct {
+	LiveRows     int              `json:"live_rows"`
+	ArchivedRows int              `json:"archived_rows"`
+	Monthly      []VaultNameCount `json:"monthly"`
+}
+
+// AuditArchiveStats 统计主表现存行数、归档总行数与归档行按月分布
+func (s *VaultStore) AuditArchiveStats() (*VaultAuditArchiveStats, error) {
+	stats := &VaultAuditArchiveStats{}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM vault_access_logs`).Scan(&stats.LiveRows); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM vault_audit_archive`).Scan(&stats.ArchivedRows); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT strftime('%Y-%m', created_at) AS m, COUNT(*) FROM vault_audit_archive GROUP BY m ORDER BY m DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	stats.Monthly = make([]VaultNameCount, 0, 8)
+	for rows.Next() {
+		var nc VaultNameCount
+		if err := rows.Scan(&nc.Name, &nc.Count); err != nil {
+			return nil, err
+		}
+		stats.Monthly = append(stats.Monthly, nc)
+	}
+	return stats, rows.Err()
 }
 
 // ListAccessLogs 查询最近审计记录（支持按调用方、操作、结果与关键词综合过滤）

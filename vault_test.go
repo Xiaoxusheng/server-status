@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -2038,12 +2039,12 @@ func TestVaultFTSHandoffsPrompts(t *testing.T) {
 	st, _ := setupVaultTestEnv(t)
 
 	handoff, _, err := st.UpsertHandoff(VaultHandoff{
-		Project:  "server-status",
-		Title:    "知识库运营增强",
-		Status:   "in_progress",
-		Branch:   "master",
-		Summary:  "密钥台账与检索增强",
-		Done:     []string{"整库备份上线，含云盘上传通道"},
+		Project:   "server-status",
+		Title:     "知识库运营增强",
+		Status:    "in_progress",
+		Branch:    "master",
+		Summary:   "密钥台账与检索增强",
+		Done:      []string{"整库备份上线，含云盘上传通道"},
 		NextSteps: []string{"等用户在面板验收归档功能"},
 	})
 	if err != nil {
@@ -2137,5 +2138,205 @@ func TestVaultFTSHandoffsPrompts(t *testing.T) {
 	hits = st.searchPromptsHybrid("回滚方案已备好", "", true, 10)
 	if len(hits) != 0 {
 		t.Fatalf("deleted prompt must not hit: %+v", hits)
+	}
+}
+
+// TestVaultAuditArchive 审计流水滚动裁剪时自动归档：主表保 5000、溢出行进归档表、归档按期清理
+func TestVaultAuditArchive(t *testing.T) {
+	st, _ := setupVaultTestEnv(t)
+
+	// 5100 条写入触发滚动裁剪（每 100 条一次）
+	for i := 0; i < 5100; i++ {
+		st.RecordAccessLog("agent_token", "archive-agent", "192.0.2.10", "mcp.test", "memory", fmt.Sprintf("t%d", i), "allow", "", false)
+	}
+	var live int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM vault_access_logs`).Scan(&live); err != nil {
+		t.Fatalf("count live failed: %v", err)
+	}
+	if live > vaultMaxAuditRows {
+		t.Fatalf("live rows should be capped at %d, got %d", vaultMaxAuditRows, live)
+	}
+	var archived int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM vault_audit_archive`).Scan(&archived); err != nil {
+		t.Fatalf("count archive failed: %v", err)
+	}
+	if archived < 5100-live {
+		t.Fatalf("archived rows should cover overflow: archived=%d live=%d", archived, live)
+	}
+	// 归档行内容完整：溢出的 t0 一定进了归档（同秒 created_at 并列，不能按时间排序取"最早"）
+	var actor, action string
+	if err := st.db.QueryRow(`SELECT actor_name, action FROM vault_audit_archive WHERE target_name = 't0'`).Scan(&actor, &action); err != nil {
+		t.Fatalf("archived t0 missing: %v", err)
+	}
+	if actor != "archive-agent" || action != "mcp.test" {
+		t.Fatalf("archived row fields unexpected: actor=%s action=%s", actor, action)
+	}
+
+	// 回填一条超期归档行，再触发一轮裁剪 → 应被 365 天保留期清理
+	old := time.Now().UTC().AddDate(0, 0, -400).Format(time.RFC3339)
+	if _, err := st.db.Exec(`INSERT INTO vault_audit_archive (id, created_at, actor_type, actor_name, client_ip, action, target_type, target_name, decision, reason, archived_at)
+		VALUES ('arc_old', ?, 'agent_token', 'old-agent', '192.0.2.9', 'mcp.old', 'memory', 'old', 'allow', '', ?)`, old, old); err != nil {
+		t.Fatalf("seed old archive row failed: %v", err)
+	}
+	for i := 0; i < 100; i++ {
+		st.RecordAccessLog("agent_token", "archive-agent", "192.0.2.10", "mcp.test", "memory", fmt.Sprintf("u%d", i), "allow", "", false)
+	}
+	var oldCount int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM vault_audit_archive WHERE id = 'arc_old'`).Scan(&oldCount); err != nil {
+		t.Fatalf("check pruned row failed: %v", err)
+	}
+	if oldCount != 0 {
+		t.Fatal("expired archive row should be pruned")
+	}
+
+	// 统计接口
+	stats, err := st.AuditArchiveStats()
+	if err != nil || stats.LiveRows <= 0 || stats.ArchivedRows <= 0 || len(stats.Monthly) == 0 {
+		t.Fatalf("AuditArchiveStats unexpected: %+v err=%v", stats, err)
+	}
+}
+
+// TestVaultOpsDigestSummary 运营摘要聚合：总调用/拒绝/最活跃动作/密钥取用 TOP
+func TestVaultOpsDigestSummary(t *testing.T) {
+	st, _ := setupVaultTestEnv(t)
+
+	for i := 0; i < 3; i++ {
+		st.RecordAccessLog("agent_token", "digest-agent", "192.0.2.10", "mcp.get_memory", "memory", "some-slug", "allow", "", false)
+	}
+	st.RecordAccessLog("agent_token", "digest-agent", "192.0.2.10", "mcp.get_secret", "secret", "api_key_a", "allow", "env=dev", false)
+	st.RecordAccessLog("agent_token", "digest-agent", "192.0.2.10", "mcp.get_secret", "secret", "api_key_a", "allow", "env=dev", false)
+	st.RecordAccessLog("agent_token", "bad-actor", "192.0.2.99", "mcp.get_secret", "secret", "prod_key", "deny", "env_not_allowed", false)
+
+	ops, err := st.OpsDigestSummary(time.Now().UTC().Add(-24 * time.Hour))
+	if err != nil {
+		t.Fatalf("OpsDigestSummary failed: %v", err)
+	}
+	if ops.TotalCalls != 6 || ops.DenyCount != 1 {
+		t.Fatalf("unexpected ops counts: %+v", ops)
+	}
+	foundAction := false
+	for _, nc := range ops.TopActions {
+		if nc.Name == "mcp.get_memory" && nc.Count == 3 {
+			foundAction = true
+		}
+	}
+	if !foundAction {
+		t.Fatalf("top actions missing mcp.get_memory: %+v", ops.TopActions)
+	}
+	if len(ops.SecretTops) != 1 || ops.SecretTops[0].Name != "api_key_a" || ops.SecretTops[0].Count != 2 {
+		t.Fatalf("secret tops unexpected: %+v", ops.SecretTops)
+	}
+
+	// 日报渲染：有活动即包含运营摘要小节
+	subject, body := renderVaultDigestEmail(&VaultAgentMemoryDigest{GeneratedAt: time.Now().UTC().Format(time.RFC3339), WindowHours: 24}, nil, ops, time.Now().UTC())
+	if !strings.Contains(body, "近 24h 运营摘要") || !strings.Contains(body, "vault 调用 6 次") || !strings.Contains(body, "api_key_a×2") {
+		t.Fatalf("ops section missing in digest email: subject=%q", subject)
+	}
+}
+
+// TestVaultDigestOpsSummaryHasContent 有 vault 活动但零记忆变更时，日报不再静默（运营摘要计入 hasContent）
+func TestVaultDigestOpsSummaryHasContent(t *testing.T) {
+	st, _ := setupVaultTestEnv(t)
+	st.RecordAccessLog("agent_token", "ops-agent", "192.0.2.10", "mcp.get_memory", "memory", "slug-x", "allow", "", false)
+
+	var sentCount int
+	var lastBody string
+	sched := &vaultDigestScheduler{
+		mailResolver: func() *alertEmailConfig {
+			return &alertEmailConfig{To: []string{"ops@example.com"}}
+		},
+		sender: func(_ *alertEmailConfig, subject, htmlBody string) error {
+			sentCount++
+			lastBody = htmlBody
+			return nil
+		},
+		nowFunc: func() time.Time {
+			return time.Date(2026, 11, 30, 10, 0, 0, 0, time.Local)
+		},
+	}
+	res, err := sched.SendNow(st, 24, false)
+	if err != nil || !res.Sent || res.Skipped || sentCount != 1 {
+		t.Fatalf("ops-only activity should send digest: res=%+v err=%v sent=%d", res, err, sentCount)
+	}
+	if !strings.Contains(lastBody, "近 24h 运营摘要") {
+		t.Fatal("digest body should contain ops summary section")
+	}
+}
+
+// TestVaultCLIOpsInspect vault-cli 巡检底层方法：疑似废弃密钥与冷记忆候选预览
+func TestVaultCLIOpsInspect(t *testing.T) {
+	st, _ := setupVaultTestEnv(t)
+
+	sec, err := st.CreateSecret(VaultSecretInput{
+		Name: "old_unused", Title: "老旧未用", SecretType: "api_key", Env: "dev", Value: "sk-old-unused-123456", AgentReadable: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateSecret failed: %v", err)
+	}
+	old := time.Now().UTC().AddDate(0, 0, -120).Format(time.RFC3339)
+	if _, err := st.db.Exec(`UPDATE vault_secrets SET created_at = ? WHERE id = ?`, old, sec.ID); err != nil {
+		t.Fatalf("backdate failed: %v", err)
+	}
+	fresh, err := st.CreateSecret(VaultSecretInput{
+		Name: "young_key", Title: "新密钥", SecretType: "api_key", Env: "dev", Value: "sk-young-12345678", AgentReadable: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateSecret young failed: %v", err)
+	}
+
+	unused, err := st.ListSuspectUnusedSecrets(0)
+	if err != nil {
+		t.Fatalf("ListSuspectUnusedSecrets failed: %v", err)
+	}
+	foundOld, foundYoung := false, false
+	for _, s := range unused {
+		if s.ID == sec.ID {
+			foundOld = true
+		}
+		if s.ID == fresh.ID {
+			foundYoung = true
+		}
+	}
+	if !foundOld || foundYoung {
+		t.Fatalf("suspect-unused filtering wrong: foundOld=%v foundYoung=%v list=%d", foundOld, foundYoung, len(unused))
+	}
+
+	coldMem, err := st.CreateMemory(VaultMemory{Slug: "cold-candidate", Title: "冷记忆候选", Category: "note", Content: "很久没人读"})
+	if err != nil {
+		t.Fatalf("CreateMemory failed: %v", err)
+	}
+	hotMem, err := st.CreateMemory(VaultMemory{Slug: "hot-memory", Title: "热记忆", Category: "note", Content: "常被读取"})
+	if err != nil {
+		t.Fatalf("CreateMemory hot failed: %v", err)
+	}
+	st.RecordMemoryRead(hotMem.ID)
+	if _, err := st.db.Exec(`UPDATE vault_memories SET created_at = ? WHERE id IN (?, ?)`, old, coldMem.ID, hotMem.ID); err != nil {
+		t.Fatalf("backdate memories failed: %v", err)
+	}
+	pinnedMem, err := st.CreateMemory(VaultMemory{Slug: "pinned-cold", Title: "置顶但不热", Category: "note", Content: "置顶豁免", Pinned: true})
+	if err != nil {
+		t.Fatalf("CreateMemory pinned failed: %v", err)
+	}
+	if _, err := st.db.Exec(`UPDATE vault_memories SET created_at = ? WHERE id = ?`, old, pinnedMem.ID); err != nil {
+		t.Fatalf("backdate pinned failed: %v", err)
+	}
+
+	cold, err := st.ListColdMemories(0)
+	if err != nil {
+		t.Fatalf("ListColdMemories failed: %v", err)
+	}
+	foundCold, foundHot, foundPinned := false, false, false
+	for _, m := range cold {
+		switch m.ID {
+		case coldMem.ID:
+			foundCold = true
+		case hotMem.ID:
+			foundHot = true
+		case pinnedMem.ID:
+			foundPinned = true
+		}
+	}
+	if !foundCold || foundHot || foundPinned {
+		t.Fatalf("cold filtering wrong: cold=%v hot=%v pinned=%v list=%d", foundCold, foundHot, foundPinned, len(cold))
 	}
 }

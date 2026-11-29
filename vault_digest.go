@@ -487,6 +487,60 @@ type VaultAgentMemoryDigest struct {
 	LockedCount   int                       `json:"locked_count"`
 }
 
+// VaultOpsSummary 近窗口 vault 运营摘要（源自 vault_access_logs 聚合，随日报邮件发送）
+type VaultOpsSummary struct {
+	Since      string           `json:"since"`
+	TotalCalls int              `json:"total_calls"`
+	DenyCount  int              `json:"deny_count"`
+	TopActions []VaultNameCount `json:"top_actions,omitempty"`
+	SecretTops []VaultNameCount `json:"secret_tops,omitempty"`
+}
+
+// OpsDigestSummary 聚合 since 起的访问流水：总调用 / 拒绝 / 最活跃动作 / 密钥取用 TOP（各取前 5）
+func (s *VaultStore) OpsDigestSummary(since time.Time) (*VaultOpsSummary, error) {
+	sinceStr := since.UTC().Format(time.RFC3339)
+	ops := &VaultOpsSummary{Since: sinceStr}
+	if err := s.db.QueryRow(`
+		SELECT COUNT(*), COALESCE(SUM(CASE WHEN decision = 'deny' THEN 1 ELSE 0 END), 0)
+		FROM vault_access_logs WHERE created_at >= ?`, sinceStr).Scan(&ops.TotalCalls, &ops.DenyCount); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`
+		SELECT action, COUNT(*) FROM vault_access_logs
+		WHERE created_at >= ? GROUP BY action ORDER BY COUNT(*) DESC LIMIT 5`, sinceStr)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var nc VaultNameCount
+		if err := rows.Scan(&nc.Name, &nc.Count); err != nil {
+			return nil, err
+		}
+		ops.TopActions = append(ops.TopActions, nc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	secRows, err := s.db.Query(`
+		SELECT target_name, COUNT(*) FROM vault_access_logs
+		WHERE created_at >= ? AND action = 'mcp.get_secret' AND decision = 'allow' AND target_name != ''
+		GROUP BY target_name ORDER BY COUNT(*) DESC LIMIT 5`, sinceStr)
+	if err != nil {
+		return nil, err
+	}
+	defer secRows.Close()
+	for secRows.Next() {
+		var nc VaultNameCount
+		if err := secRows.Scan(&nc.Name, &nc.Count); err != nil {
+			return nil, err
+		}
+		ops.SecretTops = append(ops.SecretTops, nc)
+	}
+	return ops, secRows.Err()
+}
+
 // GetDigestConfig 读取每日日报配置（默认启用、每天 09:00）
 func (s *VaultStore) GetDigestConfig() VaultDigestConfig {
 	cfg := VaultDigestConfig{
@@ -700,7 +754,7 @@ func (s *VaultStore) BuildAgentMemoryDigest(hours int) (*VaultAgentMemoryDigest,
 }
 
 // renderVaultDigestEmail 使用与 alert_email.go 一致的极简系统邮件美学渲染每日 Agent 记忆变更 Diff 汇总
-func renderVaultDigestEmail(digest *VaultAgentMemoryDigest, weeklyAudit *VaultMemoryAuditReport, at time.Time) (string, string) {
+func renderVaultDigestEmail(digest *VaultAgentMemoryDigest, weeklyAudit *VaultMemoryAuditReport, ops *VaultOpsSummary, at time.Time) (string, string) {
 	esc := html.EscapeString
 	host := emailHostName()
 
@@ -826,6 +880,29 @@ func renderVaultDigestEmail(digest *VaultAgentMemoryDigest, weeklyAudit *VaultMe
       需要 AI 深度交叉对账本机代码与线上实态？复制给任意 Agent：<br/>
       <span style="font-family:Consolas,Menlo,monospace;color:%s;">请调用 home-vault 的 get_prompt(name="memory-quality-audit") 执行全量记忆质检并输出修订提案</span>
     </td></tr>`, emailRule, emailFont, emailMuted, emailInk)
+
+	// 近 24h 运营摘要：让日报同时呈现知识库的"体温"（调用/拒绝/最活跃动作/密钥取用 TOP）
+	if ops != nil && ops.TotalCalls > 0 {
+		fmt.Fprintf(&sections, `<tr><td style="padding:16px 0 0;border-top:1px solid %s;font-family:%s;font-size:14px;font-weight:600;color:%s;">近 24h 运营摘要</td></tr>`,
+			emailRule, emailFont, emailInk)
+		summaryLine := fmt.Sprintf("vault 调用 %d 次（拒绝 %d）", ops.TotalCalls, ops.DenyCount)
+		if len(ops.TopActions) > 0 {
+			parts := make([]string, 0, len(ops.TopActions))
+			for _, nc := range ops.TopActions {
+				parts = append(parts, fmt.Sprintf("%s×%d", esc(nc.Name), nc.Count))
+			}
+			summaryLine += " ｜ 最活跃：" + strings.Join(parts, "、")
+		}
+		if len(ops.SecretTops) > 0 {
+			parts := make([]string, 0, len(ops.SecretTops))
+			for _, nc := range ops.SecretTops {
+				parts = append(parts, fmt.Sprintf("%s×%d", esc(nc.Name), nc.Count))
+			}
+			summaryLine += " ｜ 密钥取用：" + strings.Join(parts, "、")
+		}
+		fmt.Fprintf(&sections, `<tr><td style="padding:4px 0;font-family:%s;font-size:12px;line-height:19px;color:%s;">%s</td></tr>`,
+			emailFont, emailBody, summaryLine)
+	}
 
 	linkHref := panelBaseURL() + "/vault.html#memories"
 	var doc strings.Builder
@@ -1002,16 +1079,22 @@ func (d *vaultDigestScheduler) sendInternal(st *VaultStore, hours int, force, in
 	if includeWeeklyAudit {
 		weekly, _ = st.RunMemoryAudit(60)
 	}
+	now := d.nowFunc()
+	ops, oerr := st.OpsDigestSummary(now.Add(-24 * time.Hour))
+	if oerr != nil {
+		ops = nil // 运营摘要聚合失败不阻断日报主流程
+	}
 
 	hasContent := len(digest.Changes) > 0 || len(digest.OpenFlags) > 0 || len(digest.HighFindings) > 0 ||
-		(weekly != nil && len(weekly.Findings) > 0)
+		(weekly != nil && len(weekly.Findings) > 0) ||
+		(ops != nil && ops.TotalCalls > 0)
 	if !force && !hasContent {
 		_ = st.SetMeta(vaultMetaDigestLastDate, today)
 		_ = st.SetMeta(vaultMetaDigestLastMsg, "无 Agent 变更与异常，已静默跳过")
 		return &VaultDigestSendResult{
 			Sent:           false,
 			Skipped:        true,
-			Message:        fmt.Sprintf("近 %d 小时内无 Agent 写入变更、无未处理存疑且无高危异常，已静默跳过（勾选强制发送可仍发测试邮件）", digest.WindowHours),
+			Message:        fmt.Sprintf("近 %d 小时内无 Agent 写入变更、无未处理存疑、无高危异常且无 vault 活动记录，已静默跳过（勾选强制发送可仍发测试邮件）", digest.WindowHours),
 			ChangesCount:   0,
 			OpenFlagsCount: 0,
 			HighCount:      0,
@@ -1022,8 +1105,7 @@ func (d *vaultDigestScheduler) sendInternal(st *VaultStore, hours int, force, in
 	if mail == nil {
 		return nil, errors.New("未配置可用 SMTP 邮件通道")
 	}
-	now := d.nowFunc()
-	subject, htmlBody := renderVaultDigestEmail(digest, weekly, now)
+	subject, htmlBody := renderVaultDigestEmail(digest, weekly, ops, now)
 	if err := d.sender(mail, subject, htmlBody); err != nil {
 		return nil, fmt.Errorf("发送日报邮件失败: %w", err)
 	}

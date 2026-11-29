@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1497,7 +1498,7 @@ func execMCPGetSecret(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 
 func runVaultCLI(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: server-status vault-cli <token-create|server-upsert|memory-upsert|memory-lock|memory-audit|prompt-upsert> ...")
+		fmt.Fprintln(os.Stderr, "用法: server-status vault-cli <token-create|server-upsert|memory-upsert|memory-lock|memory-audit|prompt-upsert|secret-unused|memory-cold|audit-archive-stats> ...")
 		return 2
 	}
 	st, err := NewVaultStore(dataRoot() + string(os.PathSeparator) + "agent_vault.db")
@@ -1652,6 +1653,65 @@ func runVaultCLI(args []string) int {
 		}
 		st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "prompt.create", "prompt", created.Name, "allow", "cli_upsert", true)
 		_ = json.NewEncoder(os.Stdout).Encode(created)
+		return 0
+
+	case "secret-unused":
+		// 用法: vault-cli secret-unused [--days=90]
+		days := 0
+		for _, a := range args[1:] {
+			if strings.HasPrefix(a, "--days=") {
+				if v, perr := strconv.Atoi(strings.TrimPrefix(a, "--days=")); perr == nil && v > 0 {
+					days = v
+				}
+			}
+		}
+		secrets, err := st.ListSuspectUnusedSecrets(days)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "列出疑似废弃密钥失败: %v\n", err)
+			return 1
+		}
+		if days <= 0 {
+			days = vaultSecretUnusedDays
+		}
+		fmt.Fprintf(os.Stderr, "疑似废弃密钥（创建满 %d 天且近 %d 天无任何成功取用）：%d 条\n", days, days, len(secrets))
+		out, _ := json.MarshalIndent(secrets, "", "  ")
+		fmt.Println(string(out))
+		return 0
+
+	case "memory-cold":
+		// 用法: vault-cli memory-cold [--days=90]
+		days := 0
+		for _, a := range args[1:] {
+			if strings.HasPrefix(a, "--days=") {
+				if v, perr := strconv.Atoi(strings.TrimPrefix(a, "--days=")); perr == nil && v > 0 {
+					days = v
+				}
+			}
+		}
+		memories, err := st.ListColdMemories(days)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "列出冷记忆候选失败: %v\n", err)
+			return 1
+		}
+		if days <= 0 {
+			days = vaultHeatObserveDays
+		}
+		fmt.Fprintln(os.Stderr, "提示：本命令为即时 what-if 预览，不做任何删除；体检版 cold_memory 需观察期满 90 天后才在体检报告中产出")
+		fmt.Fprintf(os.Stderr, "冷记忆候选（创建满 %d 天且近 %d 天无 Agent 读取，已跳过置顶/锁定）：%d 条\n", days, days, len(memories))
+		out, _ := json.MarshalIndent(memories, "", "  ")
+		fmt.Println(string(out))
+		return 0
+
+	case "audit-archive-stats":
+		// 用法: vault-cli audit-archive-stats
+		stats, err := st.AuditArchiveStats()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "统计审计归档失败: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(os.Stderr, "审计流水：主表现存 %d 行 / 归档 %d 行（保留 %d 天）\n", stats.LiveRows, stats.ArchivedRows, vaultAuditArchiveDays)
+		out, _ := json.MarshalIndent(stats, "", "  ")
+		fmt.Println(string(out))
 		return 0
 
 	case "backup":
