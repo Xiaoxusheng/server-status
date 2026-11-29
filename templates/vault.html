@@ -2097,6 +2097,15 @@
                 return null;
             };
 
+            // FTS5 snippet 高亮：按【】拆分为纯文本与高亮段，纯 React 节点渲染（禁 innerHTML 防 XSS）
+            const renderSnippetHighlight = (text) => {
+                if (!text) return null;
+                const parts = String(text).split(/【|】/);
+                return parts.map((p, i) => i % 2 === 1
+                    ? <span key={i} style={{ background: 'rgba(250, 173, 20, 0.28)', borderRadius: 3, padding: '0 1px' }}>{p}</span>
+                    : <span key={i}>{p}</span>);
+            };
+
             const openMemoryRevisions = async (mem) => {
                 if (!mem) return;
                 setRevDrawer({ open: true, loading: true, memory: mem, items: [], selected: null, viewMode: 'diff', rollingBack: false });
@@ -3860,7 +3869,9 @@
                                             </Space>
                                             {hit.masked_preview && <span className="mono">{hit.masked_preview}</span>}
                                         </div>
-                                        {hit.summary && (
+                                        {hit.type === 'memory' && hit.snippet ? (
+                                            <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 4 }}>{renderSnippetHighlight(hit.snippet)}</div>
+                                        ) : hit.summary && (
                                             <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 4 }}>{hit.summary}</div>
                                         )}
                                     </div>
