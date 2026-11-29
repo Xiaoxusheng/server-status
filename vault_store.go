@@ -616,7 +616,6 @@ func (s *VaultStore) seedBuiltinPrompts() {
 	)
 }
 
-
 func (s *VaultStore) ensureColumn(table, column, alterDDL string) error {
 	rows, err := s.db.Query("PRAGMA table_info(" + table + ")")
 	if err != nil {
@@ -3644,6 +3643,23 @@ func (s *VaultStore) RecordAccessLog(actorType, actorName, clientIP, action, tar
 		}
 	}
 	s.mu.Unlock()
+
+	if err == nil {
+		// 落库成功后再推送，避免面板出现并未真正写入的记录；broadcast 非阻塞，
+		// 慢客户端只丢帧，绝不拖慢 MCP 主请求（见 vault_audit_stream.go）。
+		vaultAuditHub.broadcast(VaultAccessLog{
+			ID:         id,
+			CreatedAt:  now,
+			ActorType:  actorType,
+			ActorName:  actorName,
+			ClientIP:   clientIP,
+			Action:     action,
+			TargetType: targetType,
+			TargetName: targetName,
+			Decision:   decision,
+			Reason:     reason,
+		})
+	}
 
 	if mirrorGlobal {
 		detail := fmt.Sprintf("actor=%s(%s) target=%s:%s decision=%s", actorName, actorType, targetType, targetName, decision)

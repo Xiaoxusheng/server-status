@@ -1258,7 +1258,16 @@
             const [auditLoading, setAuditLoading] = useState(false);
             const [auditDecision, setAuditDecision] = useState(undefined);
             const [auditQuery, setAuditQuery] = useState('');
+            const [auditLive, setAuditLive] = useState(false);
             const debouncedAuditQuery = useDebouncedValue(auditQuery, 300);
+            // 实时推送进来的记录要按当前筛选条件本地匹配，用 ref 避免筛选变化时重连 WebSocket
+            const auditFilterRef = useRef({ decision: '', query: '' });
+            useEffect(() => {
+                auditFilterRef.current = {
+                    decision: auditDecision || '',
+                    query: (debouncedAuditQuery || '').trim().toLowerCase()
+                };
+            }, [auditDecision, debouncedAuditQuery]);
 
             // 弹窗与抽屉状态
             const [serverModal, setServerModal] = useState(null);
@@ -1493,6 +1502,54 @@
                     setAuditLoading(false);
                 }
             }, [auditDecision, debouncedAuditQuery]);
+
+            // 审计流水实时推送：只在「Agent 令牌与审计」页订阅，切走即断开，断线 3s 重连。
+            // 兜底仍保留「刷新流水」按钮（后端重启或多标签页并发时不会丢历史）。
+            useEffect(() => {
+                if (tab !== 'tokens') return;
+                let ws = null;
+                let retryTimer = null;
+                let disposed = false;
+                const matchFilter = (e) => {
+                    const f = auditFilterRef.current;
+                    if (f.decision && e.decision !== f.decision) return false;
+                    if (!f.query) return true;
+                    return [e.actor_name, e.action, e.target_name, e.target_type, e.client_ip]
+                        .some(v => (v || '').toLowerCase().includes(f.query));
+                };
+                const connect = () => {
+                    if (disposed) return;
+                    try {
+                        const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+                        ws = new WebSocket(proto + '://' + window.location.host + '/ws/vault-audit');
+                    } catch (e) {
+                        retryTimer = setTimeout(connect, 3000);
+                        return;
+                    }
+                    ws.onopen = () => setAuditLive(true);
+                    ws.onmessage = ev => {
+                        let entry = null;
+                        try { entry = JSON.parse(ev.data); } catch (e) { return; }
+                        if (!entry || !entry.id || !matchFilter(entry)) return;
+                        setAuditLogs(prev => {
+                            if (prev.some(x => x.id === entry.id)) return prev;
+                            return [entry, ...prev].slice(0, 100);
+                        });
+                    };
+                    ws.onclose = () => {
+                        setAuditLive(false);
+                        if (!disposed) retryTimer = setTimeout(connect, 3000);
+                    };
+                    ws.onerror = () => { try { ws.close(); } catch (e) { } };
+                };
+                connect();
+                return () => {
+                    disposed = true;
+                    setAuditLive(false);
+                    if (retryTimer) clearTimeout(retryTimer);
+                    if (ws) { try { ws.close(); } catch (e) { } }
+                };
+            }, [tab]);
 
             const reloadAll = useCallback(() => {
                 loadSummary();
@@ -3479,7 +3536,14 @@
                                                                     ]}
                                                                 />
                                                             </div>
-                                                            <Button size="small" icon={<UIIcon name="ReloadOutlined" />} onClick={loadTokensAndAudit}>刷新流水</Button>
+                                                            <Space size={6}>
+                                                                <Tooltip title={auditLive ? '已建立 WebSocket，新的 MCP 调用会实时插入表格顶部' : '实时通道未连接，可点「刷新流水」手动拉取'}>
+                                                                    <Tag color={auditLive ? 'green' : undefined} style={{ marginInlineEnd: 0 }}>
+                                                                        {auditLive ? '实时' : '未连接'}
+                                                                    </Tag>
+                                                                </Tooltip>
+                                                                <Button size="small" icon={<UIIcon name="ReloadOutlined" />} onClick={loadTokensAndAudit}>刷新流水</Button>
+                                                            </Space>
                                                         </div>
                                                         <Table
                                                             rowKey="id"

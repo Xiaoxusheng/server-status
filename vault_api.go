@@ -29,6 +29,8 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/vault/summary", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultSummaryHandler))))
 	mux.HandleFunc("GET /api/vault/search", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultWebSearchHandler))))
 	mux.HandleFunc("GET /api/vault/audit", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultAuditHandler))))
+	// 审计流水实时推送：鉴权与 /api/vault/audit 保持一致，浏览器 Cookie 会话直接复用
+	mux.HandleFunc("GET /ws/vault-audit", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultAuditWSHandler))))
 
 	// 服务器资产 CRUD
 	mux.HandleFunc("GET /api/vault/servers", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListServersHandler))))
