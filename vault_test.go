@@ -2549,3 +2549,115 @@ func TestVaultBatch1SectionReadSearchAndTempToken(t *testing.T) {
 		t.Fatal("expected error for ttl > 72h")
 	}
 }
+
+// TestVaultBatch2AliasesTTLRotationAndDrift 覆盖 Batch 2：
+// 1. 记忆 aliases 别名写入、FTS5（≥3 rune）与短词（2 字中文）检索命中
+// 2. 记忆 verified_at / ttl_days 保质期过期在 get_memory 与 RunMemoryAudit 中的提醒
+// 3. 密钥 rotate_after_days 轮换周期在 RunMemoryAudit 中产出 secret_rotation_due
+// 4. RunMemoryAudit 本地服务器端口配置漂移检测 config_drift
+func TestVaultBatch2AliasesTTLRotationAndDrift(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	_, plainTok, err := st.CreateToken(VaultTokenInput{
+		Name:   "batch2-agent",
+		Scopes: []string{"memory:read", "memory:write", "server:read", "ops:read"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken failed: %v", err)
+	}
+
+	// 1. 通过 MCP upsert_memory 写入 aliases / ttl_days / verified=true
+	upRec := mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"upsert_memory","arguments":{"slug":"gateway-routing","title":"网关路由配置","category":"network","aliases":["反代","caddy-proxy"],"ttl_days":30,"verified":true,"content":"所有公网流量经统一入口转发"}}}`)
+	// 响应 JSON 为转义内嵌且序列化带空格，按字段名与值宽松断言
+	if upRec.Code != http.StatusOK || !strings.Contains(upRec.Body.String(), "operation") || !strings.Contains(upRec.Body.String(), "create") {
+		t.Fatalf("upsert_memory with aliases/ttl failed: %d %s", upRec.Code, upRec.Body.String())
+	}
+
+	// FTS5 检索 ≥3 rune 别名
+	ftsRec := mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vault_search","arguments":{"query":"caddy-proxy"}}}`)
+	if !strings.Contains(ftsRec.Body.String(), "gateway-routing") {
+		t.Fatalf("FTS5 should find memory by alias caddy-proxy: %s", ftsRec.Body.String())
+	}
+	// 短词回退检索 2 字中文别名
+	shortRec := mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vault_search","arguments":{"query":"反代"}}}`)
+	if !strings.Contains(shortRec.Body.String(), "gateway-routing") {
+		t.Fatalf("legacy search should find memory by 2-char Chinese alias 反代: %s", shortRec.Body.String())
+	}
+
+	// 2. 回拨 verified_at 45 天，验证 get_memory 返回 ttl_expired=true 与 RunMemoryAudit 检出 ttl_expired
+	old45 := time.Now().UTC().AddDate(0, 0, -45).Format(time.RFC3339)
+	if _, err := st.db.Exec(`UPDATE vault_memories SET verified_at = ? WHERE slug = ?`, old45, "gateway-routing"); err != nil {
+		t.Fatalf("backdate verified_at failed: %v", err)
+	}
+	getRec := mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_memory","arguments":{"slug":"gateway-routing"}}}`)
+	if !strings.Contains(getRec.Body.String(), "ttl_expired") || !strings.Contains(getRec.Body.String(), "超过保质期") {
+		t.Fatalf("get_memory should report ttl_expired notice: %s", getRec.Body.String())
+	}
+
+	// 3. 创建带 rotate_after_days=30 的密钥并回拨 updated_at 40 天
+	sec, err := st.CreateSecret(VaultSecretInput{
+		Name:            "demo-rotate-key",
+		Title:           "测试轮换密钥",
+		SecretType:      "api_key",
+		Env:             "dev",
+		Value:           "sk-test-rotate-123456",
+		RotateAfterDays: 30,
+	})
+	if err != nil {
+		t.Fatalf("CreateSecret failed: %v", err)
+	}
+	if sec.RotateAfterDays != 30 {
+		t.Fatalf("expected RotateAfterDays=30, got %d", sec.RotateAfterDays)
+	}
+	old40 := time.Now().UTC().AddDate(0, 0, -40).Format(time.RFC3339)
+	if _, err := st.db.Exec(`UPDATE vault_secrets SET updated_at = ? WHERE id = ?`, old40, sec.ID); err != nil {
+		t.Fatalf("backdate secret updated_at failed: %v", err)
+	}
+
+	// 4. 创建本机服务器档案（含一个在监听的 8080 和一个未监听的 19999）并注入模拟端口扫描器
+	if _, err := st.CreateServer(VaultServer{
+		Alias: "local-host",
+		Name:  "本机宿主机",
+		Host:  "127.0.0.1",
+		Port:  22,
+		Services: []VaultServerService{
+			{Name: "web-ok", Port: "8080"},
+			{Name: "ghost-svc", Port: "19999"},
+		},
+	}); err != nil {
+		t.Fatalf("CreateServer failed: %v", err)
+	}
+	oldScanner := vaultAuditPortScanner
+	vaultAuditPortScanner = func() ([]PortInfo, error) {
+		return []PortInfo{{Port: 8080, Protocol: "tcp"}}, nil
+	}
+	t.Cleanup(func() { vaultAuditPortScanner = oldScanner })
+
+	rep, err := st.RunMemoryAudit(60)
+	if err != nil {
+		t.Fatalf("RunMemoryAudit failed: %v", err)
+	}
+	gotTTL, gotRot, gotDrift, badDrift := false, false, false, false
+	for _, f := range rep.Findings {
+		switch f.Check {
+		case "ttl_expired":
+			if f.Slug == "gateway-routing" {
+				gotTTL = true
+			}
+		case "secret_rotation_due":
+			if f.Slug == "demo-rotate-key" {
+				gotRot = true
+			}
+		case "config_drift":
+			if strings.Contains(f.Message, "19999") {
+				gotDrift = true
+			}
+			if strings.Contains(f.Message, "8080") {
+				badDrift = true
+			}
+		}
+	}
+	if !gotTTL || !gotRot || !gotDrift || badDrift {
+		t.Fatalf("unexpected Batch 2 audit findings: ttl=%v rot=%v drift=%v badDrift=%v findings=%+v", gotTTL, gotRot, gotDrift, badDrift, rep.Findings)
+	}
+}

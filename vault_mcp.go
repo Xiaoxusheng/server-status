@@ -746,6 +746,9 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 						"title":    map[string]interface{}{"type": "string", "description": "标题（新建时建议填写；更新/追加已有条目时留空则保留原标题）"},
 						"category": map[string]interface{}{"type": "string", "enum": []string{"server", "project", "network", "account", "command", "preference", "note"}, "description": "分类（默认 note，更新时留空保留原分类）"},
 						"tags":     map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "标签列表（append=true 时与原标签合并去重）"},
+						"aliases":  map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "中英文检索别名/同义词（如 k8s、反代、nginx，写入 FTS5 与短词检索）"},
+						"ttl_days": map[string]interface{}{"type": "integer", "description": "内容保质期天数（0 表示不限；到期后 get_memory 与体检会提示重新实测核验）"},
+						"verified": map[string]interface{}{"type": "boolean", "description": "为 true 时将 verified_at 刷新为当前 UTC 时间（表示刚经实机/代码核验）"},
 						"summary":  map[string]interface{}{"type": "string", "description": "一句话摘要（供其他 Agent 快速检索命中）"},
 						"content":  map[string]interface{}{"type": "string", "description": "Markdown 正文内容（严禁包含密钥/私钥或异常控制字符）"},
 						"append":   map[string]interface{}{"type": "boolean", "description": "为 true 时追加到已有记忆末尾而非整篇覆盖（推荐用于增量补充）"},
@@ -1059,6 +1062,8 @@ func execMCPGetMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 	type memoryGetPayload struct {
 		*VaultMemory
 		GovernanceNotice string                 `json:"governance_notice,omitempty"`
+		VerifiedAgeDays  *int                   `json:"verified_age_days,omitempty"`
+		TTLExpired       bool                   `json:"ttl_expired,omitempty"`
 		Sections         []VaultMarkdownSection `json:"sections,omitempty"`
 		MatchedSection   string                 `json:"matched_section,omitempty"`
 		TotalChars       int                    `json:"total_chars,omitempty"`
@@ -1115,7 +1120,40 @@ func execMCPGetMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 		}
 		notice = fmt.Sprintf("提示：该记忆最近由 Agent (%s) 写入，涉及源码/端口/配置等事实请以当前真实环境为准；如有误可修正或调用 flag_memory。", who)
 	}
-	return mcpToolJSON(memoryGetPayload{VaultMemory: m, GovernanceNotice: notice, Sections: sections, MatchedSection: matchedSection, TotalChars: totalChars, Archives: archives}, false)
+	var verifiedAge *int
+	ttlExpired := false
+	refTS := strings.TrimSpace(m.VerifiedAt)
+	if refTS == "" && m.TTLDays > 0 {
+		refTS = m.UpdatedAt
+	}
+	if refTS != "" {
+		if ts, perr := time.Parse(time.RFC3339, refTS); perr == nil {
+			days := int(time.Since(ts).Hours() / 24)
+			if days < 0 {
+				days = 0
+			}
+			verifiedAge = &days
+			if m.TTLDays > 0 && days >= m.TTLDays {
+				ttlExpired = true
+				ttlMsg := fmt.Sprintf("⏰ 该记忆已超过保质期（距上次核验 %d 天，保质期 %d 天），请先结合当前代码或运维工具核实再使用。", days, m.TTLDays)
+				if notice == "" {
+					notice = ttlMsg
+				} else {
+					notice = ttlMsg + " " + notice
+				}
+			}
+		}
+	}
+	return mcpToolJSON(memoryGetPayload{
+		VaultMemory:      m,
+		GovernanceNotice: notice,
+		VerifiedAgeDays:  verifiedAge,
+		TTLExpired:       ttlExpired,
+		Sections:         sections,
+		MatchedSection:   matchedSection,
+		TotalChars:       totalChars,
+		Archives:         archives,
+	}, false)
 }
 
 func execMCPFlagMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
@@ -1191,6 +1229,9 @@ func execMCPUpsertMemory(ctx context.Context, raw json.RawMessage, tok *VaultTok
 		Title    string   `json:"title"`
 		Category string   `json:"category"`
 		Tags     []string `json:"tags"`
+		Aliases  []string `json:"aliases"`
+		TTLDays  int      `json:"ttl_days"`
+		Verified bool     `json:"verified"`
 		Summary  string   `json:"summary"`
 		Content  string   `json:"content"`
 		Append   bool     `json:"append"`
@@ -1214,13 +1255,20 @@ func execMCPUpsertMemory(ctx context.Context, raw json.RawMessage, tok *VaultTok
 		return mcpToolJSON(map[string]string{"error": "检测到私钥内容，禁止写入普通共享记忆；请提示管理员在 Web 面板「加密密钥」中加密保存"}, true)
 	}
 
+	verifiedAt := ""
+	if args.Verified {
+		verifiedAt = vaultNowUTC()
+	}
 	mem, op, err := vaultStore.UpsertMemoryByAgent(VaultMemory{
-		Slug:     slug,
-		Title:    args.Title,
-		Category: args.Category,
-		Tags:     args.Tags,
-		Summary:  args.Summary,
-		Content:  args.Content,
+		Slug:       slug,
+		Title:      args.Title,
+		Category:   args.Category,
+		Tags:       args.Tags,
+		Aliases:    args.Aliases,
+		TTLDays:    args.TTLDays,
+		VerifiedAt: verifiedAt,
+		Summary:    args.Summary,
+		Content:    args.Content,
 	}, args.Append, tok.Name, reasonNote)
 	if err != nil {
 		if errors.Is(err, vaultErrLocked) {

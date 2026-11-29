@@ -16,10 +16,10 @@ import (
 // vaultFTSMinQueryRunes trigram 分词下限：少于该 rune 数的词无法被 trigram 命中，整句回退包含匹配
 const vaultFTSMinQueryRunes = 3
 
-// FTS schema 版本：v2 = memories 加入 slug 列 + 触发器限定更新列（UPDATE OF）。
+// FTS schema 版本：v3 = memories 加入 aliases_json 别名列（v2 为 slug 列 + UPDATE OF）。
 // 版本低于当前定义时整体 DROP 重建虚表；触发器每次启动无条件重建，保证历史库升级到位。
 const (
-	vaultFTSSchemaVersion     = 2
+	vaultFTSSchemaVersion     = 3
 	vaultMetaFTSSchemaVersion = "vault_fts_schema_version"
 )
 
@@ -47,7 +47,7 @@ func migrateVaultFTS(s *VaultStore) {
 	if count == 0 {
 		if _, err := s.db.Exec(`
 			CREATE VIRTUAL TABLE IF NOT EXISTS vault_memories_fts USING fts5(
-				slug, title, summary, tags_json, content,
+				slug, title, summary, tags_json, aliases_json, content,
 				content='vault_memories', content_rowid='rowid',
 				tokenize='trigram'
 			)`); err != nil {
@@ -62,18 +62,18 @@ func migrateVaultFTS(s *VaultStore) {
 		DROP TRIGGER IF EXISTS vault_memories_fts_ad;
 		DROP TRIGGER IF EXISTS vault_memories_fts_au;
 		CREATE TRIGGER vault_memories_fts_ai AFTER INSERT ON vault_memories BEGIN
-			INSERT INTO vault_memories_fts(rowid, slug, title, summary, tags_json, content)
-			VALUES (new.rowid, new.slug, new.title, new.summary, new.tags_json, new.content);
+			INSERT INTO vault_memories_fts(rowid, slug, title, summary, tags_json, aliases_json, content)
+			VALUES (new.rowid, new.slug, new.title, new.summary, new.tags_json, new.aliases_json, new.content);
 		END;
 		CREATE TRIGGER vault_memories_fts_ad AFTER DELETE ON vault_memories BEGIN
-			INSERT INTO vault_memories_fts(vault_memories_fts, rowid, slug, title, summary, tags_json, content)
-			VALUES ('delete', old.rowid, old.slug, old.title, old.summary, old.tags_json, old.content);
+			INSERT INTO vault_memories_fts(vault_memories_fts, rowid, slug, title, summary, tags_json, aliases_json, content)
+			VALUES ('delete', old.rowid, old.slug, old.title, old.summary, old.tags_json, old.aliases_json, old.content);
 		END;
-		CREATE TRIGGER vault_memories_fts_au AFTER UPDATE OF slug, title, summary, tags_json, content ON vault_memories BEGIN
-			INSERT INTO vault_memories_fts(vault_memories_fts, rowid, slug, title, summary, tags_json, content)
-			VALUES ('delete', old.rowid, old.slug, old.title, old.summary, old.tags_json, old.content);
-			INSERT INTO vault_memories_fts(rowid, slug, title, summary, tags_json, content)
-			VALUES (new.rowid, new.slug, new.title, new.summary, new.tags_json, new.content);
+		CREATE TRIGGER vault_memories_fts_au AFTER UPDATE OF slug, title, summary, tags_json, aliases_json, content ON vault_memories BEGIN
+			INSERT INTO vault_memories_fts(vault_memories_fts, rowid, slug, title, summary, tags_json, aliases_json, content)
+			VALUES ('delete', old.rowid, old.slug, old.title, old.summary, old.tags_json, old.aliases_json, old.content);
+			INSERT INTO vault_memories_fts(rowid, slug, title, summary, tags_json, aliases_json, content)
+			VALUES (new.rowid, new.slug, new.title, new.summary, new.tags_json, new.aliases_json, new.content);
 		END;`); err != nil {
 		log.Printf("VAULT FTS5 触发器创建失败（检索回退包含匹配）: %v", err)
 		return
@@ -420,7 +420,7 @@ func (s *VaultStore) SearchMemoriesFTS(matchExpr, tag string, limit int) ([]Vaul
 	}
 	sqlStr := `
 		SELECT m.id, m.slug, m.title, m.category, m.tags_json, m.summary, m.content, m.pinned, m.updated_at,
-		       snippet(vault_memories_fts, 4, '【', '】', '…', 24) AS frag,
+		       snippet(vault_memories_fts, 5, '【', '】', '…', 24) AS frag,
 		       bm25(vault_memories_fts) AS penalty
 		FROM vault_memories_fts
 		JOIN vault_memories m ON m.rowid = vault_memories_fts.rowid
@@ -484,10 +484,19 @@ func (s *VaultStore) searchMemoriesLegacy(q, tag string) []VaultSearchHit {
 		}
 		if q != "" && strings.ToLower(m.Slug) == q {
 			score += 100
+		} else if q != "" && vaultHasTag(m.Aliases, q) {
+			score += 80
 		} else if q != "" && strings.Contains(strings.ToLower(m.Title), q) {
 			score += 45
 		} else if q != "" && strings.Contains(strings.ToLower(m.Summary), q) {
 			score += 25
+		} else if q != "" {
+			for _, a := range m.Aliases {
+				if strings.Contains(strings.ToLower(a), q) {
+					score += 40
+					break
+				}
+			}
 		}
 		summary := m.Summary
 		if summary == "" {

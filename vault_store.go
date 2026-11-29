@@ -117,6 +117,7 @@ type VaultMemory struct {
 	Title          string            `json:"title"`
 	Category       string            `json:"category"`
 	Tags           []string          `json:"tags"`
+	Aliases        []string          `json:"aliases"`
 	Summary        string            `json:"summary,omitempty"`
 	Content        string            `json:"content"`
 	Pinned         bool              `json:"pinned"`
@@ -125,6 +126,8 @@ type VaultMemory struct {
 	UpdatedBy      string            `json:"updated_by,omitempty"`
 	ReadCount      int               `json:"read_count"`
 	LastReadAt     string            `json:"last_read_at,omitempty"`
+	VerifiedAt     string            `json:"verified_at,omitempty"`
+	TTLDays        int               `json:"ttl_days,omitempty"`
 	OpenFlagsCount int               `json:"open_flags_count"`
 	OpenFlags      []VaultMemoryFlag `json:"open_flags,omitempty"`
 	CreatedAt      string            `json:"created_at"`
@@ -208,38 +211,40 @@ type VaultPrompt struct {
 
 // VaultSecret 加密密钥元信息（永远不包含明文）
 type VaultSecret struct {
-	ID             string            `json:"id"`
-	Name           string            `json:"name"`
-	Title          string            `json:"title"`
-	SecretType     string            `json:"secret_type"`
-	Env            string            `json:"env"`
-	Tags           []string          `json:"tags"`
-	Description    string            `json:"description,omitempty"`
-	Meta           map[string]string `json:"meta,omitempty"`
-	MaskedPreview  string            `json:"masked_preview"`
-	AgentReadable  bool              `json:"agent_readable"`
-	ExpiresAt      string            `json:"expires_at,omitempty"`
-	Expired        bool              `json:"expired"`
-	LastAccessedAt string            `json:"last_accessed_at,omitempty"`
-	AccessCount    int               `json:"access_count"`
-	LastAccessedBy string            `json:"last_accessed_by,omitempty"`
-	SuspectUnused  bool              `json:"suspect_unused"`
-	CreatedAt      string            `json:"created_at"`
-	UpdatedAt      string            `json:"updated_at"`
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Title           string            `json:"title"`
+	SecretType      string            `json:"secret_type"`
+	Env             string            `json:"env"`
+	Tags            []string          `json:"tags"`
+	Description     string            `json:"description,omitempty"`
+	Meta            map[string]string `json:"meta,omitempty"`
+	MaskedPreview   string            `json:"masked_preview"`
+	AgentReadable   bool              `json:"agent_readable"`
+	ExpiresAt       string            `json:"expires_at,omitempty"`
+	Expired         bool              `json:"expired"`
+	RotateAfterDays int               `json:"rotate_after_days,omitempty"`
+	LastAccessedAt  string            `json:"last_accessed_at,omitempty"`
+	AccessCount     int               `json:"access_count"`
+	LastAccessedBy  string            `json:"last_accessed_by,omitempty"`
+	SuspectUnused   bool              `json:"suspect_unused"`
+	CreatedAt       string            `json:"created_at"`
+	UpdatedAt       string            `json:"updated_at"`
 }
 
 // VaultSecretInput 密钥新增/更新入参（Value 更新时为空表示保持原密文不变）
 type VaultSecretInput struct {
-	Name          string            `json:"name"`
-	Title         string            `json:"title"`
-	SecretType    string            `json:"secret_type"`
-	Env           string            `json:"env"`
-	Tags          []string          `json:"tags"`
-	Description   string            `json:"description"`
-	Meta          map[string]string `json:"meta"`
-	Value         string            `json:"value"`
-	AgentReadable bool              `json:"agent_readable"`
-	ExpiresAt     string            `json:"expires_at"`
+	Name            string            `json:"name"`
+	Title           string            `json:"title"`
+	SecretType      string            `json:"secret_type"`
+	Env             string            `json:"env"`
+	Tags            []string          `json:"tags"`
+	Description     string            `json:"description"`
+	Meta            map[string]string `json:"meta"`
+	Value           string            `json:"value"`
+	AgentReadable   bool              `json:"agent_readable"`
+	ExpiresAt       string            `json:"expires_at"`
+	RotateAfterDays int               `json:"rotate_after_days"`
 }
 
 // VaultSecretReveal 单条密钥解密结果（仅用于显式 reveal 或通过四重闸门的 MCP get_secret）
@@ -618,10 +623,16 @@ func (s *VaultStore) migrate() error {
 	}{
 		{"read_count", `ALTER TABLE vault_memories ADD COLUMN read_count INTEGER NOT NULL DEFAULT 0`},
 		{"last_read_at", `ALTER TABLE vault_memories ADD COLUMN last_read_at TEXT NOT NULL DEFAULT ''`},
+		{"aliases_json", `ALTER TABLE vault_memories ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'`},
+		{"verified_at", `ALTER TABLE vault_memories ADD COLUMN verified_at TEXT NOT NULL DEFAULT ''`},
+		{"ttl_days", `ALTER TABLE vault_memories ADD COLUMN ttl_days INTEGER NOT NULL DEFAULT 0`},
 	} {
 		if err := s.ensureColumn("vault_memories", col.name, col.ddl); err != nil {
 			return err
 		}
+	}
+	if err := s.ensureColumn("vault_secrets", "rotate_after_days", `ALTER TABLE vault_secrets ADD COLUMN rotate_after_days INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
 	}
 	// 记录热度统计观察期起点（幂等：已有值不覆盖），cold_memory 体检以此判定观察期是否足够
 	if v, _ := s.GetMeta(vaultMetaHeatSince); strings.TrimSpace(v) == "" {
@@ -1220,6 +1231,22 @@ func normalizeVaultMemory(in *VaultMemory) error {
 		return fmt.Errorf("%w: 不支持的记忆分类", vaultErrInvalidArg)
 	}
 	in.Tags = vaultNormalizeTags(in.Tags)
+	in.Aliases = vaultNormalizeTags(in.Aliases)
+	if in.TTLDays < 0 {
+		in.TTLDays = 0
+	} else if in.TTLDays > 3650 {
+		in.TTLDays = 3650
+	}
+	in.VerifiedAt = strings.TrimSpace(in.VerifiedAt)
+	if in.VerifiedAt != "" {
+		if ts, perr := time.Parse(time.RFC3339, in.VerifiedAt); perr == nil {
+			in.VerifiedAt = ts.UTC().Format(time.RFC3339)
+		} else if ts, perr := time.Parse("2006-01-02", in.VerifiedAt); perr == nil {
+			in.VerifiedAt = ts.UTC().Format(time.RFC3339)
+		} else {
+			return fmt.Errorf("%w: verified_at 时间格式无效（需 RFC3339 或 YYYY-MM-DD）", vaultErrInvalidArg)
+		}
+	}
 	in.Summary = strings.TrimSpace(in.Summary)
 	if utf8.RuneCountInString(in.Summary) > vaultMaxSummaryLen {
 		return fmt.Errorf("%w: 摘要过长", vaultErrInvalidArg)
@@ -1239,27 +1266,28 @@ func normalizeVaultMemory(in *VaultMemory) error {
 
 func scanVaultMemory(scan func(dest ...interface{}) error) (*VaultMemory, error) {
 	var m VaultMemory
-	var tagsJSON string
+	var tagsJSON, aliasesJSON string
 	var pinned, locked int
 	if err := scan(
-		&m.ID, &m.Slug, &m.Title, &m.Category, &tagsJSON,
+		&m.ID, &m.Slug, &m.Title, &m.Category, &tagsJSON, &aliasesJSON,
 		&m.Summary, &m.Content, &pinned, &locked,
 		&m.UpdatedByType, &m.UpdatedBy,
-		&m.ReadCount, &m.LastReadAt, &m.OpenFlagsCount,
-		&m.CreatedAt, &m.UpdatedAt,
+		&m.ReadCount, &m.LastReadAt, &m.VerifiedAt, &m.TTLDays,
+		&m.OpenFlagsCount, &m.CreatedAt, &m.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
 	m.Tags = vaultUnmarshalStringSlice(tagsJSON)
+	m.Aliases = vaultUnmarshalStringSlice(aliasesJSON)
 	m.Pinned = pinned != 0
 	m.Locked = locked != 0
 	return &m, nil
 }
 
 const vaultMemorySelectCols = `
-	m.id, m.slug, m.title, m.category, m.tags_json, m.summary, m.content,
+	m.id, m.slug, m.title, m.category, m.tags_json, m.aliases_json, m.summary, m.content,
 	m.pinned, m.locked, m.updated_by_type, m.updated_by,
-	m.read_count, m.last_read_at,
+	m.read_count, m.last_read_at, m.verified_at, m.ttl_days,
 	(SELECT COUNT(*) FROM vault_memory_flags f WHERE f.memory_id = m.id AND f.status = 'open') AS open_flags_count,
 	m.created_at, m.updated_at`
 
@@ -1326,6 +1354,11 @@ func vaultMemoryMatches(m *VaultMemory, q string) bool {
 	}
 	for _, t := range m.Tags {
 		if strings.Contains(strings.ToLower(t), q) {
+			return true
+		}
+	}
+	for _, a := range m.Aliases {
+		if strings.Contains(strings.ToLower(a), q) {
 			return true
 		}
 	}
@@ -1400,12 +1433,12 @@ func (s *VaultStore) CreateMemoryWithActor(in VaultMemory, actorType, actorName 
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`
 		INSERT INTO vault_memories (
-			id, slug, title, category, tags_json, summary, content, pinned, locked,
-			updated_by_type, updated_by, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		in.ID, in.Slug, in.Title, in.Category, vaultMarshalJSON(in.Tags, "[]"),
+			id, slug, title, category, tags_json, aliases_json, summary, content, pinned, locked,
+			updated_by_type, updated_by, verified_at, ttl_days, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		in.ID, in.Slug, in.Title, in.Category, vaultMarshalJSON(in.Tags, "[]"), vaultMarshalJSON(in.Aliases, "[]"),
 		in.Summary, in.Content, pinned, locked,
-		in.UpdatedByType, in.UpdatedBy, in.CreatedAt, in.UpdatedAt,
+		in.UpdatedByType, in.UpdatedBy, in.VerifiedAt, in.TTLDays, in.CreatedAt, in.UpdatedAt,
 	)
 	if err != nil {
 		if vaultIsUniqueErr(err) {
@@ -1472,7 +1505,8 @@ func (s *VaultStore) updateMemoryWithExistingLocked(existing *VaultMemory, in Va
 		existing.Category != in.Category ||
 		existing.Summary != in.Summary ||
 		existing.Content != in.Content ||
-		vaultMarshalJSON(existing.Tags, "[]") != vaultMarshalJSON(in.Tags, "[]")
+		vaultMarshalJSON(existing.Tags, "[]") != vaultMarshalJSON(in.Tags, "[]") ||
+		vaultMarshalJSON(existing.Aliases, "[]") != vaultMarshalJSON(in.Aliases, "[]")
 	if changed {
 		var maxVer int
 		_ = tx.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM vault_memory_revisions WHERE memory_id = ?`, existing.ID).Scan(&maxVer)
@@ -1502,13 +1536,17 @@ func (s *VaultStore) updateMemoryWithExistingLocked(existing *VaultMemory, in Va
 		nextActorName = actorName
 	}
 
+	nextVerifiedAt := in.VerifiedAt
+	if nextVerifiedAt == "" {
+		nextVerifiedAt = existing.VerifiedAt
+	}
 	res, err := tx.Exec(`
 		UPDATE vault_memories
-		SET slug = ?, title = ?, category = ?, tags_json = ?, summary = ?, content = ?,
-		    pinned = ?, locked = ?, updated_by_type = ?, updated_by = ?, updated_at = ?
+		SET slug = ?, title = ?, category = ?, tags_json = ?, aliases_json = ?, summary = ?, content = ?,
+		    pinned = ?, locked = ?, updated_by_type = ?, updated_by = ?, verified_at = ?, ttl_days = ?, updated_at = ?
 		WHERE id = ?`,
-		in.Slug, in.Title, in.Category, vaultMarshalJSON(in.Tags, "[]"),
-		in.Summary, in.Content, pinned, locked, nextActorType, nextActorName, now, existing.ID,
+		in.Slug, in.Title, in.Category, vaultMarshalJSON(in.Tags, "[]"), vaultMarshalJSON(in.Aliases, "[]"),
+		in.Summary, in.Content, pinned, locked, nextActorType, nextActorName, nextVerifiedAt, in.TTLDays, now, existing.ID,
 	)
 	if err != nil {
 		if vaultIsUniqueErr(err) {
@@ -1698,6 +1736,19 @@ func (s *VaultStore) UpsertMemoryByAgent(in VaultMemory, appendMode bool, actorN
 		} else {
 			merged.Tags = vaultNormalizeTags(in.Tags)
 		}
+	}
+	if len(in.Aliases) > 0 {
+		if appendMode {
+			merged.Aliases = vaultNormalizeTags(append(append([]string(nil), existing.Aliases...), in.Aliases...))
+		} else {
+			merged.Aliases = vaultNormalizeTags(in.Aliases)
+		}
+	}
+	if in.TTLDays > 0 {
+		merged.TTLDays = in.TTLDays
+	}
+	if strings.TrimSpace(in.VerifiedAt) != "" {
+		merged.VerifiedAt = in.VerifiedAt
 	}
 	op := "update"
 	if appendMode {
@@ -2614,6 +2665,11 @@ func normalizeVaultSecretInput(in *VaultSecretInput, requireValue bool) error {
 		return fmt.Errorf("%w: 不支持的环境分类（可选 dev/test/staging/prod/personal）", vaultErrInvalidArg)
 	}
 	in.Tags = vaultNormalizeTags(in.Tags)
+	if in.RotateAfterDays < 0 {
+		in.RotateAfterDays = 0
+	} else if in.RotateAfterDays > 3650 {
+		in.RotateAfterDays = 3650
+	}
 	in.Description = strings.TrimSpace(in.Description)
 	if utf8.RuneCountInString(in.Description) > vaultMaxSummaryLen {
 		return fmt.Errorf("%w: 说明过长", vaultErrInvalidArg)
@@ -2652,7 +2708,7 @@ func scanVaultSecretMeta(scan func(dest ...interface{}) error) (*VaultSecret, er
 	if err := scan(
 		&sec.ID, &sec.Name, &sec.Title, &sec.SecretType, &sec.Env,
 		&tagsJSON, &sec.Description, &metaJSON, &sec.MaskedPreview,
-		&readable, &sec.ExpiresAt, &sec.LastAccessedAt,
+		&readable, &sec.ExpiresAt, &sec.RotateAfterDays, &sec.LastAccessedAt,
 		&sec.AccessCount, &sec.LastAccessedBy, &sec.CreatedAt, &sec.UpdatedAt,
 	); err != nil {
 		return nil, err
@@ -2674,7 +2730,7 @@ func scanVaultSecretMeta(scan func(dest ...interface{}) error) (*VaultSecret, er
 func (s *VaultStore) ListSecrets(env, secretType, tag, query string, onlyAgentReadable bool) ([]VaultSecret, error) {
 	rows, err := s.db.Query(`
 		SELECT id, name, title, secret_type, env, tags_json, description, meta_json,
-		       masked_preview, agent_readable, expires_at, last_accessed_at,
+		       masked_preview, agent_readable, expires_at, rotate_after_days, last_accessed_at,
 		       access_count, last_accessed_by, created_at, updated_at
 		FROM vault_secrets
 		ORDER BY updated_at DESC, name ASC`)
@@ -2743,7 +2799,7 @@ func (s *VaultStore) GetSecretMetaByNameOrID(key string) (*VaultSecret, error) {
 	}
 	row := s.db.QueryRow(`
 		SELECT id, name, title, secret_type, env, tags_json, description, meta_json,
-		       masked_preview, agent_readable, expires_at, last_accessed_at,
+		       masked_preview, agent_readable, expires_at, rotate_after_days, last_accessed_at,
 		       access_count, last_accessed_by, created_at, updated_at
 		FROM vault_secrets
 		WHERE name = ? OR id = ?
@@ -2768,14 +2824,14 @@ func (s *VaultStore) RevealSecret(key string, actor string) (*VaultSecretReveal,
 	var blob []byte
 	err := s.db.QueryRow(`
 		SELECT id, name, title, secret_type, env, tags_json, description, meta_json,
-		       masked_preview, value_enc, agent_readable, expires_at, last_accessed_at,
+		       masked_preview, value_enc, agent_readable, expires_at, rotate_after_days, last_accessed_at,
 		       access_count, last_accessed_by, created_at, updated_at
 		FROM vault_secrets
 		WHERE name = ? OR id = ?
 		LIMIT 1`, key, key).Scan(
 		&sec.ID, &sec.Name, &sec.Title, &sec.SecretType, &sec.Env,
 		&tagsJSON, &sec.Description, &metaJSON, &sec.MaskedPreview,
-		&blob, &readable, &sec.ExpiresAt, &sec.LastAccessedAt,
+		&blob, &readable, &sec.ExpiresAt, &sec.RotateAfterDays, &sec.LastAccessedAt,
 		&sec.AccessCount, &sec.LastAccessedBy, &sec.CreatedAt, &sec.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -2911,11 +2967,11 @@ func (s *VaultStore) CreateSecret(in VaultSecretInput) (*VaultSecret, error) {
 	_, err = s.db.Exec(`
 		INSERT INTO vault_secrets (
 			id, name, title, secret_type, env, tags_json, description, meta_json,
-			masked_preview, value_enc, agent_readable, expires_at, last_accessed_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`,
+			masked_preview, value_enc, agent_readable, expires_at, rotate_after_days, last_accessed_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`,
 		id, in.Name, in.Title, in.SecretType, in.Env,
 		vaultMarshalJSON(in.Tags, "[]"), in.Description, vaultMarshalJSON(in.Meta, "{}"),
-		masked, enc, readable, in.ExpiresAt, now, now,
+		masked, enc, readable, in.ExpiresAt, in.RotateAfterDays, now, now,
 	)
 	if err != nil {
 		if vaultIsUniqueErr(err) {
@@ -2955,20 +3011,20 @@ func (s *VaultStore) UpdateSecret(id string, in VaultSecretInput) (*VaultSecret,
 			UPDATE vault_secrets
 			SET name = ?, title = ?, secret_type = ?, env = ?, tags_json = ?,
 			    description = ?, meta_json = ?, masked_preview = ?, value_enc = ?,
-			    agent_readable = ?, expires_at = ?, updated_at = ?
+			    agent_readable = ?, expires_at = ?, rotate_after_days = ?, updated_at = ?
 			WHERE id = ?`,
 			in.Name, in.Title, in.SecretType, in.Env, vaultMarshalJSON(in.Tags, "[]"),
 			in.Description, vaultMarshalJSON(in.Meta, "{}"), masked, enc,
-			readable, in.ExpiresAt, now, id,
+			readable, in.ExpiresAt, in.RotateAfterDays, now, id,
 		)
 	} else {
 		res, err = s.db.Exec(`
 			UPDATE vault_secrets
 			SET name = ?, title = ?, secret_type = ?, env = ?, tags_json = ?,
-			    description = ?, meta_json = ?, agent_readable = ?, expires_at = ?, updated_at = ?
+			    description = ?, meta_json = ?, agent_readable = ?, expires_at = ?, rotate_after_days = ?, updated_at = ?
 			WHERE id = ?`,
 			in.Name, in.Title, in.SecretType, in.Env, vaultMarshalJSON(in.Tags, "[]"),
-			in.Description, vaultMarshalJSON(in.Meta, "{}"), readable, in.ExpiresAt, now, id,
+			in.Description, vaultMarshalJSON(in.Meta, "{}"), readable, in.ExpiresAt, in.RotateAfterDays, now, id,
 		)
 	}
 	if err != nil {

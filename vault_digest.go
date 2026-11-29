@@ -29,6 +29,34 @@ import (
 	"time"
 )
 
+// vaultAuditPortScanner 宿主机监听端口扫描钩子（默认调用 scanListeningPorts，单测可替换以确定性验证配置漂移）
+var vaultAuditPortScanner = scanListeningPorts
+
+var vaultPortNumberRe = regexp.MustCompile(`\d{2,5}`)
+
+func vaultIsLocalServerHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "" || h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+func vaultParseServicePorts(spec string) []int {
+	matches := vaultPortNumberRe.FindAllString(spec, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[int]bool, len(matches))
+	out := make([]int, 0, len(matches))
+	for _, s := range matches {
+		p, err := strconv.Atoi(s)
+		if err != nil || p < 1 || p > 65535 || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out
+}
+
 const (
 	vaultMetaDigestEnabled  = "daily_digest_enabled"
 	vaultMetaDigestHour     = "daily_digest_hour"
@@ -250,6 +278,28 @@ func (s *VaultStore) RunMemoryAudit(staleDays int) (*VaultMemoryAuditReport, err
 			})
 		}
 
+		// 7a. 显式设置保质期（ttl_days）的记忆到期提醒（优先级高于通用 stale_unverified）
+		if m.TTLDays > 0 {
+			refStr := strings.TrimSpace(m.VerifiedAt)
+			if refStr == "" {
+				refStr = m.UpdatedAt
+			}
+			if ts, terr := time.Parse(time.RFC3339, refStr); terr == nil {
+				days := int(now.Sub(ts).Hours() / 24)
+				if days >= m.TTLDays {
+					addFinding(VaultMemoryAuditFinding{
+						Severity:   "medium",
+						Check:      "ttl_expired",
+						MemoryID:   m.ID,
+						Slug:       m.Slug,
+						Title:      m.Title,
+						Message:    fmt.Sprintf("记忆已超过设定保质期 %d 天（距上次核验 %d 天，核验日期 %s）", m.TTLDays, days, ts.Format("2006-01-02")),
+						Suggestion: "核实内容与现网一致后调用 upsert_memory(verified=true) 刷新核验时间，或更新过时配置",
+					})
+				}
+			}
+		}
+
 		// 7. 非核心条目长期未核验
 		if !m.Locked && !m.Pinned {
 			if ts, terr := time.Parse(time.RFC3339, m.UpdatedAt); terr == nil && ts.Before(staleCutoff) {
@@ -333,6 +383,68 @@ func (s *VaultStore) RunMemoryAudit(staleDays int) (*VaultMemoryAuditReport, err
 					Message:    fmt.Sprintf("接力棒（status=%s）已 %d 天未更新（上次更新 %s）", h.Status, days, ts.Format("2006-01-02")),
 					Suggestion: "若任务已完成请调用 save_handoff(status=done) 并把长期结论沉淀到共享记忆；若已搁置请标记 archived",
 				})
+			}
+		}
+	}
+
+	// 11. 密钥轮换到期提醒（仅对显式配置 rotate_after_days > 0 的密钥生效）
+	if secrets, serr := s.ListSecrets("", "", "", "", false); serr == nil {
+		for _, sec := range secrets {
+			if sec.RotateAfterDays <= 0 {
+				continue
+			}
+			refStr := strings.TrimSpace(sec.UpdatedAt)
+			if refStr == "" {
+				refStr = sec.CreatedAt
+			}
+			if ts, terr := time.Parse(time.RFC3339, refStr); terr == nil {
+				days := int(now.Sub(ts).Hours() / 24)
+				if days >= sec.RotateAfterDays {
+					addFinding(VaultMemoryAuditFinding{
+						Severity:   "medium",
+						Check:      "secret_rotation_due",
+						MemoryID:   sec.ID,
+						Slug:       sec.Name,
+						Title:      sec.Title,
+						Message:    fmt.Sprintf("密钥 %s（env=%s）已 %d 天未轮换，达到设定周期 %d 天", sec.Name, sec.Env, days, sec.RotateAfterDays),
+						Suggestion: "请轮换凭证并在「加密密钥」中更新密文以重置轮换计时",
+					})
+				}
+			}
+		}
+	}
+
+	// 12. 本地服务器配置漂移检测：对照 servers 档案登记的本机服务端口与宿主机实际监听端口
+	if servers, sverr := s.ListServers("", "", ""); sverr == nil && len(servers) > 0 && vaultAuditPortScanner != nil {
+		var localServers []VaultServer
+		for _, sv := range servers {
+			if vaultIsLocalServerHost(sv.Host) && len(sv.Services) > 0 {
+				localServers = append(localServers, sv)
+			}
+		}
+		if len(localServers) > 0 {
+			if listening, perr := vaultAuditPortScanner(); perr == nil && len(listening) > 0 {
+				activePorts := make(map[int]bool, len(listening))
+				for _, p := range listening {
+					activePorts[int(p.Port)] = true
+				}
+				for _, sv := range localServers {
+					for _, svc := range sv.Services {
+						for _, port := range vaultParseServicePorts(svc.Port) {
+							if !activePorts[port] {
+								addFinding(VaultMemoryAuditFinding{
+									Severity:   "medium",
+									Check:      "config_drift",
+									MemoryID:   sv.ID,
+									Slug:       sv.Alias,
+									Title:      sv.Name,
+									Message:    fmt.Sprintf("服务器档案 %s 登记的本机服务 %s（端口 %d）当前未在宿主机监听", sv.Alias, svc.Name, port),
+									Suggestion: "确认服务是否异常退出，或更新服务器资产档案中已迁移/下线的端口记录",
+								})
+							}
+						}
+					}
+				}
 			}
 		}
 	}
