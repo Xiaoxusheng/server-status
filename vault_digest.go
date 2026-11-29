@@ -178,7 +178,7 @@ func (s *VaultStore) RunMemoryAudit(staleDays int) (*VaultMemoryAuditReport, err
 			})
 		}
 
-		// 2. 疑似明文凭证 / 私钥漏网（仅报类别名，绝不回显匹配值）
+		// 2. 疑似明文凭证 / 私钥漏网（仅报类别名，绝不回显匹配值；命中多种特征时全部上报，不 break）
 		for _, pat := range vaultAuditSecretPatterns {
 			if pat.re.MatchString(m.Content) || pat.re.MatchString(m.Summary) {
 				addFinding(VaultMemoryAuditFinding{
@@ -190,7 +190,6 @@ func (s *VaultStore) RunMemoryAudit(staleDays int) (*VaultMemoryAuditReport, err
 					Message:    fmt.Sprintf("疑似包含明文凭证特征（%s），不应存放在普通明文共享记忆中", pat.label),
 					Suggestion: "请立即核实并将真实凭证迁移到「加密密钥」Tab，共享记忆仅保留密钥名引用",
 				})
-				break
 			}
 		}
 

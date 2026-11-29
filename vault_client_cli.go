@@ -109,6 +109,10 @@ func loadVaultClientConfig(configPath, urlOverride string) (*vaultClientConfig, 
 	}
 	if cfgFile != "" {
 		if raw, err := os.ReadFile(cfgFile); err == nil {
+			// 配置文件含明文 token：权限过宽时告警（不阻断，兼容历史文件）
+			if fi, serr := os.Stat(cfgFile); serr == nil && fi.Mode().Perm() != 0600 {
+				fmt.Fprintf(os.Stderr, "警告: %s 权限为 %v（建议 0600），其中包含明文 token\n", cfgFile, fi.Mode().Perm())
+			}
 			_ = json.Unmarshal(raw, cfg)
 		} else if strings.TrimSpace(configPath) != "" {
 			return nil, fmt.Errorf("无法读取配置文件 %s: %w", cfgFile, err)

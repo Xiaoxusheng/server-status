@@ -85,10 +85,45 @@ func vaultArchiveClampDays(days int) int {
 // 段落起点 = 含日期的 1~3 级标题行，终点 = 下一个任意标题行之前或正文末尾。
 func splitVaultDatedSections(content string, days int, now time.Time) []vaultArchiveSection {
 	days = vaultArchiveClampDays(days)
+	// 代码围栏（```）内的 # 行不是 Markdown 标题：先标记围栏字节区间，标题匹配跳过围栏内起点，
+	// 且围栏内的标题不再作为段落边界（否则围栏示例代码会切断真实段落）
+	fenceRanges := make([][2]int, 0, 4)
+	inFence := false
+	fenceStart := 0
+	lineStart := 0
+	for i := 0; i <= len(content); i++ {
+		if i == len(content) || content[i] == '\n' {
+			line := strings.TrimSpace(content[lineStart:i])
+			if strings.HasPrefix(line, "```") {
+				if !inFence {
+					inFence = true
+					fenceStart = lineStart
+				} else {
+					inFence = false
+					fenceRanges = append(fenceRanges, [2]int{fenceStart, i})
+				}
+			}
+			lineStart = i + 1
+		}
+	}
+	if inFence {
+		fenceRanges = append(fenceRanges, [2]int{fenceStart, len(content)}) // 未闭合围栏视为到文末
+	}
+	inFences := func(pos int) bool {
+		for _, r := range fenceRanges {
+			if pos >= r[0] && pos < r[1] {
+				return true
+			}
+		}
+		return false
+	}
 	headings := vaultAnyHeadingRe.FindAllStringIndex(content, -1)
 	// 正则匹配终点只覆盖标题前缀，这里仅取起点定位标题行，整行内容才是候选标题
 	starts := make([]int, 0, len(headings))
 	for _, loc := range headings {
+		if inFences(loc[0]) {
+			continue
+		}
 		starts = append(starts, loc[0])
 	}
 	cutoff := now.AddDate(0, 0, -days)

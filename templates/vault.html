@@ -1406,6 +1406,9 @@
                 if (revealTimerRef.current) clearInterval(revealTimerRef.current);
             }, []);
 
+            // 各列表/详情加载的请求序号守卫：慢请求返回时若已有更新的请求发出，丢弃旧响应防乱序覆盖
+            const listSeqRef = useRef({});
+
             const loadSummary = useCallback(async () => {
                 try {
                     const data = await api('/api/vault/summary');
@@ -1418,20 +1421,24 @@
             }, []);
 
             const loadServers = useCallback(async () => {
+                const seq = listSeqRef.current.servers = (listSeqRef.current.servers || 0) + 1;
                 setServersLoading(true);
                 try {
                     const qs = new URLSearchParams();
                     if (debouncedServerQuery.trim()) qs.set('q', debouncedServerQuery.trim());
                     const data = await api('/api/vault/servers' + (qs.toString() ? '?' + qs.toString() : ''));
+                    if (listSeqRef.current.servers !== seq) return;
                     setServers(Array.isArray(data) ? data : []);
                 } catch (e) {
+                    if (listSeqRef.current.servers !== seq) return;
                     message.error(e.message);
                 } finally {
-                    setServersLoading(false);
+                    if (listSeqRef.current.servers === seq) setServersLoading(false);
                 }
             }, [debouncedServerQuery]);
 
             const loadMemories = useCallback(async () => {
+                const seq = listSeqRef.current.memories = (listSeqRef.current.memories || 0) + 1;
                 setMemoriesLoading(true);
                 try {
                     const qs = new URLSearchParams();
@@ -1442,45 +1449,54 @@
                     else if (memoryQuickFilter === 'locked') qs.set('locked', '1');
                     else if (memoryQuickFilter === 'agent') qs.set('updated_by_type', 'agent_token');
                     const data = await api('/api/vault/memories' + (qs.toString() ? '?' + qs.toString() : ''));
+                    if (listSeqRef.current.memories !== seq) return;
                     setMemories(Array.isArray(data) ? data : []);
                 } catch (e) {
+                    if (listSeqRef.current.memories !== seq) return;
                     message.error(e.message);
                 } finally {
-                    setMemoriesLoading(false);
+                    if (listSeqRef.current.memories === seq) setMemoriesLoading(false);
                 }
             }, [debouncedMemoryQuery, memoryCategory, memoryTag, memoryQuickFilter]);
 
             const loadHandoffs = useCallback(async () => {
+                const seq = listSeqRef.current.handoffs = (listSeqRef.current.handoffs || 0) + 1;
                 setHandoffsLoading(true);
                 try {
                     const qs = new URLSearchParams();
                     if (handoffStatus && handoffStatus !== 'all') qs.set('status', handoffStatus);
                     if (debouncedHandoffQuery.trim()) qs.set('q', debouncedHandoffQuery.trim());
                     const data = await api('/api/vault/handoffs' + (qs.toString() ? '?' + qs.toString() : ''));
+                    if (listSeqRef.current.handoffs !== seq) return;
                     setHandoffs(Array.isArray(data) ? data : []);
                 } catch (e) {
+                    if (listSeqRef.current.handoffs !== seq) return;
                     message.error(e.message);
                 } finally {
-                    setHandoffsLoading(false);
+                    if (listSeqRef.current.handoffs === seq) setHandoffsLoading(false);
                 }
             }, [handoffStatus, debouncedHandoffQuery]);
 
             const loadPrompts = useCallback(async () => {
+                const seq = listSeqRef.current.prompts = (listSeqRef.current.prompts || 0) + 1;
                 setPromptsLoading(true);
                 try {
                     const qs = new URLSearchParams();
                     if (promptCategory) qs.set('category', promptCategory);
                     if (debouncedPromptQuery.trim()) qs.set('q', debouncedPromptQuery.trim());
                     const data = await api('/api/vault/prompts' + (qs.toString() ? '?' + qs.toString() : ''));
+                    if (listSeqRef.current.prompts !== seq) return;
                     setPrompts(Array.isArray(data) ? data : []);
                 } catch (e) {
+                    if (listSeqRef.current.prompts !== seq) return;
                     message.error(e.message);
                 } finally {
-                    setPromptsLoading(false);
+                    if (listSeqRef.current.prompts === seq) setPromptsLoading(false);
                 }
             }, [promptCategory, debouncedPromptQuery]);
 
             const loadSecrets = useCallback(async () => {
+                const seq = listSeqRef.current.secrets = (listSeqRef.current.secrets || 0) + 1;
                 setSecretsLoading(true);
                 try {
                     const qs = new URLSearchParams();
@@ -1488,15 +1504,18 @@
                     if (secretEnv) qs.set('env', secretEnv);
                     if (secretTag) qs.set('tag', secretTag);
                     const data = await api('/api/vault/secrets' + (qs.toString() ? '?' + qs.toString() : ''));
+                    if (listSeqRef.current.secrets !== seq) return;
                     setSecrets(Array.isArray(data) ? data : []);
                 } catch (e) {
+                    if (listSeqRef.current.secrets !== seq) return;
                     message.error(e.message);
                 } finally {
-                    setSecretsLoading(false);
+                    if (listSeqRef.current.secrets === seq) setSecretsLoading(false);
                 }
             }, [debouncedSecretQuery, secretEnv, secretTag]);
 
             const loadTokensAndAudit = useCallback(async () => {
+                const seq = listSeqRef.current.tokens = (listSeqRef.current.tokens || 0) + 1;
                 setTokensLoading(true);
                 setAuditLoading(true);
                 try {
@@ -1507,13 +1526,17 @@
                         api('/api/vault/tokens'),
                         api('/api/vault/audit?' + qs.toString())
                     ]);
+                    if (listSeqRef.current.tokens !== seq) return;
                     setTokens(Array.isArray(toks) ? toks : []);
                     setAuditLogs(Array.isArray(logs) ? logs : []);
                 } catch (e) {
+                    if (listSeqRef.current.tokens !== seq) return;
                     message.error(e.message);
                 } finally {
-                    setTokensLoading(false);
-                    setAuditLoading(false);
+                    if (listSeqRef.current.tokens === seq) {
+                        setTokensLoading(false);
+                        setAuditLoading(false);
+                    }
                 }
             }, [auditDecision, debouncedAuditQuery]);
 
@@ -1536,7 +1559,7 @@
                     const f = auditFilterRef.current;
                     if (f.decision && e.decision !== f.decision) return false;
                     if (!f.query) return true;
-                    return [e.actor_name, e.action, e.target_name, e.target_type, e.client_ip]
+                    return [e.actor_name, e.action, e.target_name, e.target_type, e.client_ip, e.reason]
                         .some(v => (v || '').toLowerCase().includes(f.query));
                 };
                 const connect = () => {
@@ -1579,9 +1602,11 @@
             }, [tab, auth.ok]);
 
             const loadBackup = useCallback(async () => {
+                const seq = listSeqRef.current.backup = (listSeqRef.current.backup || 0) + 1;
                 setBackupInfo(prev => ({ ...prev, loading: true }));
                 try {
                     const d = await api('/api/vault/backup');
+                    if (listSeqRef.current.backup !== seq) return;
                     setBackupInfo({
                         loading: false,
                         files: (d && d.files) || [],
@@ -1590,6 +1615,7 @@
                         dir: (d && d.dir) || ''
                     });
                 } catch (e) {
+                    if (listSeqRef.current.backup !== seq) return;
                     setBackupInfo(prev => ({ ...prev, loading: false }));
                 }
             }, []);
@@ -1818,6 +1844,8 @@
                 try {
                     await api('/api/vault/servers/' + id, 'DELETE');
                     message.success('服务器资产已删除');
+                    // 详情抽屉还开着时同步关闭，避免展示已删除资产
+                    setServerDetail(prev => (prev && prev.id === id ? null : prev));
                     loadSummary();
                     loadServers();
                 } catch (e) {
@@ -1889,10 +1917,13 @@
 
             const openMemoryDetail = async (record) => {
                 if (!record) return;
+                const seq = listSeqRef.current.memDetail = (listSeqRef.current.memDetail || 0) + 1;
                 setMemoryViewMode('rendered');
                 setMemoryDetail(record);
                 try {
                     const full = await api('/api/vault/memories/' + (record.id || record.slug));
+                    // 详情请求乱序守卫：连续点击两条记忆时，旧请求不得覆盖新选中的详情
+                    if (listSeqRef.current.memDetail !== seq) return;
                     if (full) setMemoryDetail(full);
                 } catch (e) {
                     // 保留列表项兜底展示
@@ -1954,11 +1985,14 @@
 
             const openAuditDrawer = async (staleDays) => {
                 const days = staleDays || auditDrawer.staleDays || 60;
+                const seq = listSeqRef.current.auditDrawer = (listSeqRef.current.auditDrawer || 0) + 1;
                 setAuditDrawer(prev => ({ ...prev, open: true, loading: true, staleDays: days }));
                 try {
                     const report = await api('/api/vault/memories/audit?stale_days=' + days);
+                    if (listSeqRef.current.auditDrawer !== seq) return;
                     setAuditDrawer(prev => ({ ...prev, open: true, loading: false, staleDays: days, report }));
                 } catch (e) {
+                    if (listSeqRef.current.auditDrawer !== seq) return;
                     setAuditDrawer(prev => ({ ...prev, loading: false }));
                     message.error(e.message);
                 }

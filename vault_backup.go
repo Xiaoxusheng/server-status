@@ -338,8 +338,14 @@ type vaultOpenListClient struct {
 
 func newVaultOpenListClient(cfg *vaultBackupRemoteConfig) *vaultOpenListClient {
 	return &vaultOpenListClient{
-		cfg:  *cfg,
-		http: &http.Client{Timeout: vaultBackupUploadTimeout},
+		cfg: *cfg,
+		http: &http.Client{
+			Timeout: vaultBackupUploadTimeout,
+			// 禁跟随重定向：302 可能把备份 PUT 与凭据带到非预期目的地
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
@@ -472,6 +478,14 @@ func (s *VaultStore) RunVaultBackup(upload bool) (*VaultBackupResult, error) {
 	}
 
 	stamp := time.Now().Format("20060102-150405")
+	// 同秒重名防碰撞：.db.gz 与 .db.gz.enc 两个后缀都要检查，冲突时递增序号
+	gzProbe := filepath.Join(dir, vaultBackupFilePrefix+stamp+".db.gz")
+	encProbe := gzProbe + ".enc"
+	for seq := 2; fileExists(gzProbe) || fileExists(encProbe); seq++ {
+		stamp = fmt.Sprintf("%s-%02d", stamp, seq)
+		gzProbe = filepath.Join(dir, vaultBackupFilePrefix+stamp+".db.gz")
+		encProbe = gzProbe + ".enc"
+	}
 	// 同一秒内重复触发（手动连点/CLI 与定时撞车）时追加短后缀，避免互相覆盖
 	if _, statErr := os.Stat(filepath.Join(dir, vaultBackupFilePrefix+stamp+".db.gz")); statErr == nil {
 		suffix := make([]byte, 2)
@@ -854,6 +868,12 @@ func (b *vaultBackupScheduler) checkAndRun(st *VaultStore) {
 
 // vaultRestoreMaxBytes 恢复时解压输出上限（防 gzip 炸弹 OOM；正常整库快照远小于该值）
 const vaultRestoreMaxBytes = 1 << 30 // 1GB
+
+// fileExists 本地路径存在性检查（备份防重名用）
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
 
 // RestoreVaultBackupFile 解密（如需要）并解压备份到目标路径，供 vault-cli backup-restore 使用。
 // 解压输出套 1GB 上限防 gzip 炸弹；先写临时文件再 Rename 原子落盘，不直接覆盖正在使用的库。

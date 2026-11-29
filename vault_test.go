@@ -37,11 +37,16 @@ func setupVaultTestEnv(t *testing.T) (*VaultStore, *http.ServeMux) {
 	oldAuditFile := auditLogFile
 	oldKey := encryptionKey
 	oldLimiter := mcpFailLimiter
+	oldFlagLimiter := vaultFlagRateLimiterInst
+	oldTokenLimiter := vaultTokenRateLimiterInst
 
 	dir := t.TempDir()
 	auditLogFile = filepath.Join(dir, "audit.log")
 	encryptionKey = "test-strong-vault-encryption-key-0123456789abcdef"
 	mcpFailLimiter = &vaultMCPFailLimiter{records: make(map[string]*vaultMCPFailRecord)}
+	// 限流器用例间隔离：滑窗计数是包级全局状态，不重置会跨用例累计误触发 429
+	vaultFlagRateLimiterInst = &vaultFlagRateLimiter{events: make(map[string][]time.Time)}
+	vaultTokenRateLimiterInst = &vaultFlagRateLimiter{events: make(map[string][]time.Time)}
 
 	st, err := NewVaultStore(filepath.Join(dir, "agent_vault.db"))
 	if err != nil {
@@ -55,6 +60,8 @@ func setupVaultTestEnv(t *testing.T) (*VaultStore, *http.ServeMux) {
 		auditLogFile = oldAuditFile
 		encryptionKey = oldKey
 		mcpFailLimiter = oldLimiter
+		vaultFlagRateLimiterInst = oldFlagLimiter
+		vaultTokenRateLimiterInst = oldTokenLimiter
 	})
 
 	mux := http.NewServeMux()
@@ -2365,4 +2372,52 @@ func TestVaultCLIOpsInspect(t *testing.T) {
 	if !foundCold || foundHot || foundPinned {
 		t.Fatalf("cold filtering wrong: cold=%v hot=%v pinned=%v list=%d", foundCold, foundHot, foundPinned, len(cold))
 	}
+}
+
+// TestVaultBackupAPIAndAuditWSGuards 备份 API 的 RBAC/CSRF 守卫与审计 WS 未授权/恶意 Origin 握手拒绝
+func TestVaultBackupAPIAndAuditWSGuards(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+	adminSess := newTestSession("admin")
+
+	// 备份状态：未登录 401、无 CSRF 的 POST 403、管理员 GET 200
+	noSessRec := httptest.NewRecorder()
+	mux.ServeHTTP(noSessRec, httptest.NewRequest(http.MethodGet, "/api/vault/backup", nil))
+	if noSessRec.Code != http.StatusUnauthorized {
+		t.Fatalf("backup status without session expected 401, got %d", noSessRec.Code)
+	}
+	noCSRFRec := httptest.NewRecorder()
+	mux.ServeHTTP(noCSRFRec, secureReq(adminSess, http.MethodPost, "/api/vault/backup/run", `{}`, false))
+	if noCSRFRec.Code != http.StatusForbidden {
+		t.Fatalf("backup run without CSRF expected 403, got %d", noCSRFRec.Code)
+	}
+	getRec := httptest.NewRecorder()
+	mux.ServeHTTP(getRec, secureReq(adminSess, http.MethodGet, "/api/vault/backup", "", true))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("backup status with session expected 200, got %d %s", getRec.Code, getRec.Body.String())
+	}
+
+	// 审计 WS：未登录握手必须失败；已登录但恶意 Origin（CSWSH）也必须失败
+	wsNoAuth := httptest.NewRecorder()
+	wsReq := httptest.NewRequest(http.MethodGet, "/ws/vault-audit", nil)
+	wsReq.Header.Set("Connection", "Upgrade")
+	wsReq.Header.Set("Upgrade", "websocket")
+	wsReq.Header.Set("Sec-WebSocket-Version", "13")
+	wsReq.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	mux.ServeHTTP(wsNoAuth, wsReq)
+	if wsNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("audit ws without session expected 401, got %d", wsNoAuth.Code)
+	}
+
+	wsEvil := httptest.NewRecorder()
+	wsReq2 := secureReq(adminSess, http.MethodGet, "/ws/vault-audit", "", false)
+	wsReq2.Header.Set("Connection", "Upgrade")
+	wsReq2.Header.Set("Upgrade", "websocket")
+	wsReq2.Header.Set("Sec-WebSocket-Version", "13")
+	wsReq2.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	wsReq2.Header.Set("Origin", "https://evil.example.com")
+	mux.ServeHTTP(wsEvil, wsReq2)
+	if wsEvil.Code == http.StatusSwitchingProtocols {
+		t.Fatal("audit ws must reject cross-site origin (CSWSH)")
+	}
+	_ = st
 }

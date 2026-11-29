@@ -126,27 +126,36 @@ const (
 	vaultFlagRateMax      = 5
 	vaultFlagRateInterval = time.Minute
 	vaultFlagRateKeysMax  = 4096
+	// 认证后每 Token 请求上限：tools/call 会触发写操作与外部命令，防单令牌打满单连接 SQLite
+	vaultTokenRateMax      = 120
+	vaultTokenRateInterval = time.Minute
 )
 
 var vaultFlagRateLimiterInst = &vaultFlagRateLimiter{events: map[string][]time.Time{}}
+var vaultTokenRateLimiterInst = &vaultFlagRateLimiter{events: map[string][]time.Time{}}
 
 func (l *vaultFlagRateLimiter) allow(key string, now time.Time) bool {
+	return l.allowN(key, now, vaultFlagRateMax, vaultFlagRateInterval)
+}
+
+// allowN 通用滑窗限流（key 独立计数）：窗口内事件数达 max 即拒绝；键数超限淘汰最旧键
+func (l *vaultFlagRateLimiter) allowN(key string, now time.Time, max int, interval time.Duration) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	evs := l.events[key][:0]
 	for _, t := range l.events[key] {
-		if now.Sub(t) < vaultFlagRateInterval {
+		if now.Sub(t) < interval {
 			evs = append(evs, t)
 		}
 	}
-	if len(evs) >= vaultFlagRateMax {
+	if len(evs) >= max {
 		l.events[key] = evs
 		return false
 	}
 	l.events[key] = append(evs, now)
 	if len(l.events) > vaultFlagRateKeysMax {
 		for k, ts := range l.events {
-			if len(ts) == 0 || now.Sub(ts[len(ts)-1]) >= vaultFlagRateInterval {
+			if len(ts) == 0 || now.Sub(ts[len(ts)-1]) >= interval {
 				delete(l.events, k)
 			}
 		}
@@ -267,6 +276,15 @@ func vaultMCPMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		mcpFailLimiter.clear(ip)
+
+		// 认证后每 Token 滑窗限流：写操作与外部命令类工具不得被单令牌高频打满
+		if !vaultTokenRateLimiterInst.allowN("mcp:"+tok.Name, time.Now(), vaultTokenRateMax, vaultTokenRateInterval) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "rate limited: 当前令牌请求过于频繁（每分钟 120 次），请稍后再试"})
+			return
+		}
 
 		ctx := context.WithValue(r.Context(), vaultTokenCtxKey{}, tok)
 		next.ServeHTTP(w, r.WithContext(ctx))
@@ -418,7 +436,7 @@ func vaultMCPPostHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		responses := make([]mcpResponse, 0, len(batch))
 		for i := range batch {
-			if resp := handleSingleMCPRequest(&batch[i], tok, ip); resp != nil {
+			if resp := handleSingleMCPRequest(r.Context(), &batch[i], tok, ip); resp != nil {
 				responses = append(responses, *resp)
 			}
 		}
@@ -442,7 +460,7 @@ func vaultMCPPostHandler(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	resp := handleSingleMCPRequest(&req, tok, ip)
+	resp := handleSingleMCPRequest(r.Context(), &req, tok, ip)
 	if resp == nil {
 		w.WriteHeader(http.StatusAccepted)
 		return
@@ -452,7 +470,7 @@ func vaultMCPPostHandler(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func handleSingleMCPRequest(req *mcpRequest, tok *VaultToken, clientIP string) *mcpResponse {
+func handleSingleMCPRequest(ctx context.Context, req *mcpRequest, tok *VaultToken, clientIP string) *mcpResponse {
 	// JSON-RPC 2.0 严格要求 jsonrpc 字段恒为 "2.0"（缺省也不再放行）
 	if req.JSONRPC != "2.0" {
 		if mcpIsNotification(req) {
@@ -480,7 +498,7 @@ func handleSingleMCPRequest(req *mcpRequest, tok *VaultToken, clientIP string) *
 			Result: map[string]interface{}{"tools": buildMCPToolsForToken(tok)},
 		}
 	case "tools/call":
-		return handleMCPToolCall(req, tok, clientIP)
+		return handleMCPToolCall(ctx, req, tok, clientIP)
 	case "resources/list":
 		return &mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{"resources": []interface{}{}}}
 	case "prompts/list":
@@ -787,7 +805,7 @@ func parseMCPArgs(raw json.RawMessage, dst interface{}) error {
 	return nil
 }
 
-func handleMCPToolCall(req *mcpRequest, tok *VaultToken, clientIP string) *mcpResponse {
+func handleMCPToolCall(ctx context.Context, req *mcpRequest, tok *VaultToken, clientIP string) *mcpResponse {
 	var params struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -802,43 +820,43 @@ func handleMCPToolCall(req *mcpRequest, tok *VaultToken, clientIP string) *mcpRe
 	var result mcpToolResult
 	switch params.Name {
 	case "vault_search":
-		result = execMCPVaultSearch(params.Arguments, tok, clientIP)
+		result = execMCPVaultSearch(ctx, params.Arguments, tok, clientIP)
 	case "list_servers":
-		result = execMCPListServers(params.Arguments, tok, clientIP)
+		result = execMCPListServers(ctx, params.Arguments, tok, clientIP)
 	case "get_server":
-		result = execMCPGetServer(params.Arguments, tok, clientIP)
+		result = execMCPGetServer(ctx, params.Arguments, tok, clientIP)
 	case "list_memories":
-		result = execMCPListMemories(params.Arguments, tok, clientIP)
+		result = execMCPListMemories(ctx, params.Arguments, tok, clientIP)
 	case "get_memory":
-		result = execMCPGetMemory(params.Arguments, tok, clientIP)
+		result = execMCPGetMemory(ctx, params.Arguments, tok, clientIP)
 	case "flag_memory":
-		result = execMCPFlagMemory(params.Arguments, tok, clientIP)
+		result = execMCPFlagMemory(ctx, params.Arguments, tok, clientIP)
 	case "audit_memories":
-		result = execMCPAuditMemories(params.Arguments, tok, clientIP)
+		result = execMCPAuditMemories(ctx, params.Arguments, tok, clientIP)
 	case "upsert_memory":
-		result = execMCPUpsertMemory(params.Arguments, tok, clientIP)
+		result = execMCPUpsertMemory(ctx, params.Arguments, tok, clientIP)
 	case "list_handoffs":
-		result = execMCPListHandoffs(params.Arguments, tok, clientIP)
+		result = execMCPListHandoffs(ctx, params.Arguments, tok, clientIP)
 	case "get_handoff":
-		result = execMCPGetHandoff(params.Arguments, tok, clientIP)
+		result = execMCPGetHandoff(ctx, params.Arguments, tok, clientIP)
 	case "save_handoff":
-		result = execMCPSaveHandoff(params.Arguments, tok, clientIP)
+		result = execMCPSaveHandoff(ctx, params.Arguments, tok, clientIP)
 	case "list_prompts":
-		result = execMCPListPrompts(params.Arguments, tok, clientIP)
+		result = execMCPListPrompts(ctx, params.Arguments, tok, clientIP)
 	case "get_prompt":
-		result = execMCPGetPrompt(params.Arguments, tok, clientIP)
+		result = execMCPGetPrompt(ctx, params.Arguments, tok, clientIP)
 	case "list_secrets":
-		result = execMCPListSecrets(params.Arguments, tok, clientIP)
+		result = execMCPListSecrets(ctx, params.Arguments, tok, clientIP)
 	case "get_secret":
-		result = execMCPGetSecret(params.Arguments, tok, clientIP)
+		result = execMCPGetSecret(ctx, params.Arguments, tok, clientIP)
 	case "server_health":
-		result = execMCPServerHealth(tok, clientIP)
+		result = execMCPServerHealth(ctx, tok, clientIP)
 	case "docker_status":
-		result = execMCPDockerStatus(params.Arguments, tok, clientIP)
+		result = execMCPDockerStatus(ctx, params.Arguments, tok, clientIP)
 	case "ports_and_services":
-		result = execMCPPortsAndServices(params.Arguments, tok, clientIP)
+		result = execMCPPortsAndServices(ctx, params.Arguments, tok, clientIP)
 	case "recent_alerts":
-		result = execMCPRecentAlerts(params.Arguments, tok, clientIP)
+		result = execMCPRecentAlerts(ctx, params.Arguments, tok, clientIP)
 	default:
 		return &mcpResponse{
 			JSONRPC: "2.0", ID: req.ID,
@@ -853,7 +871,7 @@ func handleMCPToolCall(req *mcpRequest, tok *VaultToken, clientIP string) *mcpRe
 	}
 }
 
-func execMCPVaultSearch(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+func execMCPVaultSearch(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	var args struct {
 		Query string `json:"query"`
 		Type  string `json:"type"`
@@ -874,7 +892,7 @@ func execMCPVaultSearch(raw json.RawMessage, tok *VaultToken, clientIP string) m
 	}, false)
 }
 
-func execMCPListServers(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+func execMCPListServers(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	if !tok.HasScope("server:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_servers", "server", "*", "deny", "missing_scope_server_read", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 server:read 权限"}, true)
@@ -913,7 +931,7 @@ func execMCPListServers(raw json.RawMessage, tok *VaultToken, clientIP string) m
 	return mcpToolJSON(map[string]interface{}{"count": len(briefs), "servers": briefs}, false)
 }
 
-func execMCPGetServer(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+func execMCPGetServer(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	if !tok.HasScope("server:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_server", "server", "", "deny", "missing_scope_server_read", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 server:read 权限"}, true)
@@ -936,7 +954,7 @@ func execMCPGetServer(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 	return mcpToolJSON(sv, false)
 }
 
-func execMCPListMemories(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+func execMCPListMemories(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	if !tok.HasScope("memory:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_memories", "memory", "*", "deny", "missing_scope_memory_read", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
@@ -991,7 +1009,7 @@ func execMCPListMemories(raw json.RawMessage, tok *VaultToken, clientIP string) 
 	return mcpToolJSON(map[string]interface{}{"count": len(briefs), "memories": briefs}, false)
 }
 
-func execMCPGetMemory(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+func execMCPGetMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	if !tok.HasScope("memory:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", "", "deny", "missing_scope_memory_read", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
@@ -1043,7 +1061,7 @@ func execMCPGetMemory(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 	return mcpToolJSON(memoryGetPayload{VaultMemory: m, GovernanceNotice: notice, Archives: archives}, false)
 }
 
-func execMCPFlagMemory(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+func execMCPFlagMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	if !tok.HasScope("memory:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.flag_memory", "memory", "", "deny", "missing_scope_memory_read", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
@@ -1091,7 +1109,7 @@ func execMCPFlagMemory(raw json.RawMessage, tok *VaultToken, clientIP string) mc
 	}, false)
 }
 
-func execMCPAuditMemories(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+func execMCPAuditMemories(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	if !tok.HasScope("memory:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.audit_memories", "memory", "*", "deny", "missing_scope_memory_read", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
@@ -1110,7 +1128,7 @@ func execMCPAuditMemories(raw json.RawMessage, tok *VaultToken, clientIP string)
 	return mcpToolJSON(report, false)
 }
 
-func execMCPUpsertMemory(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+func execMCPUpsertMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	var args struct {
 		Slug     string   `json:"slug"`
 		Title    string   `json:"title"`
@@ -1182,7 +1200,7 @@ func execMCPUpsertMemory(raw json.RawMessage, tok *VaultToken, clientIP string) 
 	}, false)
 }
 
-func execMCPListHandoffs(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+func execMCPListHandoffs(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	if !tok.HasScope("memory:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_handoffs", "handoff", "*", "deny", "missing_scope_memory_read", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
@@ -1238,7 +1256,7 @@ func execMCPListHandoffs(raw json.RawMessage, tok *VaultToken, clientIP string) 
 	return mcpToolJSON(map[string]interface{}{"count": len(briefs), "handoffs": briefs}, false)
 }
 
-func execMCPGetHandoff(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+func execMCPGetHandoff(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	if !tok.HasScope("memory:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_handoff", "handoff", "", "deny", "missing_scope_memory_read", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
@@ -1262,7 +1280,7 @@ func execMCPGetHandoff(raw json.RawMessage, tok *VaultToken, clientIP string) mc
 	return mcpToolJSON(h, false)
 }
 
-func execMCPSaveHandoff(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+func execMCPSaveHandoff(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	var args struct {
 		Project      string    `json:"project"`
 		Title        *string   `json:"title"`
@@ -1423,7 +1441,7 @@ func handleMCPPromptsGet(req *mcpRequest, tok *VaultToken, clientIP string) *mcp
 	}
 }
 
-func execMCPListPrompts(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+func execMCPListPrompts(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	if !tok.HasScope("memory:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_prompts", "prompt", "*", "deny", "missing_scope_memory_read", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
@@ -1459,7 +1477,7 @@ func execMCPListPrompts(raw json.RawMessage, tok *VaultToken, clientIP string) m
 	return mcpToolJSON(map[string]interface{}{"count": len(briefs), "prompts": briefs}, false)
 }
 
-func execMCPGetPrompt(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+func execMCPGetPrompt(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	if !tok.HasScope("memory:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_prompt", "prompt", "", "deny", "missing_scope_memory_read", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
@@ -1495,7 +1513,7 @@ func execMCPGetPrompt(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 	}, false)
 }
 
-func execMCPListSecrets(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+func execMCPListSecrets(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	if !tok.HasScope("secret:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_secrets", "secret", "*", "deny", "missing_scope_secret_read", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 secret:read 权限"}, true)
@@ -1526,7 +1544,7 @@ func execMCPListSecrets(raw json.RawMessage, tok *VaultToken, clientIP string) m
 	}, false)
 }
 
-func execMCPGetSecret(raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+func execMCPGetSecret(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	var args struct {
 		Name   string `json:"name"`
 		Reason string `json:"reason"`
