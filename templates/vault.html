@@ -1289,6 +1289,13 @@
             const [auditDrawer, setAuditDrawer] = useState({
                 open: false, loading: false, staleDays: 60, report: null
             });
+            const [archiveModal, setArchiveModal] = useState({
+                open: false, loading: false, submitting: false, days: 90,
+                memory: null, preview: null, selected: []
+            });
+            const [archiveDrawer, setArchiveDrawer] = useState({
+                open: false, loading: false, memory: null, items: [], viewing: null
+            });
             const [digestDrawer, setDigestDrawer] = useState({
                 open: false, loading: false, hours: 24, digest: null, config: null,
                 emailConfigured: false, enabled: true, hour: 9, forceSend: false,
@@ -1941,6 +1948,82 @@
                     setAuditDrawer(prev => ({ ...prev, open: true, loading: false, staleDays: days, report }));
                 } catch (e) {
                     setAuditDrawer(prev => ({ ...prev, loading: false }));
+                    message.error(e.message);
+                }
+            };
+
+            // ==================== 记忆归档 ====================
+            const openArchiveModal = async (finding, days) => {
+                const useDays = days || 90;
+                setArchiveModal(prev => ({
+                    ...prev, open: true, loading: true, days: useDays, preview: null, selected: [],
+                    memory: { id: finding.memory_id, slug: finding.slug, title: finding.title }
+                }));
+                try {
+                    const preview = await api('/api/vault/memories/' + finding.memory_id + '/archive/preview?days=' + useDays);
+                    setArchiveModal(prev => ({
+                        ...prev,
+                        loading: false,
+                        preview,
+                        memory: { id: preview.memory_id, slug: preview.slug, title: finding.title },
+                        selected: (preview.sections || []).filter(s => s.old_enough).map(s => s.index)
+                    }));
+                } catch (e) {
+                    setArchiveModal(prev => ({ ...prev, open: false, loading: false }));
+                    message.error(e.message);
+                }
+            };
+
+            const toggleArchiveSection = (idx) => {
+                setArchiveModal(prev => ({
+                    ...prev,
+                    selected: prev.selected.includes(idx)
+                        ? prev.selected.filter(i => i !== idx)
+                        : [...prev.selected, idx].sort((a, b) => a - b)
+                }));
+            };
+
+            const submitArchive = async () => {
+                const { preview, selected, days } = archiveModal;
+                if (!preview || selected.length === 0) {
+                    message.warning('请至少勾选一个要归档的段落');
+                    return;
+                }
+                setArchiveModal(prev => ({ ...prev, submitting: true }));
+                try {
+                    const res = await api('/api/vault/memories/' + preview.memory_id + '/archive', 'POST', {
+                        days, sections: selected, content_hash: preview.content_hash
+                    });
+                    message.success((res && res.message) || '归档完成');
+                    setArchiveModal(prev => ({ ...prev, open: false, submitting: false }));
+                    loadMemories();
+                    if (auditDrawer.open) openAuditDrawer(auditDrawer.staleDays);
+                    if (memoryDetail && memoryDetail.id === preview.memory_id) openMemoryDetail(memoryDetail);
+                } catch (e) {
+                    setArchiveModal(prev => ({ ...prev, submitting: false }));
+                    message.error(e.message);
+                }
+            };
+
+            const openArchiveDrawer = async (memory) => {
+                setArchiveDrawer(prev => ({ ...prev, open: true, loading: true, memory, items: [], viewing: null }));
+                try {
+                    const data = await api('/api/vault/memories/' + memory.id + '/archives');
+                    setArchiveDrawer(prev => ({ ...prev, loading: false, items: (data && data.archives) || [] }));
+                } catch (e) {
+                    setArchiveDrawer(prev => ({ ...prev, open: false, loading: false }));
+                    message.error(e.message);
+                }
+            };
+
+            const viewArchiveContent = async (item) => {
+                if (!archiveDrawer.memory) return;
+                setArchiveDrawer(prev => ({ ...prev, viewing: { id: item.id, title: item.title, loading: true } }));
+                try {
+                    const full = await api('/api/vault/memories/' + archiveDrawer.memory.id + '/archives/' + item.id);
+                    setArchiveDrawer(prev => ({ ...prev, viewing: full }));
+                } catch (e) {
+                    setArchiveDrawer(prev => ({ ...prev, viewing: null }));
                     message.error(e.message);
                 }
             };
@@ -2936,6 +3019,7 @@
                         </Button>
                     )}
                     <Button size="small" icon={<UIIcon name="HistoryOutlined" />} onClick={() => openMemoryRevisions(memoryDetail)}>历史版本</Button>
+                    <Button size="small" icon={<UIIcon name="FileDoneOutlined" />} onClick={() => openArchiveDrawer(memoryDetail)}>归档记录</Button>
                     <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(memoryDetail.content, '记忆正文')}>复制</Button>
                     {canManage && <Button size="small" type="primary" onClick={() => { const r = memoryDetail; setMemoryDetail(null); openMemoryModal('edit', r); }}>编辑</Button>}
                 </Space>
@@ -4118,9 +4202,16 @@
                                                     <span className="code-pill">{f.slug}</span>
                                                     <strong>{f.title}</strong>
                                                 </Space>
-                                                <Button size="small" onClick={() => { setAuditDrawer(prev => ({ ...prev, open: false })); openMemoryDetail({ id: f.memory_id, slug: f.slug, title: f.title }); }}>
-                                                    查看处理
-                                                </Button>
+                                                <Space size={4}>
+                                                    {f.check === 'append_bloat' && canManage && (
+                                                        <Tooltip title="把日期段落机械移入归档记录，正文保留结论，可随时从历史版本回滚">
+                                                            <Button size="small" type="primary" ghost onClick={() => openArchiveModal(f)}>归档旧段落</Button>
+                                                        </Tooltip>
+                                                    )}
+                                                    <Button size="small" onClick={() => { setAuditDrawer(prev => ({ ...prev, open: false })); openMemoryDetail({ id: f.memory_id, slug: f.slug, title: f.title }); }}>
+                                                        查看处理
+                                                    </Button>
+                                                </Space>
                                             </div>
                                             <div style={{ fontSize: 13, marginTop: 6 }}>{f.message}</div>
                                             {f.suggestion && <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 3 }}>建议：{f.suggestion}</div>}
@@ -4129,6 +4220,121 @@
                                 )}
                             </div>
                         ) : null}
+                    </Drawer>
+
+                    {/* 记忆归档确认弹窗（append_bloat 一键整理） */}
+                    <Modal
+                        title={archiveModal.memory ? `归档旧段落：${archiveModal.memory.title || archiveModal.memory.slug || ''}` : '归档旧段落'}
+                        open={archiveModal.open}
+                        onCancel={() => setArchiveModal(prev => ({ ...prev, open: false }))}
+                        footer={null}
+                        width={isMobile ? '96vw' : 720}
+                    >
+                        {archiveModal.loading ? (
+                            <div style={{ textAlign: 'center', padding: 24 }}><Spin tip="正在分析可归档段落..." /></div>
+                        ) : archiveModal.preview ? (
+                            <div>
+                                <Alert
+                                    type="info"
+                                    showIcon
+                                    style={{ marginBottom: 12 }}
+                                    message="归档是机械搬移：所选日期段落原文完整移入「归档记录」，正文原位留一行指引；历史版本可一键回滚恢复。"
+                                />
+                                <Space size={8} wrap style={{ marginBottom: 12 }}>
+                                    <span style={{ fontSize: 13 }}>归档阈值：</span>
+                                    <Select
+                                        size="small"
+                                        style={{ width: 130 }}
+                                        value={archiveModal.days}
+                                        onChange={(v) => openArchiveModal({
+                                            memory_id: archiveModal.preview.memory_id,
+                                            slug: archiveModal.memory.slug,
+                                            title: archiveModal.memory.title
+                                        }, v)}
+                                        options={[30, 60, 90, 180, 365].map(d => ({ value: d, label: `≥ ${d} 天` }))}
+                                    />
+                                    <Button size="small" onClick={() => setArchiveModal(prev => ({ ...prev, selected: (prev.preview.sections || []).filter(s => s.old_enough).map(s => s.index) }))}>
+                                        全选超期段落
+                                    </Button>
+                                    <Button size="small" onClick={() => setArchiveModal(prev => ({ ...prev, selected: [] }))}>清空</Button>
+                                    <Tag color="orange">近期段落也可手动勾选归档</Tag>
+                                </Space>
+                                {(archiveModal.preview.sections || []).length === 0 ? (
+                                    <Empty description="没有可归档的日期段落（正文未按日期分节）" />
+                                ) : (
+                                    <div style={{ maxHeight: 320, overflowY: 'auto' }}>
+                                        {archiveModal.preview.sections.map(s => (
+                                            <div className="audit-item" key={s.index} style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+                                                <Checkbox checked={archiveModal.selected.includes(s.index)} onChange={() => toggleArchiveSection(s.index)} />
+                                                <div style={{ flex: 1, minWidth: 0, fontSize: 13, overflowWrap: 'anywhere' }}>{s.heading}</div>
+                                                <Tag style={{ marginRight: 0 }}>{s.char_count} 字</Tag>
+                                                {s.old_enough ? <Tag color="orange" style={{ marginRight: 0 }}>超期</Tag> : <Tag style={{ marginRight: 0 }}>近期</Tag>}
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                                <div style={{ marginTop: 14, display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                                    <Button onClick={() => setArchiveModal(prev => ({ ...prev, open: false }))}>取消</Button>
+                                    <Button
+                                        type="primary"
+                                        loading={archiveModal.submitting}
+                                        disabled={archiveModal.selected.length === 0 || (archiveModal.preview.sections || []).length === 0}
+                                        onClick={submitArchive}
+                                    >
+                                        归档所选 {archiveModal.selected.length} 段
+                                    </Button>
+                                </div>
+                            </div>
+                        ) : null}
+                    </Modal>
+
+                    {/* 归档记录抽屉（查看已移出的历史段落原文） */}
+                    <Drawer
+                        title={archiveDrawer.memory ? `归档记录：${archiveDrawer.memory.title || archiveDrawer.memory.slug || ''}` : '归档记录'}
+                        open={archiveDrawer.open}
+                        onClose={() => setArchiveDrawer(prev => ({ ...prev, open: false, viewing: null }))}
+                        width={isMobile ? '96vw' : 720}
+                    >
+                        {archiveDrawer.loading ? (
+                            <div style={{ textAlign: 'center', padding: 24 }}><Spin /></div>
+                        ) : (archiveDrawer.items || []).length === 0 ? (
+                            <Empty description="该记忆还没有归档记录（可在体检抽屉对 append_bloat 条目一键归档）" />
+                        ) : (
+                            <div>
+                                <div style={{ marginBottom: 4 }}>
+                                    {archiveDrawer.items.map(item => (
+                                        <div
+                                            className="audit-item"
+                                            key={item.id}
+                                            style={{ cursor: 'pointer', background: archiveDrawer.viewing && archiveDrawer.viewing.id === item.id ? 'var(--color-primary-bg, rgba(22,119,255,0.08))' : undefined }}
+                                            onClick={() => viewArchiveContent(item)}
+                                        >
+                                            <Space size={6} wrap>
+                                                <Tag color="blue" style={{ marginRight: 0 }}>{item.title}</Tag>
+                                                <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>{item.section_count} 段 · {item.char_count} 字 · {fmtTime(item.created_at)}</span>
+                                                {renderActorTag(item.actor_type, item.actor_name)}
+                                            </Space>
+                                        </div>
+                                    ))}
+                                </div>
+                                {archiveDrawer.viewing && (
+                                    <div style={{ marginTop: 10 }}>
+                                        <Alert
+                                            type="info"
+                                            showIcon
+                                            style={{ marginBottom: 8 }}
+                                            message={archiveDrawer.viewing.loading ? '正在加载归档原文...' : (archiveDrawer.viewing.title || '归档原文')}
+                                        />
+                                        <pre style={{
+                                            whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 12,
+                                            maxHeight: 420, overflowY: 'auto', padding: 12, borderRadius: 8,
+                                            border: '1px solid var(--color-border)', background: 'var(--color-bg, transparent)',
+                                            color: 'var(--color-text)', margin: 0
+                                        }}>{archiveDrawer.viewing.loading ? '加载中...' : (archiveDrawer.viewing.content || '（空）')}</pre>
+                                    </div>
+                                )}
+                            </div>
+                        )}
                     </Drawer>
 
                     {/* 每日 Agent 写入 Diff 日报与配置抽屉 */}
