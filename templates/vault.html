@@ -2513,6 +2513,18 @@
                     )
                 },
                 {
+                    title: '被读',
+                    key: 'read_count',
+                    width: 90,
+                    render: (_, r) => (
+                        <Tooltip title={r.last_read_at ? `Agent 最近读取：${fmtTime(r.last_read_at)}（累计 ${r.read_count} 次，仅统计 MCP 读取）` : '尚无 Agent 读取记录（仅统计 MCP 读取）'}>
+                            <span style={{ fontSize: 12, color: r.read_count > 0 ? 'var(--color-text-secondary)' : 'var(--color-text-tertiary)' }}>
+                                {r.read_count > 0 ? `${r.read_count} 次` : '-'}
+                            </span>
+                        </Tooltip>
+                    )
+                },
+                {
                     title: '操作',
                     key: 'act',
                     width: 245,
@@ -2723,10 +2735,24 @@
                     )
                 },
                 {
-                    title: '最近访问',
-                    dataIndex: 'last_accessed_at',
-                    width: 165,
-                    render: v => <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>{fmtTime(v)}</span>
+                    title: '使用台账',
+                    key: 'ledger',
+                    width: 175,
+                    render: (_, r) => (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                            <Space size={4} wrap>
+                                <Tag color={r.access_count > 0 ? 'blue' : 'default'} style={{ marginRight: 0 }}>{r.access_count || 0} 次</Tag>
+                                {r.suspect_unused && (
+                                    <Tooltip title="创建满 90 天且近 90 天无任何成功取用，确认无用后可考虑清理">
+                                        <Tag color="orange" style={{ marginRight: 0, cursor: 'default' }}>疑似废弃</Tag>
+                                    </Tooltip>
+                                )}
+                            </Space>
+                            <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>
+                                {r.last_accessed_at ? fmtTime(r.last_accessed_at) : '从未取用'}{r.last_accessed_by ? ` · ${r.last_accessed_by}` : ''}
+                            </span>
+                        </div>
+                    )
                 },
                 {
                     title: '操作',
@@ -3232,6 +3258,7 @@
                                                                             <Space size={6} wrap>
                                                                                 <span className="code-pill">{r.slug}</span>
                                                                                 {renderActorTag(r.updated_by_type, r.updated_by)}
+                                                                                <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>被读 {r.read_count || 0} 次</span>
                                                                             </Space>
                                                                             {r.summary && <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>{r.summary}</div>}
                                                                             <Space size={[4, 4]} wrap>{(r.tags || []).map(t => <Tag key={t}>{t}</Tag>)}</Space>
@@ -3261,7 +3288,7 @@
                                                                 loading={memoriesLoading}
                                                                 dataSource={memories}
                                                                 columns={memoryColumns}
-                                                                scroll={{ x: 760 }}
+                                                                scroll={{ x: 850 }}
                                                                 pagination={{ defaultPageSize: 15, hideOnSinglePage: true }}
                                                                 locale={{ emptyText: <Empty description="暂无共享记忆，适合沉淀项目档案、开发规范与个人偏好" /> }}
                                                             />
@@ -3516,6 +3543,10 @@
                                                                             </Space>
                                                                             <div><strong>{r.title}</strong> · <span className="mono">{r.masked_preview}</span></div>
                                                                             {r.description && <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>{r.description}</div>}
+                                                                            <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>
+                                                                                取用 {r.access_count || 0} 次 · {r.last_accessed_at ? fmtTime(r.last_accessed_at) : '从未取用'}{r.last_accessed_by ? ` · ${r.last_accessed_by}` : ''}
+                                                                                {r.suspect_unused && <Tag color="orange" style={{ marginLeft: 6, marginRight: 0 }}>疑似废弃</Tag>}
+                                                                            </div>
                                                                             <div className="m-card-foot">
                                                                                 <Space size={8}>
                                                                                     <span style={{ fontSize: 12 }}>Agent可读</span>
@@ -3542,7 +3573,7 @@
                                                                 loading={secretsLoading}
                                                                 dataSource={displayedSecrets}
                                                                 columns={secretColumns}
-                                                                scroll={{ x: 860 }}
+                                                                scroll={{ x: 880 }}
                                                                 pagination={{ defaultPageSize: 12, hideOnSinglePage: true }}
                                                                 locale={{ emptyText: <Empty description="暂无匹配加密密钥" /> }}
                                                             />
