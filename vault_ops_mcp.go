@@ -212,7 +212,9 @@ func execMCPDockerStatus(raw json.RawMessage, tok *VaultToken, clientIP string) 
 		IncludeLogs  bool   `json:"include_logs"`
 		Tail         int    `json:"tail"`
 	}
-	_ = json.Unmarshal(raw, &args)
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
@@ -305,7 +307,9 @@ func execMCPPortsAndServices(raw json.RawMessage, tok *VaultToken, clientIP stri
 		Exposure        string `json:"exposure"`
 		IncludeServices *bool  `json:"include_services"`
 	}
-	_ = json.Unmarshal(raw, &args)
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
 	includeServices := true
 	if args.IncludeServices != nil {
 		includeServices = *args.IncludeServices
@@ -416,7 +420,9 @@ func execMCPRecentAlerts(raw json.RawMessage, tok *VaultToken, clientIP string) 
 		Status string `json:"status"`
 		Limit  int    `json:"limit"`
 	}
-	_ = json.Unmarshal(raw, &args)
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
 	limit := args.Limit
 	if limit <= 0 {
 		limit = 15

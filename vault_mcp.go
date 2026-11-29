@@ -350,6 +350,18 @@ func vaultMCPPostHandler(w http.ResponseWriter, r *http.Request) {
 	tok := vaultTokenFromContext(r.Context())
 	ip := getClientIP(r)
 
+	// MCP Streamable HTTP 要求 JSON 请求体：拒绝其他 Content-Type（如表单/文本），
+	// 防止浏览器跨站表单把非 JSON 载荷递进解析器
+	if ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))); ct != "" && !strings.HasPrefix(ct, "application/json") {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		_ = json.NewEncoder(w).Encode(mcpResponse{
+			JSONRPC: "2.0", ID: json.RawMessage("null"),
+			Error: &mcpRPCError{Code: -32600, Message: "Content-Type must be application/json"},
+		})
+		return
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, vaultMCPMaxBodyBytes)
 	rawBody, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -441,7 +453,8 @@ func vaultMCPPostHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleSingleMCPRequest(req *mcpRequest, tok *VaultToken, clientIP string) *mcpResponse {
-	if req.JSONRPC != "" && req.JSONRPC != "2.0" {
+	// JSON-RPC 2.0 严格要求 jsonrpc 字段恒为 "2.0"（缺省也不再放行）
+	if req.JSONRPC != "2.0" {
 		if mcpIsNotification(req) {
 			return nil
 		}
@@ -762,6 +775,18 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 
 // ==================== MCP 工具执行分发 ====================
 
+// parseMCPArgs 统一解析工具入参：畸形 JSON 直接返回错误（调用方转 -32602），
+// 不再静默丢弃（空参数/空对象放行，保持各工具自身的必填校验语义）
+func parseMCPArgs(raw json.RawMessage, dst interface{}) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return fmt.Errorf("参数 JSON 格式无效: %w", err)
+	}
+	return nil
+}
+
 func handleMCPToolCall(req *mcpRequest, tok *VaultToken, clientIP string) *mcpResponse {
 	var params struct {
 		Name      string          `json:"name"`
@@ -835,7 +860,9 @@ func execMCPVaultSearch(raw json.RawMessage, tok *VaultToken, clientIP string) m
 		Tag   string `json:"tag"`
 		Limit int    `json:"limit"`
 	}
-	_ = json.Unmarshal(raw, &args)
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
 	hits, err := vaultStore.Search(tok, args.Query, args.Type, args.Tag, args.Limit)
 	if err != nil {
 		return mcpToolJSON(map[string]string{"error": "检索失败"}, true)
@@ -856,7 +883,9 @@ func execMCPListServers(raw json.RawMessage, tok *VaultToken, clientIP string) m
 		Region string `json:"region"`
 		Tag    string `json:"tag"`
 	}
-	_ = json.Unmarshal(raw, &args)
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
 	items, err := vaultStore.ListServers(args.Region, args.Tag, "")
 	if err != nil {
 		return mcpToolJSON(map[string]string{"error": "查询服务器列表失败"}, true)
@@ -892,7 +921,9 @@ func execMCPGetServer(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 	var args struct {
 		Alias string `json:"alias"`
 	}
-	_ = json.Unmarshal(raw, &args)
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
 	if strings.TrimSpace(args.Alias) == "" {
 		return mcpToolJSON(map[string]string{"error": "alias 参数不能为空"}, true)
 	}
@@ -918,7 +949,9 @@ func execMCPListMemories(raw json.RawMessage, tok *VaultToken, clientIP string) 
 		LockedOnly  bool   `json:"locked_only"`
 		Limit       int    `json:"limit"`
 	}
-	_ = json.Unmarshal(raw, &args)
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
 	if args.Limit <= 0 {
 		args.Limit = 20
 	}
@@ -967,7 +1000,9 @@ func execMCPGetMemory(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 		Slug           string `json:"slug"`
 		IncludeArchive bool   `json:"include_archive"`
 	}
-	_ = json.Unmarshal(raw, &args)
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
 	if strings.TrimSpace(args.Slug) == "" {
 		return mcpToolJSON(map[string]string{"error": "slug 参数不能为空"}, true)
 	}
@@ -1064,7 +1099,9 @@ func execMCPAuditMemories(raw json.RawMessage, tok *VaultToken, clientIP string)
 	var args struct {
 		StaleDays int `json:"stale_days"`
 	}
-	_ = json.Unmarshal(raw, &args)
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
 	report, err := vaultStore.RunMemoryAudit(args.StaleDays)
 	if err != nil {
 		return mcpToolJSON(map[string]string{"error": "执行记忆库静态体检失败"}, true)
@@ -1155,7 +1192,9 @@ func execMCPListHandoffs(raw json.RawMessage, tok *VaultToken, clientIP string) 
 		Query  string `json:"query"`
 		Limit  int    `json:"limit"`
 	}
-	_ = json.Unmarshal(raw, &args)
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
 	status := strings.ToLower(strings.TrimSpace(args.Status))
 	if status == "" {
 		status = "active"
@@ -1207,7 +1246,9 @@ func execMCPGetHandoff(raw json.RawMessage, tok *VaultToken, clientIP string) mc
 	var args struct {
 		Project string `json:"project"`
 	}
-	_ = json.Unmarshal(raw, &args)
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
 	key := strings.TrimSpace(args.Project)
 	if key == "" {
 		return mcpToolJSON(map[string]string{"error": "project 参数不能为空"}, true)
@@ -1391,7 +1432,9 @@ func execMCPListPrompts(raw json.RawMessage, tok *VaultToken, clientIP string) m
 		Category string `json:"category"`
 		Query    string `json:"query"`
 	}
-	_ = json.Unmarshal(raw, &args)
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
 	items, err := vaultStore.ListPrompts(args.Category, "", args.Query, true)
 	if err != nil {
 		return mcpToolJSON(map[string]string{"error": "查询 Prompt 模板列表失败"}, true)
@@ -1425,7 +1468,9 @@ func execMCPGetPrompt(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 		Name      string            `json:"name"`
 		Arguments map[string]string `json:"arguments"`
 	}
-	_ = json.Unmarshal(raw, &args)
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
 	name := strings.TrimSpace(args.Name)
 	if name == "" {
 		return mcpToolJSON(map[string]string{"error": "name 参数不能为空"}, true)
@@ -1461,7 +1506,9 @@ func execMCPListSecrets(raw json.RawMessage, tok *VaultToken, clientIP string) m
 		Tag        string `json:"tag"`
 		Query      string `json:"query"`
 	}
-	_ = json.Unmarshal(raw, &args)
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
 	all, err := vaultStore.ListSecrets(args.Env, args.SecretType, args.Tag, args.Query, true)
 	if err != nil {
 		return mcpToolJSON(map[string]string{"error": "查询密钥列表失败"}, true)
@@ -1484,7 +1531,9 @@ func execMCPGetSecret(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 		Name   string `json:"name"`
 		Reason string `json:"reason"`
 	}
-	_ = json.Unmarshal(raw, &args)
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
 	name := strings.TrimSpace(args.Name)
 	reasonNote := strings.TrimSpace(args.Reason)
 	if len([]rune(reasonNote)) > 120 {

@@ -219,26 +219,33 @@ func (n *vaultSecurityNotifier) notifyAsync(eventType, severity, dedupeKey, acto
 	if mail == nil || strings.TrimSpace(mail.Host) == "" || len(mail.To) == 0 {
 		return false
 	}
-	now := n.nowFunc()
-	key := eventType + "|" + dedupeKey
-	if !n.allowAndMark(key, now) {
-		return false
-	}
-
-	subject, htmlBody := renderVaultSecurityEmail(eventType, severity, actor, clientIP, target, reason, detail, now)
+	// 先抢并发槽位再写冷却标记：槽位满时不污染冷却表（否则本次事件在冷却窗口内永远不会再发）
 	select {
 	case n.sem <- struct{}{}:
-		go func() {
-			defer func() { <-n.sem }()
-			if err := n.sender(mail, subject, htmlBody); err != nil {
-				log.Printf("VAULT security alert email failed (event=%s): %v", eventType, err)
-			}
-		}()
-		return true
 	default:
 		// 并发发送队列满时直接放弃，避免阻塞请求或堆积 goroutine
 		return false
 	}
+	now := n.nowFunc()
+	key := eventType + "|" + dedupeKey
+	if !n.allowAndMark(key, now) {
+		<-n.sem
+		return false
+	}
+
+	subject, htmlBody := renderVaultSecurityEmail(eventType, severity, actor, clientIP, target, reason, detail, now)
+	go func() {
+		defer func() {
+			<-n.sem
+			if r := recover(); r != nil {
+				log.Printf("VAULT security alert sender panic (event=%s): %v", eventType, r)
+			}
+		}()
+		if err := n.sender(mail, subject, htmlBody); err != nil {
+			log.Printf("VAULT security alert email failed (event=%s): %v", eventType, err)
+		}
+	}()
+	return true
 }
 
 func notifyVaultSecurityEvent(eventType, severity, dedupeKey, actor, clientIP, target, reason, detail string) {

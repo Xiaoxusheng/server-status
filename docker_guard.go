@@ -365,6 +365,8 @@ func sendAlertEmail(mail *alertEmailConfig, subject, htmlBody string) error {
 		return fmt.Errorf("SMTP 握手失败: %w", err)
 	}
 	defer client.Close()
+	// 整个 SMTP 会话设读写截止：服务端假死时不再永久卡死告警通道
+	_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
 
 	// 587 等端口：若服务器宣告 STARTTLS 则升级加密
 	if ok, _ := client.Extension("STARTTLS"); ok && mail.Port != 465 {

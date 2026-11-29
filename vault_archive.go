@@ -286,17 +286,35 @@ func vaultCollapseBlankLines(s string) string {
 	return strings.TrimLeft(s, "\n")
 }
 
+// resolveArchiveMemoryID 把调用方传入的 id/slug 规范成 memory_id：
+// slug 可被释放后复用（UNIQUE 只约束现存行），直接 OR 查询存在跨记忆串读风险
+func (s *VaultStore) resolveArchiveMemoryID(memoryIDOrSlug string) (string, error) {
+	key := strings.TrimSpace(memoryIDOrSlug)
+	if key == "" {
+		return "", vaultErrInvalidArg
+	}
+	var mid string
+	err := s.db.QueryRow(`SELECT id FROM vault_memories WHERE id = ? OR slug = ? LIMIT 1`, key, key).Scan(&mid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", vaultErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	return mid, nil
+}
+
 // ListMemoryArchives 列出某条记忆的归档记录（不含正文，正文按需单取）
 func (s *VaultStore) ListMemoryArchives(memoryID string) ([]VaultMemoryArchive, error) {
-	memoryID = strings.TrimSpace(memoryID)
-	if memoryID == "" {
-		return nil, vaultErrInvalidArg
+	mid, err := s.resolveArchiveMemoryID(memoryID)
+	if err != nil {
+		return nil, err
 	}
 	rows, err := s.db.Query(`
 		SELECT id, memory_id, slug, title, section_count, char_count, actor_type, actor_name, created_at
 		FROM vault_memory_archives
-		WHERE memory_id = ? OR slug = ?
-		ORDER BY created_at DESC`, memoryID, memoryID)
+		WHERE memory_id = ?
+		ORDER BY created_at DESC`, mid)
 	if err != nil {
 		return nil, err
 	}
@@ -314,15 +332,15 @@ func (s *VaultStore) ListMemoryArchives(memoryID string) ([]VaultMemoryArchive, 
 
 // ListMemoryArchivesFull 列出某条记忆的归档记录（含正文，供 MCP include_archive 读取历史过程细节）
 func (s *VaultStore) ListMemoryArchivesFull(memoryID string) ([]VaultMemoryArchive, error) {
-	memoryID = strings.TrimSpace(memoryID)
-	if memoryID == "" {
-		return nil, vaultErrInvalidArg
+	mid, err := s.resolveArchiveMemoryID(memoryID)
+	if err != nil {
+		return nil, err
 	}
 	rows, err := s.db.Query(`
 		SELECT id, memory_id, slug, title, content, section_count, char_count, actor_type, actor_name, created_at
 		FROM vault_memory_archives
-		WHERE memory_id = ? OR slug = ?
-		ORDER BY created_at DESC`, memoryID, memoryID)
+		WHERE memory_id = ?
+		ORDER BY created_at DESC`, mid)
 	if err != nil {
 		return nil, err
 	}
@@ -340,16 +358,20 @@ func (s *VaultStore) ListMemoryArchivesFull(memoryID string) ([]VaultMemoryArchi
 
 // GetMemoryArchive 读取单条归档全文
 func (s *VaultStore) GetMemoryArchive(memoryID, archiveID string) (*VaultMemoryArchive, error) {
-	memoryID, archiveID = strings.TrimSpace(memoryID), strings.TrimSpace(archiveID)
-	if memoryID == "" || archiveID == "" {
+	mid, err := s.resolveArchiveMemoryID(memoryID)
+	if err != nil {
+		return nil, err
+	}
+	archiveID = strings.TrimSpace(archiveID)
+	if archiveID == "" {
 		return nil, vaultErrInvalidArg
 	}
 	var a VaultMemoryArchive
-	err := s.db.QueryRow(`
+	err = s.db.QueryRow(`
 		SELECT id, memory_id, slug, title, content, section_count, char_count, actor_type, actor_name, created_at
 		FROM vault_memory_archives
-		WHERE (memory_id = ? OR slug = ?) AND id = ?
-		LIMIT 1`, memoryID, memoryID, archiveID).Scan(
+		WHERE memory_id = ? AND id = ?
+		LIMIT 1`, mid, archiveID).Scan(
 		&a.ID, &a.MemoryID, &a.Slug, &a.Title, &a.Content, &a.SectionCount, &a.CharCount, &a.ActorType, &a.ActorName, &a.CreatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {

@@ -310,7 +310,7 @@ func (s *VaultStore) SearchMemoriesFTS(matchExpr, tag string, limit int) ([]Vaul
 			h.Summary = h.Snippet
 		}
 		// bm25 惩罚值转正分（越小越相关），与其他类型的内存打分口径可比
-		h.Score = 60 - int(penalty)
+		h.Score = 60 - int(penalty*10)
 		if pinned != 0 {
 			h.Score += 15
 		}
@@ -418,7 +418,7 @@ func (s *VaultStore) SearchHandoffsFTS(matchExpr string, limit int) ([]VaultSear
 		}
 		h.Type = "handoff"
 		h.Category = status
-		h.Score = 55 - int(penalty)
+		h.Score = 55 - int(penalty*10)
 		if status == "blocked" || status == "in_progress" || status == "ready_for_review" {
 			h.Score += 5
 		}
@@ -533,7 +533,7 @@ func (s *VaultStore) SearchPromptsFTS(matchExpr, tag string, enabledOnly bool, l
 			h.Snippet = ""
 		}
 		h.Type = "prompt"
-		h.Score = 55 - int(penalty)
+		h.Score = 55 - int(penalty*10)
 		hits = append(hits, h)
 	}
 	return hits, rows.Err()

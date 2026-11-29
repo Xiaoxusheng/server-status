@@ -357,7 +357,10 @@ func NewVaultStore(path string) (*VaultStore, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return nil, fmt.Errorf("创建目录失败: %w", err)
 	}
-	db, err := sql.Open("sqlite", path)
+	// PRAGMA 经 DSN _pragma 参数下发：每条新建连接自动生效，
+	// 避免仅 Exec 一次、连接因错误重建后 busy_timeout/foreign_keys 静默丢失
+	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("打开数据库失败: %w", err)
 	}
@@ -1417,7 +1420,8 @@ func (s *VaultStore) UpdateMemory(id string, in VaultMemory) (*VaultMemory, erro
 	return s.UpdateMemoryWithActor(id, in, "web_user", "", "web.update")
 }
 
-// UpdateMemoryWithActor 更新记忆并在覆盖前自动将旧版本写入 vault_memory_revisions（单条保留最近 20 版）
+// UpdateMemoryWithActor 更新记忆并在覆盖前自动将旧版本写入 vault_memory_revisions（单条保留最近 20 版）。
+// 读旧行与写回收口在同一临界区内（TOCTOU 修复：并发锁定/追加不会基于过期快照覆盖）。
 func (s *VaultStore) UpdateMemoryWithActor(id string, in VaultMemory, actorType, actorName, changeNote string) (*VaultMemory, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -1426,10 +1430,18 @@ func (s *VaultStore) UpdateMemoryWithActor(id string, in VaultMemory, actorType,
 	if err := normalizeVaultMemory(&in); err != nil {
 		return nil, err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	existing, err := s.GetMemoryBySlugOrID(id)
 	if err != nil {
 		return nil, err
 	}
+	return s.updateMemoryWithExistingLocked(existing, in, actorType, actorName, changeNote)
+}
+
+// updateMemoryWithExistingLocked 在持有 s.mu 的前提下完成快照留档与更新（调用方必须已 Lock）。
+// 注意：不得在本函数内再次 Lock（GetMemoryBySlugOrID 等纯读不加锁，可直接调用）。
+func (s *VaultStore) updateMemoryWithExistingLocked(existing *VaultMemory, in VaultMemory, actorType, actorName, changeNote string) (*VaultMemory, error) {
 	now := vaultNowUTC()
 	pinned := 0
 	if in.Pinned {
@@ -1444,8 +1456,6 @@ func (s *VaultStore) UpdateMemoryWithActor(id string, in VaultMemory, actorType,
 	}
 	actorName = strings.TrimSpace(actorName)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
@@ -1507,6 +1517,11 @@ func (s *VaultStore) UpdateMemoryWithActor(id string, in VaultMemory, actorType,
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, vaultErrNotFound
+	}
+	// slug 改名时同步子表的冗余 slug 列（flags/archives），避免旧标识悬挂导致归档查询错配
+	if existing.Slug != in.Slug {
+		_, _ = tx.Exec(`UPDATE vault_memory_flags SET slug = ? WHERE memory_id = ?`, in.Slug, existing.ID)
+		_, _ = tx.Exec(`UPDATE vault_memory_archives SET slug = ? WHERE memory_id = ?`, in.Slug, existing.ID)
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -1639,8 +1654,13 @@ func (s *VaultStore) UpsertMemoryByAgent(in VaultMemory, appendMode bool, actorN
 		return nil, "", fmt.Errorf("%w: 检测到私钥内容，禁止写入普通共享记忆，请由管理员录入加密密钥库", vaultErrInvalidArg)
 	}
 
+	// TOCTOU 收口：读旧行、锁定校验、append 拼接与写回收口在同一临界区内完成，
+	// 并发锁定/并发追加不再可能基于过期快照覆盖（丢更新）
+	s.mu.Lock()
 	existing, err := s.GetMemoryBySlugOrID(slug)
 	if errors.Is(err, vaultErrNotFound) {
+		s.mu.Unlock()
+		// 新建走独立临界区：并发同 slug 新建由唯一索引兜底（CreateMemoryWithActor 映射 409）
 		if strings.TrimSpace(in.Title) == "" {
 			in.Title = slug
 		}
@@ -1653,9 +1673,11 @@ func (s *VaultStore) UpsertMemoryByAgent(in VaultMemory, appendMode bool, actorN
 		return created, "create", nil
 	}
 	if err != nil {
+		s.mu.Unlock()
 		return nil, "", err
 	}
 	if existing.Locked {
+		s.mu.Unlock()
 		return nil, "", fmt.Errorf("%w: 记忆 %s 已由管理员锁定，禁止 Agent 直接修改或追加；若发现错误或过时，请调用 flag_memory 吹哨标记并附上实测证据与修改建议", vaultErrLocked, existing.Slug)
 	}
 
@@ -1691,12 +1713,17 @@ func (s *VaultStore) UpsertMemoryByAgent(in VaultMemory, appendMode bool, actorN
 	// 始终保持管理员原有的 pinned / locked 设置，防止 Agent 篡改置顶或锁定状态
 	merged.Pinned = existing.Pinned
 	merged.Locked = existing.Locked
+	if nerr := normalizeVaultMemory(&merged); nerr != nil {
+		s.mu.Unlock()
+		return nil, "", nerr
+	}
 
 	note := "agent." + op
 	if strings.TrimSpace(changeNote) != "" {
 		note += ": " + strings.TrimSpace(changeNote)
 	}
-	updated, uerr := s.UpdateMemoryWithActor(existing.ID, merged, "agent_token", actorName, note)
+	updated, uerr := s.updateMemoryWithExistingLocked(existing, merged, "agent_token", actorName, note)
+	s.mu.Unlock()
 	if uerr != nil {
 		return nil, "", uerr
 	}
@@ -1756,10 +1783,6 @@ func (s *VaultStore) listMemoryFlagsByID(memoryID, status string, limit int) ([]
 
 // CreateMemoryFlag 为指定记忆提交存疑/冲突吹哨标记（同一报告者重复提交相同原因时幂等去重）
 func (s *VaultStore) CreateMemoryFlag(memoryIDOrSlug, reason, evidence, suggestedFix, reporterType, reporterName string) (*VaultMemoryFlag, bool, error) {
-	mem, err := s.GetMemoryBySlugOrID(memoryIDOrSlug)
-	if err != nil {
-		return nil, false, err
-	}
 	reason = strings.TrimSpace(reason)
 	if reason == "" || utf8.RuneCountInString(reason) > vaultMaxFlagReasonLen {
 		return nil, false, fmt.Errorf("%w: 存疑原因 reason 不能为空且不超过 %d 字", vaultErrInvalidArg, vaultMaxFlagReasonLen)
@@ -1782,6 +1805,14 @@ func (s *VaultStore) CreateMemoryFlag(memoryIDOrSlug, reason, evidence, suggeste
 		reporterType = "agent_token"
 	}
 	reporterName = strings.TrimSpace(reporterName)
+
+	// TOCTOU 收口：读取、幂等去重、上限判断与插入在同一临界区内（并发重复提交不再产生重复标记）
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mem, err := s.GetMemoryBySlugOrID(memoryIDOrSlug)
+	if err != nil {
+		return nil, false, err
+	}
 
 	// 幂等去重：同报告者对同记忆已存在相同原因的 open 标记时直接复用
 	existingOpen, err := s.listMemoryFlagsByID(mem.ID, "open", vaultMaxOpenFlagsPerMem+1)
@@ -1812,7 +1843,6 @@ func (s *VaultStore) CreateMemoryFlag(memoryIDOrSlug, reason, evidence, suggeste
 		CreatedAt:    now,
 	}
 
-	s.mu.Lock()
 	_, err = s.db.Exec(`
 		INSERT INTO vault_memory_flags (
 			id, memory_id, slug, status, reason, evidence, suggested_fix,
@@ -1822,7 +1852,6 @@ func (s *VaultStore) CreateMemoryFlag(memoryIDOrSlug, reason, evidence, suggeste
 		flag.Reason, flag.Evidence, flag.SuggestedFix,
 		flag.ReporterType, flag.ReporterName, flag.CreatedAt,
 	)
-	s.mu.Unlock()
 	if err != nil {
 		return nil, false, err
 	}
@@ -1964,12 +1993,12 @@ func normalizeVaultHandoff(in *VaultHandoff) error {
 		return fmt.Errorf("%w: 不支持的接力状态（可选 in_progress/blocked/ready_for_review/done/archived）", vaultErrInvalidArg)
 	}
 	in.Branch = strings.TrimSpace(in.Branch)
-	if len(in.Branch) > 120 {
-		in.Branch = in.Branch[:120]
+	if utf8.RuneCountInString(in.Branch) > 120 {
+		in.Branch = string([]rune(in.Branch)[:120]) // 按 rune 截断，防止劈断多字节字符落库非法 UTF-8
 	}
 	in.SourceAgent = strings.TrimSpace(in.SourceAgent)
-	if len(in.SourceAgent) > 80 {
-		in.SourceAgent = in.SourceAgent[:80]
+	if utf8.RuneCountInString(in.SourceAgent) > 80 {
+		in.SourceAgent = string([]rune(in.SourceAgent)[:80])
 	}
 	in.Summary = strings.TrimSpace(in.Summary)
 	if utf8.RuneCountInString(in.Summary) > vaultMaxSummaryLen {
@@ -2100,19 +2129,23 @@ func (s *VaultStore) GetHandoff(key string) (*VaultHandoff, error) {
 	return h, err
 }
 
-// UpsertHandoff 新增或按 project 更新跨 Agent 任务接力棒
+// UpsertHandoff 新增或按 project 更新跨 Agent 任务接力棒。
+// 读与写收口在同一临界区内（TOCTOU 修复）：并发同 project 新建/更新不再依赖先查后插的过期判断。
 func (s *VaultStore) UpsertHandoff(in VaultHandoff) (*VaultHandoff, string, error) {
 	if err := normalizeVaultHandoff(&in); err != nil {
 		return nil, "", err
 	}
 	now := vaultNowUTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	existing, err := s.GetHandoff(in.Project)
+	if err != nil && !errors.Is(err, vaultErrNotFound) {
+		return nil, "", err
+	}
 	if errors.Is(err, vaultErrNotFound) {
 		in.ID = vaultRandomID("hnd")
 		in.CreatedAt = now
 		in.UpdatedAt = now
-		s.mu.Lock()
-		defer s.mu.Unlock()
 		_, ierr := s.db.Exec(`
 			INSERT INTO vault_handoffs (
 				id, project, title, status, branch, source_agent, summary,
@@ -2127,15 +2160,15 @@ func (s *VaultStore) UpsertHandoff(in VaultHandoff) (*VaultHandoff, string, erro
 			in.Notes, in.CreatedAt, in.UpdatedAt,
 		)
 		if ierr != nil {
+			if vaultIsUniqueErr(ierr) {
+				// 并发同 project 新建：唯一索引冲突映射为友好的 409，而不是裸 SQL 错误
+				return nil, "", fmt.Errorf("%w: 接力棒 %s 已存在（可能被并发创建）", vaultErrConflict, in.Project)
+			}
 			return nil, "", ierr
 		}
 		return &in, "create", nil
 	}
-	if err != nil {
-		return nil, "", err
-	}
 
-	s.mu.Lock()
 	_, uerr := s.db.Exec(`
 		UPDATE vault_handoffs
 		SET title = ?, status = ?, branch = ?, source_agent = ?, summary = ?,
@@ -2149,7 +2182,6 @@ func (s *VaultStore) UpsertHandoff(in VaultHandoff) (*VaultHandoff, string, erro
 		vaultMarshalJSON(in.TouchedFiles, "[]"),
 		in.Notes, now, existing.ID,
 	)
-	s.mu.Unlock()
 	if uerr != nil {
 		return nil, "", uerr
 	}
@@ -3162,6 +3194,10 @@ func (s *VaultStore) UpdateToken(id string, in VaultTokenInput) (*VaultToken, er
 	if err != nil {
 		return nil, err
 	}
+	// 已吊销令牌禁止再编辑：吊销是终态（认证侧有 revoked_at 兜底，此处保证状态机不被搅乱）
+	if existing.RevokedAt != "" {
+		return nil, fmt.Errorf("%w: 令牌已吊销，禁止修改（如需恢复请重新签发）", vaultErrInvalidArg)
+	}
 	name := existing.Name
 	if strings.TrimSpace(in.Name) != "" {
 		if name, err = vaultValidateIdentifier(in.Name, "令牌名称 name"); err != nil {
@@ -3759,21 +3795,28 @@ func (s *VaultStore) ListAccessLogs(actor, action, decision, query string, limit
 	}
 	where := make([]string, 0, 4)
 	args := make([]interface{}, 0, 8)
+	// LIKE 通配符转义：用户输入中的 %/_ 不应被当作模式符（配合 ESCAPE '\'）
+	vaultLikeEscape := func(s string) string {
+		s = strings.ReplaceAll(s, `\`, `\\`)
+		s = strings.ReplaceAll(s, "%", `\%`)
+		s = strings.ReplaceAll(s, "_", `\_`)
+		return s
+	}
 	if a := strings.TrimSpace(actor); a != "" {
-		where = append(where, "actor_name LIKE ?")
-		args = append(args, "%"+a+"%")
+		where = append(where, `actor_name LIKE ? ESCAPE '\'`)
+		args = append(args, "%"+vaultLikeEscape(a)+"%")
 	}
 	if act := strings.TrimSpace(action); act != "" {
-		where = append(where, "action LIKE ?")
-		args = append(args, "%"+act+"%")
+		where = append(where, `action LIKE ? ESCAPE '\'`)
+		args = append(args, "%"+vaultLikeEscape(act)+"%")
 	}
 	if dec := strings.TrimSpace(decision); dec != "" {
 		where = append(where, "decision = ?")
 		args = append(args, dec)
 	}
 	if q := strings.TrimSpace(query); q != "" {
-		like := "%" + q + "%"
-		where = append(where, "(actor_name LIKE ? OR action LIKE ? OR target_name LIKE ? OR client_ip LIKE ? OR reason LIKE ?)")
+		like := "%" + vaultLikeEscape(q) + "%"
+		where = append(where, `(actor_name LIKE ? ESCAPE '\' OR action LIKE ? ESCAPE '\' OR target_name LIKE ? ESCAPE '\' OR client_ip LIKE ? ESCAPE '\' OR reason LIKE ? ESCAPE '\')`)
 		args = append(args, like, like, like, like, like)
 	}
 	sqlStr := `SELECT id, created_at, actor_type, actor_name, client_ip, action, target_type, target_name, decision, reason FROM vault_access_logs`
