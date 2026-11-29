@@ -1,4 +1,4 @@
-# 当前任务：Agent Vault 运营增强二期（v2.13.0 → v2.14.0）
+# 当前任务：Agent Vault 安全审查修复（v2.15.0 P0 + v2.16.0 P1）
 
 > 状态文件（唯一），按 agent-dev-workflow / long-task-execution 维护；中断后从此恢复，禁止重新设计。
 
@@ -41,8 +41,34 @@
 | 5 审计归档表 + RecordAccessLog 事务化裁剪 + 365 天保留 | done（TestVaultAuditArchive 通过；保留子查询补 rowid DESC 决断同秒并列） | commit 3 |
 | 6 OpsDigestSummary + 日报运营摘要 + hasContent 纳入 | done（TestVaultOpsDigestSummary/TestVaultDigestOpsSummaryHasContent 通过） | commit 3 |
 | 7 vault-cli secret-unused/memory-cold/audit-archive-stats | done（TestVaultCLIOpsInspect 通过） | commit 3 |
-| 二期部署验证 | pending | tag v2.14.0 |
+| 二期部署验证 | done（b2e12c3 上线；vault-cli 三命令实跑正常） | tag v2.14.0 已推送 |
+
+## 三期：安全审查修复（2026-11-29 傍晚，用户提交 40 项审查清单，核验 21 CONFIRMED/2 PARTIAL，批准 P0+P1 全量）
+
+| 批次 | 状态 | Tag |
+|---|---|---|
+| P0-① RBAC 子路径绕过（rbacTemplatePages 名单，子路径/尾斜杠 404） | done（TestStaticPageRBACTemplateSubpathBlocked） | commit 1 |
+| P0-② FTS：schema v2（slug 列）+ 触发器 UPDATE OF 限定列 + 多词 AND + tag 下推 json_each + snippet rune 安全化 | done（TestVaultFTSSearch 扩展） | commit 1 |
+| P0-③ 限位器 FIFO 淘汰（防槽位填满清空封禁）+ 告警全局 20 封/小时上限 | done | commit 1 |
+| P0-④ docker_status 流式 2MB 上限 + 先截尾再脱敏 + PEM/裸令牌/JWT/rediss 正则补全 | done | commit 1 |
+| P0-⑤ vaultDecodeJSON 尾随数据校验 + digest send 空 body 显式处理 | done | commit 1 |
+| P0-⑥ 日报 sendMu 互斥 + isScheduled 区分 LastSentDate | done | commit 1 |
+| P0-⑦ 备份：解压 1GB 上限+原子替换、加密失败清明文、remote_dir 防穿越、失败不标当日、下载 no-store | done | commit 1 |
+| P0-⑧ flag_memory Token 级 5 条/分钟频控 + get_memory 不可信输入告示 | done | commit 1 |
+| P0-⑨ Oracle 收敛：认证统一 unauthorized、get_secret deny 统一消息（细节只进审计） | done（测试断言同步更新） | commit 1 |
+| P0-⑩ save_handoff 署名强制 tok.Name + 私钥扫描扩全字段 | done | commit 1 |
+| P0-⑪ vaultMCPPublicURL 去 X-Forwarded-Proto 降级 | done | commit 1 |
+| P0-⑫ CLI：脱敏 8KB 滑窗、gitignore 向上查、dotenv $/反引号转义+键名清洗、CreateTemp、http 仅回环、禁重定向、POST 不按状态码切端点 | done（TestVaultFailoverClientSwitchAndProbeBack 改网络错误语义） | commit 1 |
+| P0-⑬ 审计 WS：ReadLimit/ReadDeadline/Pong 续期、hub 上限 50、CloseAll、广播零订阅跳过序列化 | done | commit 1 |
+| P0-⑭ 优雅关闭：srv.Shutdown → CloseAll → Stop 等待 done(15s) → Close；Server 补 ReadHeaderTimeout/IdleTimeout | done | commit 1 |
+| P0-⑮ 前端审计 WS：auth.ok 守卫 + document.hidden 暂停/恢复 | done | commit 1 |
+| P0 部署验证 | pending | tag v2.15.0 |
+| P1 全量（TOCTOU 收口/MCP 协议/参数校验/SQL 下推/slug 一致性/digest 性能/杂项/测试盲区/P2） | pending | tag v2.16.0 |
 | 收尾同步 | pending | |
+
+### 设计决策记录（三期）
+- 不拆读写连接池：单连接+mu 是 vault_store.go 文件头文档化设计；只采纳 DSN `_pragma`（P1）。
+- 归档两事务维持：快照保底设计（vault_archive.go 注释），不合并事务。
 
 ## Phase 3 部署实录（2026-11-29）
 
