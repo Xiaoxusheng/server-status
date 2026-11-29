@@ -2968,6 +2968,8 @@
                 {
                     title: '操作 / 目标',
                     key: 'action',
+                    // 移动端钉宽：窄列里工具名标签（最长 mcp.ports_and_services）会从中间断行裂开
+                    width: isMobile ? 190 : undefined,
                     render: (_, r) => (
                         <Space size={6} wrap>
                             <span className="code-pill">{r.action}</span>
