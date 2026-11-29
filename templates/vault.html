@@ -363,6 +363,9 @@
             padding: 6px 10px;
             text-align: left;
             vertical-align: top;
+            /* 手机窄屏列宽下限：CJK 的 min-content 仅 1 字宽，不下限会一列一字换行；
+               96px（约 6 个汉字）后表格自然超出 wrap 容器，交由 overflow-x 横向滚动 */
+            min-width: 96px;
         }
 
         .md-table th {
