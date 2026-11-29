@@ -1955,3 +1955,80 @@ func TestVaultMCPGetMemoryIncludeArchive(t *testing.T) {
 		t.Fatalf("archives not returned via MCP: %s", rec2.Body.String())
 	}
 }
+
+// TestVaultFTSSearch FTS5 全文检索：中文子串命中+高亮、短查询回退、触发器同步、pinned 加权
+func TestVaultFTSSearch(t *testing.T) {
+	st, _ := setupVaultTestEnv(t)
+
+	if !st.vaultFTSSearchable() {
+		t.Fatal("FTS5 trigram virtual table should be created by migrate")
+	}
+
+	pinned, err := st.CreateMemory(VaultMemory{
+		Slug: "fts-pinned", Title: "部署规范备忘", Category: "command",
+		Summary: "原子部署与备份", Pinned: true,
+		Content: "灰度发布时先备份 agent_vault 数据库，再执行原子替换二进制与 systemctl restart。",
+	})
+	if err != nil {
+		t.Fatalf("CreateMemory pinned failed: %v", err)
+	}
+	normal, err := st.CreateMemory(VaultMemory{
+		Slug: "fts-normal", Title: "排障记录", Category: "note",
+		Content: "昨晚隧道掉线，重播日志发现是证书续期时重启了转发进程，灰度期间注意先停 watchdog。",
+	})
+	if err != nil {
+		t.Fatalf("CreateMemory normal failed: %v", err)
+	}
+
+	// 1. 中文 ≥3 字子串命中，snippet 带【】高亮
+	hits := st.searchMemoriesHybrid("原子替换", "", 10)
+	if len(hits) != 1 || hits[0].Key != "fts-pinned" {
+		t.Fatalf("expected fts-pinned hit, got %+v", hits)
+	}
+	if !strings.Contains(hits[0].Snippet, "【") {
+		t.Fatalf("snippet should highlight with 【】: %q", hits[0].Snippet)
+	}
+
+	// 2. 两处都含的关键词：pinned 加权后排前
+	hits = st.searchMemoriesHybrid("灰度", "", 10)
+	if len(hits) != 2 || hits[0].Key != "fts-pinned" {
+		t.Fatalf("pinned boost ordering unexpected: %+v", hits)
+	}
+
+	// 3. 短查询（2 字）回退包含匹配
+	hits = st.searchMemoriesHybrid("掉线", "", 10)
+	if len(hits) != 1 || hits[0].Key != "fts-normal" {
+		t.Fatalf("short query fallback unexpected: %+v", hits)
+	}
+
+	// 4. 更新正文后索引同步：旧词不再命中，新词命中
+	if _, err := st.UpdateMemoryWithActor(normal.ID, VaultMemory{
+		Slug: "fts-normal", Title: "排障记录", Category: "note",
+		Content: "昨晚隧道掉线，根因是磁盘打满导致录制中断，已清理并加监控。",
+	}, "web_user", "admin", "web.update"); err != nil {
+		t.Fatalf("update memory failed: %v", err)
+	}
+	hits = st.searchMemoriesHybrid("证书续期", "", 10)
+	if len(hits) != 0 {
+		t.Fatalf("stale keyword must not hit after update: %+v", hits)
+	}
+	hits = st.searchMemoriesHybrid("磁盘打满", "", 10)
+	if len(hits) != 1 || hits[0].Key != "fts-normal" {
+		t.Fatalf("new keyword must hit after update: %+v", hits)
+	}
+
+	// 5. 删除记忆后索引同步
+	if _, err := st.DeleteMemory(pinned.ID); err != nil {
+		t.Fatalf("delete memory failed: %v", err)
+	}
+	hits = st.searchMemoriesHybrid("原子替换", "", 10)
+	if len(hits) != 0 {
+		t.Fatalf("deleted memory must not hit: %+v", hits)
+	}
+
+	// 6. ASCII ≥3 字符查询同样走 FTS
+	hits = st.searchMemoriesHybrid("watchdog", "", 10)
+	if len(hits) > 0 {
+		t.Fatalf("removed keyword must not hit: %+v", hits)
+	}
+}

@@ -311,7 +311,7 @@ type VaultSummary struct {
 
 // VaultSearchHit 跨类型检索命中结果（绝不包含密钥明文）
 type VaultSearchHit struct {
-	Type          string   `json:"type"` // server / memory / secret
+	Type          string   `json:"type"` // server / memory / secret / handoff / prompt
 	ID            string   `json:"id"`
 	Key           string   `json:"key"` // alias / slug / name
 	Title         string   `json:"title"`
@@ -319,6 +319,7 @@ type VaultSearchHit struct {
 	Env           string   `json:"env,omitempty"`
 	Region        string   `json:"region,omitempty"`
 	Summary       string   `json:"summary,omitempty"`
+	Snippet       string   `json:"snippet,omitempty"` // FTS5 高亮片段（【】标记关键词）
 	MaskedPreview string   `json:"masked_preview,omitempty"`
 	AgentReadable *bool    `json:"agent_readable,omitempty"`
 	Tags          []string `json:"tags"`
@@ -614,6 +615,8 @@ func (s *VaultStore) migrate() error {
 		WHERE updated_by = '' AND EXISTS (SELECT 1 FROM vault_memory_revisions r WHERE r.memory_id = vault_memories.id)
 	`)
 	s.seedBuiltinPrompts()
+	// FTS5 全文检索虚表 + 触发器 + 重建（失败仅告警，检索自动回退包含匹配）
+	migrateVaultFTS(s)
 	return nil
 }
 
@@ -3312,43 +3315,7 @@ func (s *VaultStore) Search(tok *VaultToken, query, targetType, tag string, limi
 	}
 
 	if (targetType == "all" || targetType == "memory") && tok.HasScope("memory:read") {
-		memories, err := s.ListMemories("", tag, q, 0)
-		if err != nil {
-			return nil, err
-		}
-		for _, m := range memories {
-			score := 10
-			if m.Pinned {
-				score += 15
-			}
-			if q != "" && strings.ToLower(m.Slug) == q {
-				score += 100
-			} else if q != "" && strings.Contains(strings.ToLower(m.Title), q) {
-				score += 45
-			} else if q != "" && strings.Contains(strings.ToLower(m.Summary), q) {
-				score += 25
-			}
-			summary := m.Summary
-			if summary == "" {
-				runes := []rune(strings.TrimSpace(m.Content))
-				if len(runes) > 120 {
-					summary = string(runes[:120]) + "..."
-				} else {
-					summary = string(runes)
-				}
-			}
-			hits = append(hits, VaultSearchHit{
-				Type:      "memory",
-				ID:        m.ID,
-				Key:       m.Slug,
-				Title:     m.Title,
-				Category:  m.Category,
-				Summary:   summary,
-				Tags:      m.Tags,
-				UpdatedAt: m.UpdatedAt,
-				Score:     score,
-			})
-		}
+		hits = append(hits, s.searchMemoriesHybrid(q, tag, limit)...)
 	}
 
 	if (targetType == "all" || targetType == "handoff") && tok.HasScope("memory:read") {
@@ -3506,43 +3473,8 @@ func (s *VaultStore) SearchAllForWeb(query string, limit int) ([]VaultSearchHit,
 		})
 	}
 
-	memories, err := s.ListMemories("", "", q, 0)
-	if err != nil {
-		return nil, err
-	}
-	for _, m := range memories {
-		score := 10
-		if m.Pinned {
-			score += 15
-		}
-		if q != "" && strings.ToLower(m.Slug) == q {
-			score += 100
-		} else if q != "" && strings.Contains(strings.ToLower(m.Title), q) {
-			score += 45
-		} else if q != "" && strings.Contains(strings.ToLower(m.Summary), q) {
-			score += 25
-		}
-		summary := m.Summary
-		if summary == "" {
-			runes := []rune(strings.TrimSpace(m.Content))
-			if len(runes) > 120 {
-				summary = string(runes[:120]) + "..."
-			} else {
-				summary = string(runes)
-			}
-		}
-		hits = append(hits, VaultSearchHit{
-			Type:      "memory",
-			ID:        m.ID,
-			Key:       m.Slug,
-			Title:     m.Title,
-			Category:  m.Category,
-			Summary:   summary,
-			Tags:      m.Tags,
-			UpdatedAt: m.UpdatedAt,
-			Score:     score,
-		})
-	}
+	// 记忆分支走 FTS5 加权检索（短查询自动回退包含匹配），命中带高亮片段
+	hits = append(hits, s.searchMemoriesHybrid(q, "", limit)...)
 
 	handoffs, err := s.ListHandoffs("", q, 0)
 	if err != nil {
