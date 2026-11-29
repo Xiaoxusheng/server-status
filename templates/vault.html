@@ -1263,6 +1263,7 @@
             const [auditLogs, setAuditLogs] = useState([]);
             const [auditLoading, setAuditLoading] = useState(false);
             const [auditDecision, setAuditDecision] = useState(undefined);
+            const [auditDetail, setAuditDetail] = useState(null);
             const [auditQuery, setAuditQuery] = useState('');
             const [auditLive, setAuditLive] = useState(false);
             const debouncedAuditQuery = useDebouncedValue(auditQuery, 300);
@@ -3744,6 +3745,9 @@
                                                         )}
 
                                                         <Divider orientation="left" style={{ marginTop: 24 }}>访问审计流水（最近 100 条）</Divider>
+                                                        <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginBottom: 8 }}>
+                                                            点击任意一行查看完整详情（含来源 IP 与备注）
+                                                        </div>
                                                         <div className="toolbar">
                                                             <div className="toolbar-filters">
                                                                 <Input
@@ -3782,6 +3786,7 @@
                                                             dataSource={auditLogs}
                                                             columns={auditColumns}
                                                             scroll={{ x: 760 }}
+                                                            onRow={(r) => ({ onClick: () => setAuditDetail(r), style: { cursor: 'pointer' } })}
                                                             pagination={{
                                                                 defaultPageSize: 15,
                                                                 showSizeChanger: true,
@@ -3790,6 +3795,37 @@
                                                             }}
                                                             locale={{ emptyText: <Empty description="暂无审计记录" /> }}
                                                         />
+
+                                                        <Drawer
+                                                            title="审计记录详情"
+                                                            open={!!auditDetail}
+                                                            onClose={() => setAuditDetail(null)}
+                                                            width={isMobile ? '95vw' : 520}
+                                                            destroyOnClose
+                                                        >
+                                                            {auditDetail && (
+                                                                <Descriptions bordered size="small" column={1}>
+                                                                    <Descriptions.Item label="时间">{fmtTime(auditDetail.created_at)}</Descriptions.Item>
+                                                                    <Descriptions.Item label="调用方">{renderActorTag(auditDetail.actor_type, auditDetail.actor_name)}</Descriptions.Item>
+                                                                    <Descriptions.Item label="操作"><span className="code-pill" title={auditDetail.action}>{auditDetail.action}</span></Descriptions.Item>
+                                                                    <Descriptions.Item label="目标"><span className="mono">{auditDetail.target_type}:{auditDetail.target_name}</span></Descriptions.Item>
+                                                                    <Descriptions.Item label="结果">
+                                                                        <Space size={6}>
+                                                                            {auditDetail.decision === 'deny' ? <Tag color="error">拒绝</Tag> : <Tag color="success">放行</Tag>}
+                                                                        </Space>
+                                                                    </Descriptions.Item>
+                                                                    <Descriptions.Item label="来源 IP">
+                                                                        <Space size={6}>
+                                                                            <span className="mono">{auditDetail.client_ip || '-'}</span>
+                                                                            {auditDetail.client_ip && (
+                                                                                <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(auditDetail.client_ip, '来源 IP')}>复制</Button>
+                                                                            )}
+                                                                        </Space>
+                                                                    </Descriptions.Item>
+                                                                    <Descriptions.Item label="备注">{auditDetail.reason || '-'}</Descriptions.Item>
+                                                                </Descriptions>
+                                                            )}
+                                                        </Drawer>
 
                                                         <Divider orientation="left" style={{ marginTop: 24 }}>Agent 知识库备份（整库快照）</Divider>
                                                         <div className="toolbar">
