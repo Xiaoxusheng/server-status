@@ -918,7 +918,7 @@ func execMCPGetMemory(raw json.RawMessage, tok *VaultToken, clientIP string) mcp
 	}
 	var archives []VaultMemoryArchive
 	if args.IncludeArchive {
-		if list, aerr := vaultStore.ListMemoryArchives(m.ID); aerr == nil {
+		if list, aerr := vaultStore.ListMemoryArchivesFull(m.ID); aerr == nil {
 			archives = list
 		}
 	}

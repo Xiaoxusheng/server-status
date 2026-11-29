@@ -312,6 +312,32 @@ func (s *VaultStore) ListMemoryArchives(memoryID string) ([]VaultMemoryArchive, 
 	return out, rows.Err()
 }
 
+// ListMemoryArchivesFull 列出某条记忆的归档记录（含正文，供 MCP include_archive 读取历史过程细节）
+func (s *VaultStore) ListMemoryArchivesFull(memoryID string) ([]VaultMemoryArchive, error) {
+	memoryID = strings.TrimSpace(memoryID)
+	if memoryID == "" {
+		return nil, vaultErrInvalidArg
+	}
+	rows, err := s.db.Query(`
+		SELECT id, memory_id, slug, title, content, section_count, char_count, actor_type, actor_name, created_at
+		FROM vault_memory_archives
+		WHERE memory_id = ? OR slug = ?
+		ORDER BY created_at DESC`, memoryID, memoryID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]VaultMemoryArchive, 0, 8)
+	for rows.Next() {
+		var a VaultMemoryArchive
+		if err := rows.Scan(&a.ID, &a.MemoryID, &a.Slug, &a.Title, &a.Content, &a.SectionCount, &a.CharCount, &a.ActorType, &a.ActorName, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
 // GetMemoryArchive 读取单条归档全文
 func (s *VaultStore) GetMemoryArchive(memoryID, archiveID string) (*VaultMemoryArchive, error) {
 	memoryID, archiveID = strings.TrimSpace(memoryID), strings.TrimSpace(archiveID)

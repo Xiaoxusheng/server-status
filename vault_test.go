@@ -1907,3 +1907,51 @@ func TestVaultMemoryArchive(t *testing.T) {
 		t.Fatalf("admin archives list expected 200 with fields, got %d %s", listRec.Code, listRec.Body.String())
 	}
 }
+
+// TestVaultMCPGetMemoryIncludeArchive get_memory include_archive=true 经 MCP 协议附带归档数组
+func TestVaultMCPGetMemoryIncludeArchive(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	mem, err := st.CreateMemory(VaultMemory{
+		Slug:     "mcp-arch",
+		Title:    "MCP 归档样例",
+		Category: "note",
+		Content:  "## 2020-01-01 旧段\n- 内容X",
+	})
+	if err != nil {
+		t.Fatalf("CreateMemory failed: %v", err)
+	}
+	_, token, err := st.CreateToken(VaultTokenInput{
+		Name:   "arch-agent",
+		Scopes: []string{"memory:read"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken failed: %v", err)
+	}
+
+	preview, err := st.PreviewMemoryArchive(mem.ID, 90)
+	if err != nil || len(preview.Sections) != 1 {
+		t.Fatalf("preview unexpected: %+v err=%v", preview, err)
+	}
+	if _, err := st.ArchiveMemorySections(mem.ID, 90, []int{0}, preview.ContentHash, "web_user", "admin"); err != nil {
+		t.Fatalf("archive failed: %v", err)
+	}
+
+	// 默认（include_archive 缺省 false）：不返回 archives
+	rec := mcpCall(t, mux, token, "", `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"get_memory","arguments":{"slug":"mcp-arch"}}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("default get_memory failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "archives") {
+		t.Fatalf("default get_memory should omit archives: %s", rec.Body.String())
+	}
+
+	// include_archive=true：archives 数组携带归档原文
+	rec2 := mcpCall(t, mux, token, "", `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_memory","arguments":{"slug":"mcp-arch","include_archive":true}}}`)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("include_archive call failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+	if !strings.Contains(rec2.Body.String(), "archives") || !strings.Contains(rec2.Body.String(), "内容X") {
+		t.Fatalf("archives not returned via MCP: %s", rec2.Body.String())
+	}
+}
