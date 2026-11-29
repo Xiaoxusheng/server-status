@@ -170,21 +170,33 @@ type VaultMemoryRevision struct {
 }
 
 // VaultHandoff 跨 Agent 项目任务接力棒（按 project 唯一记录当前进度与待办）
+// VaultHandoffTimelineEntry 接力棒历史进展简史条目（防止覆盖写冲掉前几轮关键决策）
+type VaultHandoffTimelineEntry struct {
+	At      string `json:"at"`
+	Status  string `json:"status"`
+	Agent   string `json:"agent,omitempty"`
+	Branch  string `json:"branch,omitempty"`
+	Summary string `json:"summary"`
+}
+
+const vaultMaxHandoffTimeline = 5
+
 type VaultHandoff struct {
-	ID           string   `json:"id"`
-	Project      string   `json:"project"`
-	Title        string   `json:"title"`
-	Status       string   `json:"status"` // in_progress / blocked / ready_for_review / done / archived
-	Branch       string   `json:"branch,omitempty"`
-	SourceAgent  string   `json:"source_agent,omitempty"`
-	Summary      string   `json:"summary,omitempty"`
-	Done         []string `json:"done"`
-	NextSteps    []string `json:"next_steps"`
-	Blockers     []string `json:"blockers"`
-	TouchedFiles []string `json:"touched_files"`
-	Notes        string   `json:"notes,omitempty"`
-	CreatedAt    string   `json:"created_at"`
-	UpdatedAt    string   `json:"updated_at"`
+	ID             string                      `json:"id"`
+	Project        string                      `json:"project"`
+	Title          string                      `json:"title"`
+	Status         string                      `json:"status"` // in_progress / blocked / ready_for_review / done / archived
+	Branch         string                      `json:"branch,omitempty"`
+	SourceAgent    string                      `json:"source_agent,omitempty"`
+	Summary        string                      `json:"summary,omitempty"`
+	Done           []string                    `json:"done"`
+	NextSteps      []string                    `json:"next_steps"`
+	Blockers       []string                    `json:"blockers"`
+	TouchedFiles   []string                    `json:"touched_files"`
+	Notes          string                      `json:"notes,omitempty"`
+	RecentTimeline []VaultHandoffTimelineEntry `json:"recent_timeline,omitempty"`
+	CreatedAt      string                      `json:"created_at"`
+	UpdatedAt      string                      `json:"updated_at"`
 }
 
 // VaultPromptArg MCP Prompt 模板参数定义
@@ -632,6 +644,9 @@ func (s *VaultStore) migrate() error {
 		}
 	}
 	if err := s.ensureColumn("vault_secrets", "rotate_after_days", `ALTER TABLE vault_secrets ADD COLUMN rotate_after_days INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("vault_handoffs", "timeline_json", `ALTER TABLE vault_handoffs ADD COLUMN timeline_json TEXT NOT NULL DEFAULT '[]'`); err != nil {
 		return err
 	}
 	// 记录热度统计观察期起点（幂等：已有值不覆盖），cold_memory 体检以此判定观察期是否足够
@@ -2080,11 +2095,11 @@ func normalizeVaultHandoff(in *VaultHandoff) error {
 
 func scanVaultHandoff(scan func(dest ...interface{}) error) (*VaultHandoff, error) {
 	var h VaultHandoff
-	var doneJSON, nextJSON, blockJSON, filesJSON string
+	var doneJSON, nextJSON, blockJSON, filesJSON, timelineJSON string
 	if err := scan(
 		&h.ID, &h.Project, &h.Title, &h.Status, &h.Branch, &h.SourceAgent,
 		&h.Summary, &doneJSON, &nextJSON, &blockJSON, &filesJSON,
-		&h.Notes, &h.CreatedAt, &h.UpdatedAt,
+		&h.Notes, &timelineJSON, &h.CreatedAt, &h.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -2092,6 +2107,9 @@ func scanVaultHandoff(scan func(dest ...interface{}) error) (*VaultHandoff, erro
 	h.NextSteps = vaultUnmarshalStringSlice(nextJSON)
 	h.Blockers = vaultUnmarshalStringSlice(blockJSON)
 	h.TouchedFiles = vaultUnmarshalStringSlice(filesJSON)
+	if strings.TrimSpace(timelineJSON) != "" && timelineJSON != "[]" {
+		_ = json.Unmarshal([]byte(timelineJSON), &h.RecentTimeline)
+	}
 	return &h, nil
 }
 
@@ -2100,7 +2118,7 @@ func (s *VaultStore) ListHandoffs(status, query string, limit int) ([]VaultHando
 	rows, err := s.db.Query(`
 		SELECT id, project, title, status, branch, source_agent, summary,
 		       done_json, next_steps_json, blockers_json, touched_files_json,
-		       notes, created_at, updated_at
+		       notes, timeline_json, created_at, updated_at
 		FROM vault_handoffs
 		ORDER BY
 			CASE status
@@ -2170,7 +2188,7 @@ func (s *VaultStore) GetHandoff(key string) (*VaultHandoff, error) {
 	row := s.db.QueryRow(`
 		SELECT id, project, title, status, branch, source_agent, summary,
 		       done_json, next_steps_json, blockers_json, touched_files_json,
-		       notes, created_at, updated_at
+		       notes, timeline_json, created_at, updated_at
 		FROM vault_handoffs
 		WHERE project = ? OR id = ?
 		LIMIT 1`, key, key)
@@ -2221,18 +2239,42 @@ func (s *VaultStore) UpsertHandoff(in VaultHandoff) (*VaultHandoff, string, erro
 		return &in, "create", nil
 	}
 
+	timeline := append([]VaultHandoffTimelineEntry(nil), existing.RecentTimeline...)
+	changed := existing.Status != in.Status || existing.Summary != in.Summary || existing.Notes != in.Notes ||
+		vaultMarshalJSON(existing.Done, "[]") != vaultMarshalJSON(in.Done, "[]")
+	if changed {
+		prevSum := strings.TrimSpace(existing.Summary)
+		if prevSum == "" {
+			prevSum = strings.TrimSpace(existing.Title)
+		}
+		if utf8.RuneCountInString(prevSum) > 160 {
+			prevSum = string([]rune(prevSum)[:160]) + "…"
+		}
+		entry := VaultHandoffTimelineEntry{
+			At:      existing.UpdatedAt,
+			Status:  existing.Status,
+			Agent:   existing.SourceAgent,
+			Branch:  existing.Branch,
+			Summary: prevSum,
+		}
+		timeline = append([]VaultHandoffTimelineEntry{entry}, timeline...)
+		if len(timeline) > vaultMaxHandoffTimeline {
+			timeline = timeline[:vaultMaxHandoffTimeline]
+		}
+	}
+
 	_, uerr := s.db.Exec(`
 		UPDATE vault_handoffs
 		SET title = ?, status = ?, branch = ?, source_agent = ?, summary = ?,
 		    done_json = ?, next_steps_json = ?, blockers_json = ?, touched_files_json = ?,
-		    notes = ?, updated_at = ?
+		    notes = ?, timeline_json = ?, updated_at = ?
 		WHERE id = ?`,
 		in.Title, in.Status, in.Branch, in.SourceAgent, in.Summary,
 		vaultMarshalJSON(in.Done, "[]"),
 		vaultMarshalJSON(in.NextSteps, "[]"),
 		vaultMarshalJSON(in.Blockers, "[]"),
 		vaultMarshalJSON(in.TouchedFiles, "[]"),
-		in.Notes, now, existing.ID,
+		in.Notes, vaultMarshalJSON(timeline, "[]"), now, existing.ID,
 	)
 	if uerr != nil {
 		return nil, "", uerr

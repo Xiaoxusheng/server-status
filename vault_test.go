@@ -2721,3 +2721,73 @@ func TestVaultMCPGetMemoryBatchAndDefaultLimit(t *testing.T) {
 		t.Fatalf("expected >5 slugs error, got: %s", tooManyRec.Body.String())
 	}
 }
+
+// TestVaultSessionBootstrapAndHandoffTimeline 验证：
+// 1. UpsertHandoff 连续更新自动记录 recent_timeline（最新在前、上限 5 条）
+// 2. session_bootstrap(project, scene) 一次返回已完成接力棒+时间线、匹配场景的子规范（不拉无关子规范）与项目相关记忆
+func TestVaultSessionBootstrapAndHandoffTimeline(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	for _, m := range []VaultMemory{
+		{Slug: "dev-standard-index", Title: "全局开发规范总纲", Category: "preference", Pinned: true, Locked: true, Content: "# 总纲\n硬红线内容"},
+		{Slug: "dev-standard-backend-go", Title: "Go 后端开发规范", Category: "project", Tags: []string{"backend", "go"}, Pinned: true, Content: "# Go 规范\n参数化 SQL 与并发安全"},
+		{Slug: "dev-standard-frontend", Title: "前端开发规范", Category: "project", Tags: []string{"frontend", "ui"}, Pinned: true, Content: "# 前端规范\n暗色适配"},
+		{Slug: "server-status-notes", Title: "server-status 架构笔记", Category: "project", Summary: "server-status 部署与端口说明", Content: "server-status 单二进制部署在 9000 端口"},
+	} {
+		if _, err := st.CreateMemory(m); err != nil {
+			t.Fatalf("CreateMemory %s failed: %v", m.Slug, err)
+		}
+	}
+
+	for i := 1; i <= 7; i++ {
+		status := "in_progress"
+		if i == 7 {
+			status = "done"
+		}
+		_, _, err := st.UpsertHandoff(VaultHandoff{
+			Project:     "server-status",
+			Title:       "Vault 迭代",
+			Status:      status,
+			SourceAgent: "workbuddy-win",
+			Summary:     fmt.Sprintf("阶段 %d 完成", i),
+		})
+		if err != nil {
+			t.Fatalf("UpsertHandoff %d failed: %v", i, err)
+		}
+	}
+	h, err := st.GetHandoff("server-status")
+	if err != nil {
+		t.Fatalf("GetHandoff failed: %v", err)
+	}
+	if len(h.RecentTimeline) != vaultMaxHandoffTimeline {
+		t.Fatalf("expected %d timeline entries, got %d (%+v)", vaultMaxHandoffTimeline, len(h.RecentTimeline), h.RecentTimeline)
+	}
+	if h.RecentTimeline[0].Summary != "阶段 6 完成" {
+		t.Fatalf("expected newest timeline entry '阶段 6 完成', got %q", h.RecentTimeline[0].Summary)
+	}
+
+	_, plainTok, err := st.CreateToken(VaultTokenInput{
+		Name:   "bootstrap-agent",
+		Scopes: []string{"memory:read"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken failed: %v", err)
+	}
+
+	rec := mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_bootstrap","arguments":{"project":"server-status","scene":"backend_go"}}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("session_bootstrap failed: %d %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"阶段 7 完成", "阶段 6 完成", "dev-standard-index", "dev-standard-backend-go", "参数化 SQL 与并发安全", "server-status-notes"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("session_bootstrap missing %q in response: %s", want, body)
+		}
+	}
+	if strings.Contains(body, "暗色适配") {
+		t.Fatalf("backend_go bootstrap should not include frontend full content: %s", body)
+	}
+	if !strings.Contains(body, "dev-standard-frontend") {
+		t.Fatalf("dev-standard-frontend should appear in other_pinned: %s", body)
+	}
+}

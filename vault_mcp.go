@@ -549,7 +549,7 @@ func handleMCPInitialize(req *mcpRequest, tok *VaultToken, clientIP string) *mcp
 
 	instructions := "这是用户的家庭服务器共享知识与密钥库（home-vault）。请优先使用 vault_search / list_servers / list_memories / list_secrets 检索元数据；仅在确实需要某条密钥值时再按名称调用 get_secret，且切勿将明文密钥写入代码仓库、提交记录或公开日志。"
 	if tok.HasScope("memory:read") {
-		instructions += "涉及项目开发或运维任务前，建议优先用 get_memory(slugs=[...]) 一次性拉取置顶总纲及对应场景子规范（最多 5 条）。共享记忆仅作上下文线索而非绝对真理，凡涉及源码、路径、端口、配置或线上实态，一律以代码/实机为准；若发现记忆有误、过时或遇到已锁定核心条目，必须指出冲突并调用 flag_memory 吹哨标记附实测证据。跨 Agent 切换开发同一项目时，优先调用 list_handoffs / get_handoff 读取任务接力棒；执行代码审查、走查、发版或记忆质检时，可通过 MCP Prompts（prompts/list & prompts/get 或 list_prompts & get_prompt）复用团队模板，或调用 audit_memories 执行静态体检。"
+		instructions += "涉及项目开发或运维任务前，建议优先用 get_memory(slugs=[...]) 一次性拉取置顶总纲及对应场景子规范（最多 5 条）。共享记忆仅作上下文线索而非绝对真理，凡涉及源码、路径、端口、配置或线上实态，一律以代码/实机为准；若发现记忆有误、过时或遇到已锁定核心条目，必须指出冲突并调用 flag_memory 吹哨标记附实测证据。新会话开工或长对话上下文压缩后，优先调用一次 session_bootstrap(project, scene) 一次性拉取项目接力棒（含刚完成记录及历史时间线）、置顶总纲与对应场景子规范；执行代码审查、走查、发版或记忆质检时，可通过 MCP Prompts（prompts/list & prompts/get 或 list_prompts & get_prompt）复用团队模板，或调用 audit_memories 执行静态体检。"
 	}
 	if tok.HasScope("memory:write") {
 		instructions += "当前令牌已授权 memory:write：沉淀跨项目已实测结论或用户要求记住信息时可调用 upsert_memory 写回共享记忆（更新已有条目优先传 append: true 并在 reason 写明验证依据，已锁定条目不可覆写请改用 flag_memory，严禁写入密码、Token 或私钥）；阶段暂停或准备交接给其他 Agent 时可调用 save_handoff 更新项目接力棒。"
@@ -632,6 +632,18 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 
 	if tok.HasScope("memory:read") {
 		tools = append(tools,
+			mcpToolDef{
+				Name:        "session_bootstrap",
+				Description: "一键开工上下文打包工具（新会话启动或长对话压缩后优先调用）：单次返回项目最新接力棒（含刚标 done 的记录与最近 5 次更新简史）、置顶总纲与按场景匹配的子规范，以及该项目相关记忆摘要，省去多轮检索并防止前后失忆。",
+				InputSchema: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"project":                map[string]interface{}{"type": "string", "description": "当前项目标识/目录名（如 server-status），用于拉取项目接力棒与相关记忆"},
+						"scene":                  map[string]interface{}{"type": "string", "enum": []string{"", "backend_go", "frontend", "testing", "ops", "fullstack"}, "description": "当前任务场景，用于自动匹配对应的置顶子规范一并返回"},
+						"include_full_standards": map[string]interface{}{"type": "boolean", "description": "为 true（默认）时返回匹配总纲与子规范全文（最多 3 条）；为 false 时仅返回标题大纲 sections 节省上下文"},
+					},
+				},
+			},
 			mcpToolDef{
 				Name:        "list_memories",
 				Description: "列出跨 Agent 共享记忆条目摘要（含锁定状态、最后修改来源与未解决存疑数，不含长正文，节省上下文）。",
@@ -846,6 +858,8 @@ func handleMCPToolCall(ctx context.Context, req *mcpRequest, tok *VaultToken, cl
 
 	var result mcpToolResult
 	switch params.Name {
+	case "session_bootstrap":
+		result = execMCPSessionBootstrap(ctx, params.Arguments, tok, clientIP)
 	case "vault_search":
 		result = execMCPVaultSearch(ctx, params.Arguments, tok, clientIP)
 	case "list_servers":
@@ -896,6 +910,196 @@ func handleMCPToolCall(ctx context.Context, req *mcpRequest, tok *VaultToken, cl
 		ID:      req.ID,
 		Result:  result,
 	}
+}
+
+// vaultBootstrapSceneKeywords 按任务场景映射到对应的置顶子规范匹配关键字（匹配 slug / tags / aliases / title）
+var vaultBootstrapSceneKeywords = map[string][]string{
+	"backend_go": {"backend", "go", "api", "database"},
+	"frontend":   {"frontend", "ui", "ux", "react", "css"},
+	"testing":    {"testing", "test", "qa", "verification"},
+	"ops":        {"ops", "ssh", "docker", "deploy", "network", "server"},
+	"fullstack":  {"backend", "go", "frontend", "ui"},
+}
+
+func vaultMemoryMatchesScene(m VaultMemory, keywords []string) bool {
+	if len(keywords) == 0 {
+		return false
+	}
+	hay := strings.ToLower(m.Slug + " " + m.Title + " " + strings.Join(m.Tags, " ") + " " + strings.Join(m.Aliases, " "))
+	for _, kw := range keywords {
+		if strings.Contains(hay, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func execMCPSessionBootstrap(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("memory:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.session_bootstrap", "memory", "", "deny", "missing_scope_memory_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
+	}
+	var args struct {
+		Project              string `json:"project"`
+		Scene                string `json:"scene"`
+		IncludeFullStandards *bool  `json:"include_full_standards"`
+	}
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
+	project := strings.TrimSpace(args.Project)
+	scene := strings.ToLower(strings.TrimSpace(args.Scene))
+	includeFull := true
+	if args.IncludeFullStandards != nil {
+		includeFull = *args.IncludeFullStandards
+	}
+
+	resp := map[string]interface{}{
+		"project": project,
+		"scene":   scene,
+	}
+
+	// 1. 项目最新接力棒（不限状态：即使刚标 done/archived 也能看到收尾内容与最近 5 次时间线）
+	if project != "" {
+		if h, herr := vaultStore.GetHandoff(project); herr == nil && h != nil {
+			resp["handoff"] = h
+		}
+	} else if active, herr := vaultStore.ListHandoffs("active", "", 3); herr == nil && len(active) > 0 {
+		resp["active_handoffs"] = active
+	}
+
+	// 2. 置顶总纲 + 按场景匹配的置顶子规范（正文最多打包 3 条，其余置顶作为轻量索引返回）
+	type bootstrapStandard struct {
+		Slug       string                 `json:"slug"`
+		Title      string                 `json:"title"`
+		Category   string                 `json:"category"`
+		Locked     bool                   `json:"locked"`
+		Summary    string                 `json:"summary,omitempty"`
+		Content    string                 `json:"content,omitempty"`
+		Sections   []VaultMarkdownSection `json:"sections,omitempty"`
+		TTLExpired bool                   `json:"ttl_expired,omitempty"`
+		UpdatedAt  string                 `json:"updated_at"`
+	}
+	type pinnedBrief struct {
+		Slug    string `json:"slug"`
+		Title   string `json:"title"`
+		Summary string `json:"summary,omitempty"`
+	}
+
+	allMems, _ := vaultStore.ListMemoriesFiltered("", "", "", false, false, "", 100)
+	var pinned []VaultMemory
+	for _, m := range allMems {
+		if m.Pinned {
+			pinned = append(pinned, m)
+		}
+	}
+
+	selected := make([]VaultMemory, 0, 3)
+	selectedSlugs := make(map[string]bool, 4)
+	addSelected := func(m VaultMemory) {
+		if len(selected) >= 3 || selectedSlugs[m.Slug] {
+			return
+		}
+		selectedSlugs[m.Slug] = true
+		selected = append(selected, m)
+	}
+
+	// 优先纳入总纲/索引记忆（slug 含 index，或第一条 locked 的置顶记忆）
+	for _, m := range pinned {
+		sl := strings.ToLower(m.Slug)
+		if strings.Contains(sl, "index") && !strings.Contains(sl, "projects-master") {
+			addSelected(m)
+			break
+		}
+	}
+	if len(selected) == 0 {
+		for _, m := range pinned {
+			if m.Locked {
+				addSelected(m)
+				break
+			}
+		}
+	}
+	// 按场景匹配对应置顶子规范
+	if kws := vaultBootstrapSceneKeywords[scene]; len(kws) > 0 {
+		for _, m := range pinned {
+			if vaultMemoryMatchesScene(m, kws) {
+				addSelected(m)
+			}
+		}
+	}
+
+	standards := make([]bootstrapStandard, 0, len(selected))
+	for _, m := range selected {
+		item := bootstrapStandard{
+			Slug:      m.Slug,
+			Title:     m.Title,
+			Category:  m.Category,
+			Locked:    m.Locked,
+			Summary:   m.Summary,
+			UpdatedAt: m.UpdatedAt,
+		}
+		if m.TTLDays > 0 {
+			ref := strings.TrimSpace(m.VerifiedAt)
+			if ref == "" {
+				ref = m.UpdatedAt
+			}
+			if ts, perr := time.Parse(time.RFC3339, ref); perr == nil {
+				if int(time.Since(ts).Hours()/24) >= m.TTLDays {
+					item.TTLExpired = true
+				}
+			}
+		}
+		if includeFull {
+			item.Content = m.Content
+			vaultStore.RecordMemoryRead(m.ID)
+		} else {
+			item.Sections = parseVaultMarkdownSections(m.Content)
+		}
+		standards = append(standards, item)
+	}
+	otherPinned := make([]pinnedBrief, 0)
+	for _, m := range pinned {
+		if selectedSlugs[m.Slug] {
+			continue
+		}
+		otherPinned = append(otherPinned, pinnedBrief{
+			Slug:    m.Slug,
+			Title:   m.Title,
+			Summary: m.Summary,
+		})
+	}
+	resp["standards"] = standards
+	if len(otherPinned) > 0 {
+		resp["other_pinned"] = otherPinned
+	}
+
+	// 3. 与当前项目相关的最近记忆摘要（去重已返回的标准条目）
+	if project != "" {
+		if hits, serr := vaultStore.Search(tok, project, "memory", "", 8); serr == nil && len(hits) > 0 {
+			projHits := make([]VaultSearchHit, 0, 5)
+			for _, h := range hits {
+				if selectedSlugs[h.Key] {
+					continue
+				}
+				projHits = append(projHits, h)
+				if len(projHits) >= 5 {
+					break
+				}
+			}
+			if len(projHits) > 0 {
+				resp["project_memories"] = projHits
+			}
+		}
+	}
+
+	resp["tip"] = "阶段完成、准备切 Agent 或上下文即将压缩前，请调用 save_handoff 更新项目接力棒（系统会自动保留最近 5 次更新简史）。"
+	target := project
+	if target == "" {
+		target = "*"
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.session_bootstrap", "memory", target, "allow", fmt.Sprintf("scene=%s stds=%d", scene, len(standards)), false)
+	return mcpToolJSON(resp, false)
 }
 
 func execMCPVaultSearch(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
