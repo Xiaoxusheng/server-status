@@ -523,6 +523,52 @@
             const [auth, setAuth] = useState({ loading: true, ok: false, user: null });
             const [isDark, setIsDark] = useState(() => localStorage.getItem('theme') === 'dark');
             const [tab, setTab] = useState(readTabFromHash);
+            const [viewMode, setViewMode] = useState(() => {
+                try { return localStorage.getItem('vault_view_mode') === 'cockpit' ? 'cockpit' : 'manage'; }
+                catch (e) { return 'manage'; }
+            });
+            const [cockpitInsights, setCockpitInsights] = useState(null);
+            const [cockpitFeedFilter, setCockpitFeedFilter] = useState('all');
+            const [liveFlowPulse, setLiveFlowPulse] = useState(null);
+            const [cockpitEventModal, setCockpitEventModal] = useState(null);
+            const cockpitRefreshTimerRef = useRef(null);
+            const pulseClearTimerRef = useRef(null);
+
+            const switchViewMode = useCallback((mode) => {
+                const next = mode === 'cockpit' ? 'cockpit' : 'manage';
+                setViewMode(next);
+                try { localStorage.setItem('vault_view_mode', next); } catch (e) {}
+            }, []);
+
+            const mapAuditTargetPool = (entry) => {
+                if (!entry) return '';
+                const tt = (entry.target_type || '').toLowerCase();
+                const act = (entry.action || '').toLowerCase();
+                if (tt === 'memory' || act.includes('memory') || act.includes('bootstrap')) return 'memory';
+                if (tt === 'handoff' || act.includes('handoff')) return 'handoff';
+                if (tt === 'secret' || act.includes('secret')) return 'secret';
+                if (tt === 'server' || tt === 'prompt' || act.includes('server') || act.includes('prompt')) return 'asset_prompt';
+                if (tt === 'ops' || tt === 'backup' || act.includes('backup') || act.includes('digest') || act.includes('docker') || act.includes('alert')) return 'ops_backup';
+                return 'memory';
+            };
+
+            const triggerFlowPulse = useCallback((entry) => {
+                if (!entry) return;
+                setLiveFlowPulse({
+                    id: entry.id || String(Date.now()),
+                    actorType: entry.actor_type || '',
+                    actorName: entry.actor_name || 'unknown',
+                    action: entry.action || '',
+                    targetType: entry.target_type || '',
+                    targetName: entry.target_name || '',
+                    pool: mapAuditTargetPool(entry),
+                    decision: entry.decision === 'deny' ? 'deny' : 'allow',
+                    reason: entry.reason || '',
+                    at: entry.created_at || ''
+                });
+                if (pulseClearTimerRef.current) clearTimeout(pulseClearTimerRef.current);
+                pulseClearTimerRef.current = setTimeout(() => setLiveFlowPulse(null), 4000);
+            }, []);
             const isMobile = useIsMobile();
 
             // 概览
@@ -872,7 +918,7 @@
             // 审计流水实时推送：只在「Agent 令牌与审计」页且已登录时订阅，切走/页面隐藏即断开，断线 3s 重连。
             // 兜底仍保留「刷新流水」按钮（后端重启或多标签页并发时不会丢历史）。
             useEffect(() => {
-                if (tab !== 'tokens' || !auth.ok || !canView) return;
+                if ((viewMode !== 'cockpit' && tab !== 'tokens') || !auth.ok || !canView) return;
                 let ws = null;
                 let retryTimer = null;
                 let disposed = false;
@@ -902,7 +948,18 @@
                     ws.onmessage = ev => {
                         let entry = null;
                         try { entry = JSON.parse(ev.data); } catch (e) { return; }
-                        if (!entry || !entry.id || !matchFilter(entry)) return;
+                        if (!entry || !entry.id) return;
+                        if (viewMode === 'cockpit') {
+                            triggerFlowPulse(entry);
+                            if (!cockpitRefreshTimerRef.current) {
+                                cockpitRefreshTimerRef.current = setTimeout(() => {
+                                    cockpitRefreshTimerRef.current = null;
+                                    loadSummary();
+                                    api('/api/vault/insights?days=30').then(d => { if (d) setCockpitInsights(d); }).catch(() => {});
+                                }, 4000);
+                            }
+                        }
+                        if (!matchFilter(entry) && viewMode !== 'cockpit') return;
                         setAuditLogs(prev => {
                             if (prev.some(x => x.id === entry.id)) return prev;
                             return [entry, ...prev].slice(0, 100);
@@ -927,7 +984,7 @@
                     if (retryTimer) clearTimeout(retryTimer);
                     if (ws) { try { ws.close(); } catch (e) { } }
                 };
-            }, [tab, auth.ok, canView]);
+            }, [tab, viewMode, auth.ok, canView, triggerFlowPulse, loadSummary]);
 
             const loadBackup = useCallback(async () => {
                 const seq = listSeqRef.current.backup = (listSeqRef.current.backup || 0) + 1;
@@ -1513,15 +1570,21 @@
 
             useEffect(() => {
                 if (!auth.ok || !canView) return;
-                if (tab !== 'handoffs' && tab !== 'tokens') return;
+                if (viewMode !== 'cockpit' && tab !== 'handoffs' && tab !== 'tokens') return;
                 let cancelled = false;
                 api('/api/vault/insights?days=30').then(d => {
-                    if (!cancelled && d && Array.isArray(d.agent_activity)) {
-                        setAgentActivityBar(d.agent_activity);
+                    if (!cancelled && d) {
+                        setCockpitInsights(d);
+                        if (Array.isArray(d.agent_activity)) setAgentActivityBar(d.agent_activity);
                     }
                 }).catch(() => {});
+                if (viewMode === 'cockpit') {
+                    api('/api/vault/audit?limit=40').then(logs => {
+                        if (!cancelled && Array.isArray(logs)) setAuditLogs(logs);
+                    }).catch(() => {});
+                }
                 return () => { cancelled = true; };
-            }, [tab, auth.ok, canView]);
+            }, [tab, viewMode, auth.ok, canView]);
 
             const openBootstrapDrawer = (projectInit, sceneInit) => {
                 const proj = projectInit !== undefined ? projectInit : (bootstrapDrawer.project || (handoffs[0] && handoffs[0].project) || '');
@@ -2598,7 +2661,18 @@
                             <span className="tb-page">Agent 知识密钥库</span>
                             <span className="tb-sub">跨 Agent 共享服务器资产 · 记忆 · 分级加密密钥</span>
                         </div>
-                        <Space size={6}>
+                        <Space size={6} wrap>
+                            {canView && (
+                                <Segmented
+                                    size="small"
+                                    value={viewMode}
+                                    options={[
+                                        { value: 'cockpit', label: '主驾驶舱' },
+                                        { value: 'manage', label: '管理视图' }
+                                    ]}
+                                    onChange={switchViewMode}
+                                />
+                            )}
                             <Button icon={<UIIcon name="SearchOutlined" />} onClick={() => setGlobalSearchOpen(true)} title="全局检索 (Ctrl+K)">
                                 <span className="tb-text">全局搜索</span>
                                 <span className="kbd-hint">Ctrl K</span>
@@ -2639,6 +2713,425 @@
                                     />
                                 )}
 
+                                {viewMode === 'cockpit' ? (() => {
+                                    const ins = cockpitInsights || {};
+                                    const agents = Array.isArray(ins.agent_activity) ? ins.agent_activity : agentActivityBar;
+                                    const zeros = Array.isArray(ins.zero_hit_queries) ? ins.zero_hit_queries : [];
+                                    const tops = Array.isArray(ins.top_read_memories) ? ins.top_read_memories : [];
+                                    const hitRateNum = ins.search_total > 0 ? Math.min(100, Math.max(0, Number(ins.search_hit_rate) || 0)) : 0;
+                                    const hitRateStr = ins.search_total > 0 ? hitRateNum.toFixed(1) + '%' : '-';
+                                    const pulse = liveFlowPulse;
+                                    const isDeny = pulse && pulse.decision === 'deny';
+                                    const pulseStateCls = pulse ? (isDeny ? 'is-deny' : 'is-allow') : '';
+                                    const pathActiveCls = pulse ? (isDeny ? 'ck-path-active-deny' : 'ck-path-active-allow') : '';
+                                    const particleColor = isDeny ? '#ef4444' : '#22c55e';
+
+                                    const jumpManage = (targetTab, extraFn) => {
+                                        switchViewMode('manage');
+                                        switchTab(targetTab);
+                                        if (extraFn) extraFn();
+                                    };
+
+                                    // 左栏最多展示 4 个活跃 Agent + 1 个 Web/CLI 固定节点（共最多 5 个槽位，与 SVG 曲线精准对齐）
+                                    const srcNodes = [
+                                        ...agents.slice(0, 4).map(a => ({
+                                            key: 'agent:' + a.agent_name,
+                                            name: a.agent_name,
+                                            isWeb: false,
+                                            badge: `${a.calls_count} 次`,
+                                            subLeft: a.last_project ? a.last_project : (a.last_action || 'MCP 客户端'),
+                                            subRight: fmtTime(a.last_at).slice(5, 16),
+                                            onClick: () => a.last_project ? openBootstrapDrawer(a.last_project, 'backend_go') : jumpManage('tokens')
+                                        })),
+                                        {
+                                            key: 'web_cli',
+                                            name: 'Web 面板 & 本机 CLI',
+                                            isWeb: true,
+                                            badge: '管理',
+                                            subLeft: '人工核验 · env-run · sync-rules',
+                                            subRight: '本机',
+                                            onClick: () => jumpManage('tokens')
+                                        }
+                                    ];
+
+                                    const pools = [
+                                        {
+                                            key: 'memory',
+                                            icon: 'BookOutlined',
+                                            name: '共享记忆库',
+                                            metric: summary ? String(summary.memories_count) : '-',
+                                            sub: `锁定 ${summary ? summary.locked_memories_count : 0} · 待复核 ${summary ? (summary.needs_review_memories_count || 0) : 0} · 存疑 ${summary ? summary.open_flags_count : 0}`,
+                                            onClick: () => jumpManage('memories')
+                                        },
+                                        {
+                                            key: 'handoff',
+                                            icon: 'SwapOutlined',
+                                            name: '任务接力棒',
+                                            metric: summary ? `${summary.active_handoffs_count} 活跃` : '-',
+                                            sub: '跨 Agent 交接 · 自动保留最近 5 次时间线',
+                                            onClick: () => jumpManage('handoffs')
+                                        },
+                                        {
+                                            key: 'secret',
+                                            icon: 'LockOutlined',
+                                            name: '加密密钥库',
+                                            metric: summary ? String(summary.secrets_count) : '-',
+                                            sub: `Agent 可读 ${summary ? summary.agent_readable_secrets_count : 0} · AES-256-GCM`,
+                                            onClick: () => jumpManage('secrets')
+                                        },
+                                        {
+                                            key: 'asset_prompt',
+                                            icon: 'CloudServerOutlined',
+                                            name: '服务器资产 & Prompt',
+                                            metric: summary ? `${summary.servers_count} / ${summary.prompts_count}` : '-',
+                                            sub: 'SSH 拓扑 · 端口漂移基准 · 团队模板',
+                                            onClick: () => jumpManage('servers')
+                                        },
+                                        {
+                                            key: 'ops_backup',
+                                            icon: 'MailOutlined',
+                                            name: '日报 · 体检 · 加密备份',
+                                            metric: summary && summary.daily_digest_enabled ? '日报开' : '日报关',
+                                            sub: '每日 Diff 邮件 · 定时快照 · 宿主机巡检',
+                                            onClick: () => openDigestDrawer(24)
+                                        }
+                                    ];
+
+                                    const isSrcActive = (node) => {
+                                        if (!pulse) return false;
+                                        if (node.isWeb) return pulse.actorType !== 'agent_token';
+                                        return pulse.actorType === 'agent_token' && pulse.actorName === node.name;
+                                    };
+                                    const yForSlot = (idx, total) => {
+                                        if (total <= 1) return 170;
+                                        const top = 38;
+                                        const bottom = 302;
+                                        return Math.round(top + (bottom - top) * (idx / (total - 1)));
+                                    };
+
+                                    const filteredFeed = (auditLogs || []).filter(ev => {
+                                        if (cockpitFeedFilter === 'agent') return ev.actor_type === 'agent_token';
+                                        if (cockpitFeedFilter === 'deny') return ev.decision === 'deny';
+                                        return true;
+                                    }).slice(0, 28);
+                                    const maxRead = tops.length > 0 ? Math.max(1, Number(tops[0].read_count) || 1) : 1;
+                                    const todoTotal = summary ? ((summary.needs_review_memories_count || 0) + (summary.open_flags_count || 0) + (summary.recent_deny_count || 0)) : 0;
+
+                                    return (
+                                        <div className="ck-wrap">
+                                            {/* 顶层 4 联精炼态势 KPI 卡 */}
+                                            <div className="ck-kpi-grid">
+                                                <div className="ck-kpi">
+                                                    <div className="ck-kpi-label">
+                                                        <span>实时通道</span>
+                                                        <span className="mono">/ws/vault-audit</span>
+                                                    </div>
+                                                    <div className="ck-kpi-val" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                                        <span className={'ck-dot ' + (auditLive ? 'live' : 'warn')} />
+                                                        <span>{auditLive ? '实时在线' : '重连中'}</span>
+                                                    </div>
+                                                    <div className="ck-kpi-sub">
+                                                        <span>活跃令牌 {summary ? summary.active_tokens_count : '-'}</span>
+                                                        <span>·</span>
+                                                        <span>活跃 Agent {agents.length}</span>
+                                                    </div>
+                                                </div>
+
+                                                <div className="ck-kpi" style={{ cursor: 'pointer' }} onClick={() => openInsightsDrawer(30)}>
+                                                    <div className="ck-kpi-label">
+                                                        <span>近 30 天检索命中率</span>
+                                                        <span>{ins.search_total || 0} 次检索</span>
+                                                    </div>
+                                                    <div className="ck-kpi-val">{hitRateStr}</div>
+                                                    <div className="ck-bar-track">
+                                                        <div className="ck-bar-fill" style={{ width: hitRateNum + '%' }} />
+                                                    </div>
+                                                </div>
+
+                                                <div className="ck-kpi" style={{ cursor: 'pointer' }} onClick={() => jumpManage('memories')}>
+                                                    <div className="ck-kpi-label">
+                                                        <span>知识库资产规模</span>
+                                                        <span>SQLite · FTS5 v3</span>
+                                                    </div>
+                                                    <div className="ck-kpi-val">{summary ? summary.memories_count : '-'} <span style={{ fontSize: 13, fontWeight: 400, color: 'var(--color-text-tertiary)' }}>条记忆</span></div>
+                                                    <div className="ck-kpi-sub">
+                                                        <span>服务器 {summary ? summary.servers_count : '-'}</span>
+                                                        <span>·</span>
+                                                        <span>模板 {summary ? summary.prompts_count : '-'}</span>
+                                                        <span>·</span>
+                                                        <span>密钥 {summary ? summary.secrets_count : '-'}</span>
+                                                    </div>
+                                                </div>
+
+                                                <div className="ck-kpi">
+                                                    <div className="ck-kpi-label">
+                                                        <span>治理与安全待办</span>
+                                                        <span>{todoTotal === 0 ? '状态健康' : `${todoTotal} 项待关注`}</span>
+                                                    </div>
+                                                    <div className="ck-kpi-val" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                                        <span className={'ck-dot ' + (todoTotal === 0 ? '' : (summary && summary.recent_deny_count > 0 ? 'err' : 'warn'))} />
+                                                        <span>{todoTotal === 0 ? '全部清零' : `${todoTotal} 项`}</span>
+                                                    </div>
+                                                    <div className="ck-kpi-sub">
+                                                        <a onClick={() => jumpManage('memories', () => setMemoryQuickFilter('agent'))}>待复核 {summary ? (summary.needs_review_memories_count || 0) : 0}</a>
+                                                        <span>·</span>
+                                                        <a onClick={() => jumpManage('memories', () => setMemoryQuickFilter('flagged'))}>存疑 {summary ? summary.open_flags_count : 0}</a>
+                                                        <span>·</span>
+                                                        <a onClick={() => jumpManage('tokens')}>拦截 {summary ? summary.recent_deny_count : 0}</a>
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            {/* 核心：精密点阵画布 + 贝塞尔 SVG 实时数据流拓扑 */}
+                                            <div className="ck-canvas">
+                                                <div className="ck-canvas-hd">
+                                                    <div className="ck-canvas-title">
+                                                        <UIIcon name="DeploymentUnitOutlined" />
+                                                        <span>实时数据流向拓扑</span>
+                                                        <span style={{ fontSize: 12, fontWeight: 400, color: 'var(--color-text-tertiary)' }}>
+                                                            接入端 → 安全闸门与 MCP 路由 → 知识库存储池
+                                                        </span>
+                                                    </div>
+                                                    <Space size={6} wrap>
+                                                        <Button size="small" icon={<UIIcon name="RocketOutlined" />} onClick={() => openBootstrapDrawer()}>开工预览</Button>
+                                                        <Button size="small" icon={<UIIcon name="BarChartOutlined" />} onClick={() => openInsightsDrawer(30)}>知识洞察</Button>
+                                                        <Button size="small" onClick={() => switchViewMode('manage')}>切到管理视图</Button>
+                                                    </Space>
+                                                </div>
+
+                                                <div className="ck-topology">
+                                                    {/* 左栏：接入端节点 */}
+                                                    <div className="ck-col-stack">
+                                                        <div className="ck-col-tag">
+                                                            <span>01 · 接入端</span>
+                                                            <span>{agents.length} Agent</span>
+                                                        </div>
+                                                        {srcNodes.map(node => (
+                                                            <div
+                                                                key={node.key}
+                                                                className={'ck-node' + (isSrcActive(node) ? ' ' + pulseStateCls : '')}
+                                                                onClick={node.onClick}
+                                                            >
+                                                                <div className="ck-node-head">
+                                                                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{node.name}</span>
+                                                                    <span className="ck-num-pill">{node.badge}</span>
+                                                                </div>
+                                                                <div className="ck-node-meta">
+                                                                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{node.subLeft}</span>
+                                                                    <span style={{ flexShrink: 0 }}>{node.subRight}</span>
+                                                                </div>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+
+                                                    {/* 左贝塞尔 SVG 流向桥 */}
+                                                    <svg className="ck-svg-bridge" viewBox="0 0 72 340" preserveAspectRatio="none">
+                                                        {srcNodes.map((node, idx) => {
+                                                            const y1 = yForSlot(idx, srcNodes.length);
+                                                            const d = `M 0 ${y1} C 36 ${y1}, 36 170, 72 170`;
+                                                            const active = isSrcActive(node);
+                                                            return (
+                                                                <g key={node.key}>
+                                                                    <path d={d} className={active ? pathActiveCls : 'ck-path-base'} />
+                                                                    {active && (
+                                                                        <circle r="3.5" fill={particleColor}>
+                                                                            <animateMotion dur="1.1s" repeatCount="indefinite" path={d} />
+                                                                        </circle>
+                                                                    )}
+                                                                </g>
+                                                            );
+                                                        })}
+                                                    </svg>
+
+                                                    {/* 中央：Vault Gateway 治理与路由中枢 */}
+                                                    <div className={'ck-hub' + (pulse ? ' ' + pulseStateCls : '')}>
+                                                        <div className="ck-hub-title">
+                                                            <div>
+                                                                <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--color-text)' }}>02 · Vault Gateway 中枢</div>
+                                                                <div className="mono" style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>POST /mcp · /api/vault/*</div>
+                                                            </div>
+                                                            <span className="ck-num-pill">{auditLive ? 'LIVE' : 'IDLE'}</span>
+                                                        </div>
+
+                                                        <div className="ck-hub-step">
+                                                            <span><span className="ck-hub-step-idx">01</span>Token SHA-256 鉴权 & 滑窗限流</span>
+                                                            <span className="ck-num-pill">120/m</span>
+                                                        </div>
+                                                        <div className="ck-hub-step">
+                                                            <span><span className="ck-hub-step-idx">02</span>Scope RBAC & 密钥四重闸门</span>
+                                                            <span className="ck-num-pill">{summary ? summary.recent_deny_count : 0} 拒</span>
+                                                        </div>
+                                                        <div className="ck-hub-step">
+                                                            <span><span className="ck-hub-step-idx">03</span>FTS5 v3 别名检索 & 按节读取</span>
+                                                            <span className="ck-num-pill">{hitRateStr}</span>
+                                                        </div>
+                                                        <div className="ck-hub-step">
+                                                            <span><span className="ck-hub-step-idx">04</span>一键开工打包 & 审计广播</span>
+                                                            <span className="ck-num-pill">WS</span>
+                                                        </div>
+
+                                                        <div className="ck-hub-live">
+                                                            <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)', marginBottom: 4, display: 'flex', justifyContent: 'space-between' }}>
+                                                                <span>当前追踪链路</span>
+                                                                {pulse && <span className="mono">{fmtTime(pulse.at).slice(11, 19)}</span>}
+                                                            </div>
+                                                            {pulse ? (
+                                                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                                                                    <span style={{ fontSize: 12, color: 'var(--color-text)' }}>
+                                                                        <strong>{pulse.actorName}</strong> → <span className="mono">{pulse.action}</span>
+                                                                    </span>
+                                                                    <span className={'ck-pill ' + (isDeny ? 'deny' : 'allow')}>
+                                                                        {isDeny ? '拦截' : '放行'}
+                                                                    </span>
+                                                                </div>
+                                                            ) : (
+                                                                <div style={{ color: 'var(--color-text-tertiary)' }}>实时监听中 · 点击下方事件可回放路径</div>
+                                                            )}
+                                                        </div>
+                                                    </div>
+
+                                                    {/* 右贝塞尔 SVG 流向桥 */}
+                                                    <svg className="ck-svg-bridge" viewBox="0 0 72 340" preserveAspectRatio="none">
+                                                        {pools.map((pool, idx) => {
+                                                            const y2 = yForSlot(idx, pools.length);
+                                                            const d = `M 0 170 C 36 170, 36 ${y2}, 72 ${y2}`;
+                                                            const active = !!(pulse && pulse.pool === pool.key);
+                                                            return (
+                                                                <g key={pool.key}>
+                                                                    <path d={d} className={active ? pathActiveCls : 'ck-path-base'} />
+                                                                    {active && (
+                                                                        <circle r="3.5" fill={particleColor}>
+                                                                            <animateMotion dur="1.1s" repeatCount="indefinite" path={d} />
+                                                                        </circle>
+                                                                    )}
+                                                                </g>
+                                                            );
+                                                        })}
+                                                    </svg>
+
+                                                    {/* 右栏：五大知识库存储池 */}
+                                                    <div className="ck-col-stack">
+                                                        <div className="ck-col-tag">
+                                                            <span>03 · 存储池与出口</span>
+                                                            <span>点击直达</span>
+                                                        </div>
+                                                        {pools.map(pool => (
+                                                            <div
+                                                                key={pool.key}
+                                                                className={'ck-node' + (pulse && pulse.pool === pool.key ? ' ' + pulseStateCls : '')}
+                                                                onClick={pool.onClick}
+                                                            >
+                                                                <div className="ck-node-head">
+                                                                    <span><UIIcon name={pool.icon} style={{ marginRight: 6, color: 'var(--color-text-secondary)' }} />{pool.name}</span>
+                                                                    <span className="ck-num-pill">{pool.metric}</span>
+                                                                </div>
+                                                                <div className="ck-node-meta">
+                                                                    <span>{pool.sub}</span>
+                                                                </div>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            {/* 底部两栏：左实时事件流控制台 + 右热点与盲区 */}
+                                            <div className="ck-bottom">
+                                                <div className="ck-panel">
+                                                    <div className="ck-panel-hd">
+                                                        <Space size={8}>
+                                                            <span style={{ fontSize: 13, fontWeight: 600 }}>实时数据流事件</span>
+                                                            <Segmented
+                                                                size="small"
+                                                                value={cockpitFeedFilter}
+                                                                options={[
+                                                                    { value: 'all', label: '全部' },
+                                                                    { value: 'agent', label: '仅 Agent' },
+                                                                    { value: 'deny', label: '仅拦截' }
+                                                                ]}
+                                                                onChange={setCockpitFeedFilter}
+                                                            />
+                                                        </Space>
+                                                        <Button size="small" type="link" style={{ padding: 0, height: 'auto' }} onClick={() => jumpManage('tokens')}>完整审计</Button>
+                                                    </div>
+                                                    {filteredFeed.length === 0 ? (
+                                                        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无符合条件的实时记录" />
+                                                    ) : (
+                                                        <div className="ck-feed-list">
+                                                            {filteredFeed.map(ev => (
+                                                                <div
+                                                                    key={ev.id}
+                                                                    className={'ck-feed-item' + (pulse && pulse.id === ev.id ? ' is-selected' : '')}
+                                                                    onClick={() => triggerFlowPulse(ev)}
+                                                                >
+                                                                    <span className="mono" style={{ color: 'var(--color-text-tertiary)' }}>{fmtTime(ev.created_at).slice(11, 19)}</span>
+                                                                    <span className={'ck-pill ' + (ev.actor_type === 'agent_token' ? 'agent' : '')} title={ev.actor_name}>{ev.actor_name || ev.actor_type}</span>
+                                                                    <span className="ck-feed-hide-m" style={{ color: 'var(--color-text-tertiary)', textAlign: 'center' }}>→</span>
+                                                                    <span className="ck-pill ck-feed-hide-m" title={ev.action}>{ev.action}</span>
+                                                                    <span style={{ color: 'var(--color-text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={ev.target_name}>
+                                                                        {ev.target_name || '-'}
+                                                                    </span>
+                                                                    <span className={'ck-pill ' + (ev.decision === 'deny' ? 'deny' : 'allow')}>
+                                                                        {ev.decision === 'deny' ? '拦截' : '放行'}
+                                                                    </span>
+                                                                    <Button size="small" type="link" style={{ padding: 0, height: 'auto' }} onClick={(e) => { e.stopPropagation(); setCockpitEventModal(ev); }}>
+                                                                        详情
+                                                                    </Button>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                                </div>
+
+                                                <div className="ck-panel">
+                                                    <div className="ck-panel-hd">
+                                                        <span style={{ fontSize: 13, fontWeight: 600 }}>热点读取 & 0 命中盲区</span>
+                                                        <Button size="small" type="link" style={{ padding: 0, height: 'auto' }} onClick={() => openInsightsDrawer(30)}>全部洞察</Button>
+                                                    </div>
+                                                    <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--color-text-tertiary)', letterSpacing: '0.04em' }}>高频读取 TOP 5</div>
+                                                    {tops.length === 0 ? (
+                                                        <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>暂无读取记录</div>
+                                                    ) : tops.slice(0, 5).map(m => {
+                                                        const pct = Math.max(8, Math.round(((Number(m.read_count) || 0) / maxRead) * 100));
+                                                        return (
+                                                            <div
+                                                                key={m.id}
+                                                                className="ck-rank-row"
+                                                                onClick={() => openMemoryDetail({ id: m.id, slug: m.slug, title: m.title })}
+                                                            >
+                                                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                                                                    <span style={{ fontSize: 12, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.title}</span>
+                                                                    <span className="ck-num-pill">{m.read_count} 次</span>
+                                                                </div>
+                                                                <div className="ck-bar-track">
+                                                                    <div className="ck-bar-fill" style={{ width: pct + '%' }} />
+                                                                </div>
+                                                            </div>
+                                                        );
+                                                    })}
+
+                                                    <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--color-text-tertiary)', letterSpacing: '0.04em', marginTop: 4 }}>0 命中搜索词（点击复制补别名）</div>
+                                                    {zeros.length === 0 ? (
+                                                        <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>近 30 天无 0 命中搜索盲区</div>
+                                                    ) : (
+                                                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                                                            {zeros.slice(0, 8).map((z, idx) => (
+                                                                <span
+                                                                    key={idx}
+                                                                    className="ck-zero-chip"
+                                                                    onClick={() => copyText(z.query, '搜索词（可贴入记忆别名）')}
+                                                                >
+                                                                    <span>{z.query}</span>
+                                                                    <span className="mono" style={{ fontSize: 11, color: '#d97706' }}>×{z.count}</span>
+                                                                </span>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        </div>
+                                    );
+                                })() : (
+                                    <React.Fragment>
                                 <div className="summary-strip">
                                     <div className="stat-box" onClick={() => switchTab('servers')}>
                                         <div className="stat-label"><UIIcon name="CloudServerOutlined" />服务器资产</div>
@@ -3399,9 +3892,34 @@
                                         ]}
                                     />
                                 </div>
+                                    </React.Fragment>
+                                )}
                             </React.Fragment>
                         )}
                     </div>
+
+                    {/* 主驾驶舱实时事件详情弹窗 */}
+                    <Modal
+                        title="实时数据流事件详情"
+                        open={!!cockpitEventModal}
+                        onCancel={() => setCockpitEventModal(null)}
+                        footer={[<Button key="close" onClick={() => setCockpitEventModal(null)}>关闭</Button>]}
+                        width={isMobile ? '95vw' : 520}
+                    >
+                        {cockpitEventModal && (
+                            <Descriptions bordered size="small" column={1}>
+                                <Descriptions.Item label="时间">{fmtTime(cockpitEventModal.created_at)}</Descriptions.Item>
+                                <Descriptions.Item label="调用方">{renderActorTag(cockpitEventModal.actor_type, cockpitEventModal.actor_name)}</Descriptions.Item>
+                                <Descriptions.Item label="动作"><span className="code-pill">{cockpitEventModal.action}</span></Descriptions.Item>
+                                <Descriptions.Item label="目标"><span className="mono">{cockpitEventModal.target_type}:{cockpitEventModal.target_name}</span></Descriptions.Item>
+                                <Descriptions.Item label="结果">
+                                    {cockpitEventModal.decision === 'deny' ? <Tag color="error">拒绝</Tag> : <Tag color="success">放行</Tag>}
+                                </Descriptions.Item>
+                                <Descriptions.Item label="来源 IP"><span className="mono">{cockpitEventModal.client_ip || '-'}</span></Descriptions.Item>
+                                <Descriptions.Item label="备注">{cockpitEventModal.reason || '-'}</Descriptions.Item>
+                            </Descriptions>
+                        )}
+                    </Modal>
 
                     {/* Ctrl+K 全局跨库检索弹窗 */}
                     <Modal

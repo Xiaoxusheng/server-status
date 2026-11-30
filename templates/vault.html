@@ -668,6 +668,374 @@
                 grid-template-columns: 1fr;
             }
         }
+
+        /* ==================== 主驾驶舱 v2（精密控制面风格，适配浅/暗双色主题） ==================== */
+        .ck-wrap {
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+        }
+        .ck-kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 12px;
+        }
+        .ck-kpi {
+            background: var(--color-surface);
+            border: 1px solid var(--color-border);
+            border-radius: 8px;
+            padding: 14px 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            transition: border-color 0.2s, box-shadow 0.2s;
+        }
+        .ck-kpi:hover {
+            border-color: var(--color-border-strong);
+            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+        }
+        .ck-kpi-label {
+            font-size: 12px;
+            color: var(--color-text-tertiary);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            letter-spacing: 0.01em;
+        }
+        .ck-kpi-val {
+            font-size: 22px;
+            font-weight: 600;
+            line-height: 1.2;
+            color: var(--color-text);
+            font-variant-numeric: tabular-nums;
+            letter-spacing: -0.02em;
+        }
+        .ck-kpi-sub {
+            font-size: 12px;
+            color: var(--color-text-secondary);
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .ck-dot {
+            display: inline-block;
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: #22c55e;
+            flex-shrink: 0;
+        }
+        .ck-dot.live {
+            animation: ckPulse 2s ease-in-out infinite;
+        }
+        .ck-dot.warn { background: #f59e0b; animation: none; }
+        .ck-dot.err  { background: #ef4444; animation: none; }
+        @keyframes ckPulse {
+            0%, 100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.45); }
+            50%      { box-shadow: 0 0 0 6px rgba(34, 197, 94, 0); }
+        }
+        .ck-bar-track {
+            width: 100%;
+            height: 4px;
+            border-radius: 2px;
+            background: var(--color-border);
+            overflow: hidden;
+            margin-top: 2px;
+        }
+        .ck-bar-fill {
+            height: 100%;
+            border-radius: 2px;
+            background: var(--color-primary);
+            transition: width 0.4s ease;
+        }
+        .ck-canvas {
+            background-color: var(--color-surface);
+            background-image: radial-gradient(var(--color-border) 1px, transparent 1px);
+            background-size: 18px 18px;
+            border: 1px solid var(--color-border);
+            border-radius: 10px;
+            padding: 16px 18px 18px;
+        }
+        .ck-canvas-hd {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin-bottom: 14px;
+            padding-bottom: 10px;
+            border-bottom: 1px solid var(--color-border);
+        }
+        .ck-canvas-title {
+            font-size: 13px;
+            font-weight: 600;
+            color: var(--color-text);
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .ck-topology {
+            display: grid;
+            grid-template-columns: minmax(200px, 1fr) 72px minmax(250px, 1.15fr) 72px minmax(220px, 1.15fr);
+            align-items: stretch;
+        }
+        .ck-col-stack {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            justify-content: space-between;
+        }
+        .ck-col-tag {
+            font-size: 11px;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: var(--color-text-tertiary);
+            margin-bottom: 2px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .ck-node {
+            background: var(--color-surface);
+            border: 1px solid var(--color-border);
+            border-radius: 7px;
+            padding: 9px 11px;
+            cursor: pointer;
+            transition: border-color 0.2s, box-shadow 0.2s, transform 0.15s;
+            position: relative;
+        }
+        .ck-node:hover {
+            border-color: var(--color-primary);
+            transform: translateY(-1px);
+            box-shadow: 0 3px 10px rgba(0, 0, 0, 0.05);
+        }
+        .ck-node.is-allow {
+            border-color: #22c55e;
+            box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.14);
+        }
+        .ck-node.is-deny {
+            border-color: #ef4444;
+            box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.16);
+        }
+        .ck-node-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            font-size: 13px;
+            font-weight: 600;
+            color: var(--color-text);
+        }
+        .ck-node-meta {
+            margin-top: 3px;
+            font-size: 11px;
+            color: var(--color-text-tertiary);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+        }
+        .ck-num-pill {
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 11px;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            padding: 1px 6px;
+            border-radius: 4px;
+            border: 1px solid var(--color-border);
+            color: var(--color-text-secondary);
+            background: var(--color-bg);
+            flex-shrink: 0;
+        }
+        .ck-hub {
+            background: var(--color-surface);
+            border: 1px solid var(--color-border-strong);
+            border-radius: 9px;
+            padding: 14px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            box-shadow: 0 4px 18px rgba(0, 0, 0, 0.05);
+            transition: border-color 0.25s, box-shadow 0.25s;
+        }
+        .ck-hub.is-allow {
+            border-color: #22c55e;
+            box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.12), 0 6px 20px rgba(0, 0, 0, 0.06);
+        }
+        .ck-hub.is-deny {
+            border-color: #ef4444;
+            box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.14), 0 6px 20px rgba(0, 0, 0, 0.06);
+        }
+        .ck-hub-title {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding-bottom: 8px;
+            border-bottom: 1px solid var(--color-border);
+        }
+        .ck-hub-step {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 7px 10px;
+            border-radius: 6px;
+            background: var(--color-bg);
+            border: 1px solid var(--color-border);
+            font-size: 12px;
+            color: var(--color-text-secondary);
+        }
+        .ck-hub-step-idx {
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 10px;
+            color: var(--color-text-tertiary);
+            margin-right: 6px;
+        }
+        .ck-hub-live {
+            margin-top: auto;
+            padding: 9px 10px;
+            border-radius: 6px;
+            background: var(--color-bg);
+            border: 1px dashed var(--color-border-strong);
+            font-size: 12px;
+        }
+        .ck-svg-bridge {
+            width: 72px;
+            height: 100%;
+            min-height: 280px;
+            display: block;
+            overflow: visible;
+        }
+        .ck-path-base {
+            fill: none;
+            stroke: var(--color-border-strong);
+            stroke-width: 1.25;
+            opacity: 0.65;
+            transition: stroke 0.25s, stroke-width 0.25s, opacity 0.25s;
+        }
+        .ck-path-active-allow {
+            fill: none;
+            stroke: #22c55e;
+            stroke-width: 2.2;
+            opacity: 1;
+        }
+        .ck-path-active-deny {
+            fill: none;
+            stroke: #ef4444;
+            stroke-width: 2.2;
+            opacity: 1;
+        }
+        .ck-bottom {
+            display: grid;
+            grid-template-columns: 1.5fr 1fr;
+            gap: 14px;
+            align-items: start;
+        }
+        .ck-panel {
+            background: var(--color-surface);
+            border: 1px solid var(--color-border);
+            border-radius: 8px;
+            padding: 14px 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+        .ck-panel-hd {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            flex-wrap: wrap;
+            padding-bottom: 8px;
+            border-bottom: 1px solid var(--color-border);
+        }
+        .ck-feed-list {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            max-height: 360px;
+            overflow-y: auto;
+        }
+        .ck-feed-item {
+            display: grid;
+            grid-template-columns: 62px minmax(88px, auto) 14px minmax(110px, auto) 1fr auto auto;
+            align-items: center;
+            gap: 8px;
+            padding: 7px 10px;
+            border-radius: 6px;
+            border: 1px solid transparent;
+            background: var(--color-bg);
+            font-size: 12px;
+            cursor: pointer;
+            transition: border-color 0.15s, background 0.15s;
+        }
+        .ck-feed-item:hover, .ck-feed-item.is-selected {
+            border-color: var(--color-primary);
+            background: var(--color-surface);
+        }
+        .ck-pill {
+            display: inline-flex;
+            align-items: center;
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 11px;
+            padding: 1px 6px;
+            border-radius: 4px;
+            border: 1px solid var(--color-border);
+            background: var(--color-surface);
+            color: var(--color-text);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: 155px;
+        }
+        .ck-pill.agent {
+            border-color: rgba(22, 119, 255, 0.35);
+            color: var(--color-primary);
+        }
+        .ck-pill.allow {
+            border-color: rgba(34, 197, 94, 0.4);
+            color: #16a34a;
+        }
+        .ck-pill.deny {
+            border-color: rgba(239, 68, 68, 0.45);
+            color: #dc2626;
+        }
+        .ck-rank-row {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            padding: 8px 10px;
+            border-radius: 6px;
+            background: var(--color-bg);
+            border: 1px solid var(--color-border);
+            cursor: pointer;
+            transition: border-color 0.15s;
+        }
+        .ck-rank-row:hover { border-color: var(--color-primary); }
+        .ck-zero-chip {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            font-size: 12px;
+            padding: 3px 9px;
+            border-radius: 5px;
+            border: 1px solid rgba(245, 158, 11, 0.4);
+            background: var(--color-bg);
+            color: var(--color-text);
+            cursor: pointer;
+            transition: border-color 0.15s;
+        }
+        .ck-zero-chip:hover { border-color: #f59e0b; }
+        @media (max-width: 1080px) {
+            .ck-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+            .ck-topology { grid-template-columns: 1fr; gap: 12px; }
+            .ck-svg-bridge { display: none; }
+            .ck-bottom { grid-template-columns: 1fr; }
+            .ck-feed-item { grid-template-columns: 58px auto 1fr auto; }
+            .ck-feed-hide-m { display: none; }
+        }
     </style>
     <script>
         (function () {
@@ -1416,6 +1784,54 @@ function App() {
   });
   const [isDark, setIsDark] = useState(() => localStorage.getItem('theme') === 'dark');
   const [tab, setTab] = useState(readTabFromHash);
+  const [viewMode, setViewMode] = useState(() => {
+    try {
+      return localStorage.getItem('vault_view_mode') === 'cockpit' ? 'cockpit' : 'manage';
+    } catch (e) {
+      return 'manage';
+    }
+  });
+  const [cockpitInsights, setCockpitInsights] = useState(null);
+  const [cockpitFeedFilter, setCockpitFeedFilter] = useState('all');
+  const [liveFlowPulse, setLiveFlowPulse] = useState(null);
+  const [cockpitEventModal, setCockpitEventModal] = useState(null);
+  const cockpitRefreshTimerRef = useRef(null);
+  const pulseClearTimerRef = useRef(null);
+  const switchViewMode = useCallback(mode => {
+    const next = mode === 'cockpit' ? 'cockpit' : 'manage';
+    setViewMode(next);
+    try {
+      localStorage.setItem('vault_view_mode', next);
+    } catch (e) {}
+  }, []);
+  const mapAuditTargetPool = entry => {
+    if (!entry) return '';
+    const tt = (entry.target_type || '').toLowerCase();
+    const act = (entry.action || '').toLowerCase();
+    if (tt === 'memory' || act.includes('memory') || act.includes('bootstrap')) return 'memory';
+    if (tt === 'handoff' || act.includes('handoff')) return 'handoff';
+    if (tt === 'secret' || act.includes('secret')) return 'secret';
+    if (tt === 'server' || tt === 'prompt' || act.includes('server') || act.includes('prompt')) return 'asset_prompt';
+    if (tt === 'ops' || tt === 'backup' || act.includes('backup') || act.includes('digest') || act.includes('docker') || act.includes('alert')) return 'ops_backup';
+    return 'memory';
+  };
+  const triggerFlowPulse = useCallback(entry => {
+    if (!entry) return;
+    setLiveFlowPulse({
+      id: entry.id || String(Date.now()),
+      actorType: entry.actor_type || '',
+      actorName: entry.actor_name || 'unknown',
+      action: entry.action || '',
+      targetType: entry.target_type || '',
+      targetName: entry.target_name || '',
+      pool: mapAuditTargetPool(entry),
+      decision: entry.decision === 'deny' ? 'deny' : 'allow',
+      reason: entry.reason || '',
+      at: entry.created_at || ''
+    });
+    if (pulseClearTimerRef.current) clearTimeout(pulseClearTimerRef.current);
+    pulseClearTimerRef.current = setTimeout(() => setLiveFlowPulse(null), 4000);
+  }, []);
   const isMobile = useIsMobile();
   const [summary, setSummary] = useState(null);
   const [mcpUrl, setMcpUrl] = useState(window.location.origin + '/mcp');
@@ -1769,7 +2185,7 @@ function App() {
     remoteReady: false
   });
   useEffect(() => {
-    if (tab !== 'tokens' || !auth.ok || !canView) return;
+    if (viewMode !== 'cockpit' && tab !== 'tokens' || !auth.ok || !canView) return;
     let ws = null;
     let retryTimer = null;
     let disposed = false;
@@ -1802,7 +2218,20 @@ function App() {
         } catch (e) {
           return;
         }
-        if (!entry || !entry.id || !matchFilter(entry)) return;
+        if (!entry || !entry.id) return;
+        if (viewMode === 'cockpit') {
+          triggerFlowPulse(entry);
+          if (!cockpitRefreshTimerRef.current) {
+            cockpitRefreshTimerRef.current = setTimeout(() => {
+              cockpitRefreshTimerRef.current = null;
+              loadSummary();
+              api('/api/vault/insights?days=30').then(d => {
+                if (d) setCockpitInsights(d);
+              }).catch(() => {});
+            }, 4000);
+          }
+        }
+        if (!matchFilter(entry) && viewMode !== 'cockpit') return;
         setAuditLogs(prev => {
           if (prev.some(x => x.id === entry.id)) return prev;
           return [entry, ...prev].slice(0, 100);
@@ -1835,7 +2264,7 @@ function App() {
         } catch (e) {}
       }
     };
-  }, [tab, auth.ok, canView]);
+  }, [tab, viewMode, auth.ok, canView, triggerFlowPulse, loadSummary]);
   const loadBackup = useCallback(async () => {
     const seq = listSeqRef.current.backup = (listSeqRef.current.backup || 0) + 1;
     setBackupInfo(prev => ({
@@ -2553,17 +2982,23 @@ function App() {
   };
   useEffect(() => {
     if (!auth.ok || !canView) return;
-    if (tab !== 'handoffs' && tab !== 'tokens') return;
+    if (viewMode !== 'cockpit' && tab !== 'handoffs' && tab !== 'tokens') return;
     let cancelled = false;
     api('/api/vault/insights?days=30').then(d => {
-      if (!cancelled && d && Array.isArray(d.agent_activity)) {
-        setAgentActivityBar(d.agent_activity);
+      if (!cancelled && d) {
+        setCockpitInsights(d);
+        if (Array.isArray(d.agent_activity)) setAgentActivityBar(d.agent_activity);
       }
     }).catch(() => {});
+    if (viewMode === 'cockpit') {
+      api('/api/vault/audit?limit=40').then(logs => {
+        if (!cancelled && Array.isArray(logs)) setAuditLogs(logs);
+      }).catch(() => {});
+    }
     return () => {
       cancelled = true;
     };
-  }, [tab, auth.ok, canView]);
+  }, [tab, viewMode, auth.ok, canView]);
   const openBootstrapDrawer = (projectInit, sceneInit) => {
     const proj = projectInit !== undefined ? projectInit : bootstrapDrawer.project || handoffs[0] && handoffs[0].project || '';
     const sc = sceneInit !== undefined ? sceneInit : bootstrapDrawer.scene || 'backend_go';
@@ -3955,8 +4390,20 @@ function App() {
   }, "Agent \u77E5\u8BC6\u5BC6\u94A5\u5E93"), React.createElement("span", {
     className: "tb-sub"
   }, "\u8DE8 Agent \u5171\u4EAB\u670D\u52A1\u5668\u8D44\u4EA7 \xB7 \u8BB0\u5FC6 \xB7 \u5206\u7EA7\u52A0\u5BC6\u5BC6\u94A5")), React.createElement(Space, {
-    size: 6
-  }, React.createElement(Button, {
+    size: 6,
+    wrap: true
+  }, canView && React.createElement(Segmented, {
+    size: "small",
+    value: viewMode,
+    options: [{
+      value: 'cockpit',
+      label: '主驾驶舱'
+    }, {
+      value: 'manage',
+      label: '管理视图'
+    }],
+    onChange: switchViewMode
+  }), React.createElement(Button, {
     icon: React.createElement(UIIcon, {
       name: "SearchOutlined"
     }),
@@ -4019,7 +4466,549 @@ function App() {
       size: "small",
       onClick: reloadAll
     }, "\u91CD\u8BD5")
-  }), React.createElement("div", {
+  }), viewMode === 'cockpit' ? (() => {
+    const ins = cockpitInsights || {};
+    const agents = Array.isArray(ins.agent_activity) ? ins.agent_activity : agentActivityBar;
+    const zeros = Array.isArray(ins.zero_hit_queries) ? ins.zero_hit_queries : [];
+    const tops = Array.isArray(ins.top_read_memories) ? ins.top_read_memories : [];
+    const hitRateNum = ins.search_total > 0 ? Math.min(100, Math.max(0, Number(ins.search_hit_rate) || 0)) : 0;
+    const hitRateStr = ins.search_total > 0 ? hitRateNum.toFixed(1) + '%' : '-';
+    const pulse = liveFlowPulse;
+    const isDeny = pulse && pulse.decision === 'deny';
+    const pulseStateCls = pulse ? isDeny ? 'is-deny' : 'is-allow' : '';
+    const pathActiveCls = pulse ? isDeny ? 'ck-path-active-deny' : 'ck-path-active-allow' : '';
+    const particleColor = isDeny ? '#ef4444' : '#22c55e';
+    const jumpManage = (targetTab, extraFn) => {
+      switchViewMode('manage');
+      switchTab(targetTab);
+      if (extraFn) extraFn();
+    };
+    const srcNodes = [...agents.slice(0, 4).map(a => ({
+      key: 'agent:' + a.agent_name,
+      name: a.agent_name,
+      isWeb: false,
+      badge: `${a.calls_count} 次`,
+      subLeft: a.last_project ? a.last_project : a.last_action || 'MCP 客户端',
+      subRight: fmtTime(a.last_at).slice(5, 16),
+      onClick: () => a.last_project ? openBootstrapDrawer(a.last_project, 'backend_go') : jumpManage('tokens')
+    })), {
+      key: 'web_cli',
+      name: 'Web 面板 & 本机 CLI',
+      isWeb: true,
+      badge: '管理',
+      subLeft: '人工核验 · env-run · sync-rules',
+      subRight: '本机',
+      onClick: () => jumpManage('tokens')
+    }];
+    const pools = [{
+      key: 'memory',
+      icon: 'BookOutlined',
+      name: '共享记忆库',
+      metric: summary ? String(summary.memories_count) : '-',
+      sub: `锁定 ${summary ? summary.locked_memories_count : 0} · 待复核 ${summary ? summary.needs_review_memories_count || 0 : 0} · 存疑 ${summary ? summary.open_flags_count : 0}`,
+      onClick: () => jumpManage('memories')
+    }, {
+      key: 'handoff',
+      icon: 'SwapOutlined',
+      name: '任务接力棒',
+      metric: summary ? `${summary.active_handoffs_count} 活跃` : '-',
+      sub: '跨 Agent 交接 · 自动保留最近 5 次时间线',
+      onClick: () => jumpManage('handoffs')
+    }, {
+      key: 'secret',
+      icon: 'LockOutlined',
+      name: '加密密钥库',
+      metric: summary ? String(summary.secrets_count) : '-',
+      sub: `Agent 可读 ${summary ? summary.agent_readable_secrets_count : 0} · AES-256-GCM`,
+      onClick: () => jumpManage('secrets')
+    }, {
+      key: 'asset_prompt',
+      icon: 'CloudServerOutlined',
+      name: '服务器资产 & Prompt',
+      metric: summary ? `${summary.servers_count} / ${summary.prompts_count}` : '-',
+      sub: 'SSH 拓扑 · 端口漂移基准 · 团队模板',
+      onClick: () => jumpManage('servers')
+    }, {
+      key: 'ops_backup',
+      icon: 'MailOutlined',
+      name: '日报 · 体检 · 加密备份',
+      metric: summary && summary.daily_digest_enabled ? '日报开' : '日报关',
+      sub: '每日 Diff 邮件 · 定时快照 · 宿主机巡检',
+      onClick: () => openDigestDrawer(24)
+    }];
+    const isSrcActive = node => {
+      if (!pulse) return false;
+      if (node.isWeb) return pulse.actorType !== 'agent_token';
+      return pulse.actorType === 'agent_token' && pulse.actorName === node.name;
+    };
+    const yForSlot = (idx, total) => {
+      if (total <= 1) return 170;
+      const top = 38;
+      const bottom = 302;
+      return Math.round(top + (bottom - top) * (idx / (total - 1)));
+    };
+    const filteredFeed = (auditLogs || []).filter(ev => {
+      if (cockpitFeedFilter === 'agent') return ev.actor_type === 'agent_token';
+      if (cockpitFeedFilter === 'deny') return ev.decision === 'deny';
+      return true;
+    }).slice(0, 28);
+    const maxRead = tops.length > 0 ? Math.max(1, Number(tops[0].read_count) || 1) : 1;
+    const todoTotal = summary ? (summary.needs_review_memories_count || 0) + (summary.open_flags_count || 0) + (summary.recent_deny_count || 0) : 0;
+    return React.createElement("div", {
+      className: "ck-wrap"
+    }, React.createElement("div", {
+      className: "ck-kpi-grid"
+    }, React.createElement("div", {
+      className: "ck-kpi"
+    }, React.createElement("div", {
+      className: "ck-kpi-label"
+    }, React.createElement("span", null, "\u5B9E\u65F6\u901A\u9053"), React.createElement("span", {
+      className: "mono"
+    }, "/ws/vault-audit")), React.createElement("div", {
+      className: "ck-kpi-val",
+      style: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8
+      }
+    }, React.createElement("span", {
+      className: 'ck-dot ' + (auditLive ? 'live' : 'warn')
+    }), React.createElement("span", null, auditLive ? '实时在线' : '重连中')), React.createElement("div", {
+      className: "ck-kpi-sub"
+    }, React.createElement("span", null, "\u6D3B\u8DC3\u4EE4\u724C ", summary ? summary.active_tokens_count : '-'), React.createElement("span", null, "\xB7"), React.createElement("span", null, "\u6D3B\u8DC3 Agent ", agents.length))), React.createElement("div", {
+      className: "ck-kpi",
+      style: {
+        cursor: 'pointer'
+      },
+      onClick: () => openInsightsDrawer(30)
+    }, React.createElement("div", {
+      className: "ck-kpi-label"
+    }, React.createElement("span", null, "\u8FD1 30 \u5929\u68C0\u7D22\u547D\u4E2D\u7387"), React.createElement("span", null, ins.search_total || 0, " \u6B21\u68C0\u7D22")), React.createElement("div", {
+      className: "ck-kpi-val"
+    }, hitRateStr), React.createElement("div", {
+      className: "ck-bar-track"
+    }, React.createElement("div", {
+      className: "ck-bar-fill",
+      style: {
+        width: hitRateNum + '%'
+      }
+    }))), React.createElement("div", {
+      className: "ck-kpi",
+      style: {
+        cursor: 'pointer'
+      },
+      onClick: () => jumpManage('memories')
+    }, React.createElement("div", {
+      className: "ck-kpi-label"
+    }, React.createElement("span", null, "\u77E5\u8BC6\u5E93\u8D44\u4EA7\u89C4\u6A21"), React.createElement("span", null, "SQLite \xB7 FTS5 v3")), React.createElement("div", {
+      className: "ck-kpi-val"
+    }, summary ? summary.memories_count : '-', " ", React.createElement("span", {
+      style: {
+        fontSize: 13,
+        fontWeight: 400,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, "\u6761\u8BB0\u5FC6")), React.createElement("div", {
+      className: "ck-kpi-sub"
+    }, React.createElement("span", null, "\u670D\u52A1\u5668 ", summary ? summary.servers_count : '-'), React.createElement("span", null, "\xB7"), React.createElement("span", null, "\u6A21\u677F ", summary ? summary.prompts_count : '-'), React.createElement("span", null, "\xB7"), React.createElement("span", null, "\u5BC6\u94A5 ", summary ? summary.secrets_count : '-'))), React.createElement("div", {
+      className: "ck-kpi"
+    }, React.createElement("div", {
+      className: "ck-kpi-label"
+    }, React.createElement("span", null, "\u6CBB\u7406\u4E0E\u5B89\u5168\u5F85\u529E"), React.createElement("span", null, todoTotal === 0 ? '状态健康' : `${todoTotal} 项待关注`)), React.createElement("div", {
+      className: "ck-kpi-val",
+      style: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8
+      }
+    }, React.createElement("span", {
+      className: 'ck-dot ' + (todoTotal === 0 ? '' : summary && summary.recent_deny_count > 0 ? 'err' : 'warn')
+    }), React.createElement("span", null, todoTotal === 0 ? '全部清零' : `${todoTotal} 项`)), React.createElement("div", {
+      className: "ck-kpi-sub"
+    }, React.createElement("a", {
+      onClick: () => jumpManage('memories', () => setMemoryQuickFilter('agent'))
+    }, "\u5F85\u590D\u6838 ", summary ? summary.needs_review_memories_count || 0 : 0), React.createElement("span", null, "\xB7"), React.createElement("a", {
+      onClick: () => jumpManage('memories', () => setMemoryQuickFilter('flagged'))
+    }, "\u5B58\u7591 ", summary ? summary.open_flags_count : 0), React.createElement("span", null, "\xB7"), React.createElement("a", {
+      onClick: () => jumpManage('tokens')
+    }, "\u62E6\u622A ", summary ? summary.recent_deny_count : 0)))), React.createElement("div", {
+      className: "ck-canvas"
+    }, React.createElement("div", {
+      className: "ck-canvas-hd"
+    }, React.createElement("div", {
+      className: "ck-canvas-title"
+    }, React.createElement(UIIcon, {
+      name: "DeploymentUnitOutlined"
+    }), React.createElement("span", null, "\u5B9E\u65F6\u6570\u636E\u6D41\u5411\u62D3\u6251"), React.createElement("span", {
+      style: {
+        fontSize: 12,
+        fontWeight: 400,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, "\u63A5\u5165\u7AEF \u2192 \u5B89\u5168\u95F8\u95E8\u4E0E MCP \u8DEF\u7531 \u2192 \u77E5\u8BC6\u5E93\u5B58\u50A8\u6C60")), React.createElement(Space, {
+      size: 6,
+      wrap: true
+    }, React.createElement(Button, {
+      size: "small",
+      icon: React.createElement(UIIcon, {
+        name: "RocketOutlined"
+      }),
+      onClick: () => openBootstrapDrawer()
+    }, "\u5F00\u5DE5\u9884\u89C8"), React.createElement(Button, {
+      size: "small",
+      icon: React.createElement(UIIcon, {
+        name: "BarChartOutlined"
+      }),
+      onClick: () => openInsightsDrawer(30)
+    }, "\u77E5\u8BC6\u6D1E\u5BDF"), React.createElement(Button, {
+      size: "small",
+      onClick: () => switchViewMode('manage')
+    }, "\u5207\u5230\u7BA1\u7406\u89C6\u56FE"))), React.createElement("div", {
+      className: "ck-topology"
+    }, React.createElement("div", {
+      className: "ck-col-stack"
+    }, React.createElement("div", {
+      className: "ck-col-tag"
+    }, React.createElement("span", null, "01 \xB7 \u63A5\u5165\u7AEF"), React.createElement("span", null, agents.length, " Agent")), srcNodes.map(node => React.createElement("div", {
+      key: node.key,
+      className: 'ck-node' + (isSrcActive(node) ? ' ' + pulseStateCls : ''),
+      onClick: node.onClick
+    }, React.createElement("div", {
+      className: "ck-node-head"
+    }, React.createElement("span", {
+      style: {
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap'
+      }
+    }, node.name), React.createElement("span", {
+      className: "ck-num-pill"
+    }, node.badge)), React.createElement("div", {
+      className: "ck-node-meta"
+    }, React.createElement("span", {
+      style: {
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap'
+      }
+    }, node.subLeft), React.createElement("span", {
+      style: {
+        flexShrink: 0
+      }
+    }, node.subRight))))), React.createElement("svg", {
+      className: "ck-svg-bridge",
+      viewBox: "0 0 72 340",
+      preserveAspectRatio: "none"
+    }, srcNodes.map((node, idx) => {
+      const y1 = yForSlot(idx, srcNodes.length);
+      const d = `M 0 ${y1} C 36 ${y1}, 36 170, 72 170`;
+      const active = isSrcActive(node);
+      return React.createElement("g", {
+        key: node.key
+      }, React.createElement("path", {
+        d: d,
+        className: active ? pathActiveCls : 'ck-path-base'
+      }), active && React.createElement("circle", {
+        r: "3.5",
+        fill: particleColor
+      }, React.createElement("animateMotion", {
+        dur: "1.1s",
+        repeatCount: "indefinite",
+        path: d
+      })));
+    })), React.createElement("div", {
+      className: 'ck-hub' + (pulse ? ' ' + pulseStateCls : '')
+    }, React.createElement("div", {
+      className: "ck-hub-title"
+    }, React.createElement("div", null, React.createElement("div", {
+      style: {
+        fontSize: 13,
+        fontWeight: 600,
+        color: 'var(--color-text)'
+      }
+    }, "02 \xB7 Vault Gateway \u4E2D\u67A2"), React.createElement("div", {
+      className: "mono",
+      style: {
+        fontSize: 11,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, "POST /mcp \xB7 /api/vault/*")), React.createElement("span", {
+      className: "ck-num-pill"
+    }, auditLive ? 'LIVE' : 'IDLE')), React.createElement("div", {
+      className: "ck-hub-step"
+    }, React.createElement("span", null, React.createElement("span", {
+      className: "ck-hub-step-idx"
+    }, "01"), "Token SHA-256 \u9274\u6743 & \u6ED1\u7A97\u9650\u6D41"), React.createElement("span", {
+      className: "ck-num-pill"
+    }, "120/m")), React.createElement("div", {
+      className: "ck-hub-step"
+    }, React.createElement("span", null, React.createElement("span", {
+      className: "ck-hub-step-idx"
+    }, "02"), "Scope RBAC & \u5BC6\u94A5\u56DB\u91CD\u95F8\u95E8"), React.createElement("span", {
+      className: "ck-num-pill"
+    }, summary ? summary.recent_deny_count : 0, " \u62D2")), React.createElement("div", {
+      className: "ck-hub-step"
+    }, React.createElement("span", null, React.createElement("span", {
+      className: "ck-hub-step-idx"
+    }, "03"), "FTS5 v3 \u522B\u540D\u68C0\u7D22 & \u6309\u8282\u8BFB\u53D6"), React.createElement("span", {
+      className: "ck-num-pill"
+    }, hitRateStr)), React.createElement("div", {
+      className: "ck-hub-step"
+    }, React.createElement("span", null, React.createElement("span", {
+      className: "ck-hub-step-idx"
+    }, "04"), "\u4E00\u952E\u5F00\u5DE5\u6253\u5305 & \u5BA1\u8BA1\u5E7F\u64AD"), React.createElement("span", {
+      className: "ck-num-pill"
+    }, "WS")), React.createElement("div", {
+      className: "ck-hub-live"
+    }, React.createElement("div", {
+      style: {
+        fontSize: 11,
+        color: 'var(--color-text-tertiary)',
+        marginBottom: 4,
+        display: 'flex',
+        justifyContent: 'space-between'
+      }
+    }, React.createElement("span", null, "\u5F53\u524D\u8FFD\u8E2A\u94FE\u8DEF"), pulse && React.createElement("span", {
+      className: "mono"
+    }, fmtTime(pulse.at).slice(11, 19))), pulse ? React.createElement("div", {
+      style: {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 6,
+        flexWrap: 'wrap'
+      }
+    }, React.createElement("span", {
+      style: {
+        fontSize: 12,
+        color: 'var(--color-text)'
+      }
+    }, React.createElement("strong", null, pulse.actorName), " \u2192 ", React.createElement("span", {
+      className: "mono"
+    }, pulse.action)), React.createElement("span", {
+      className: 'ck-pill ' + (isDeny ? 'deny' : 'allow')
+    }, isDeny ? '拦截' : '放行')) : React.createElement("div", {
+      style: {
+        color: 'var(--color-text-tertiary)'
+      }
+    }, "\u5B9E\u65F6\u76D1\u542C\u4E2D \xB7 \u70B9\u51FB\u4E0B\u65B9\u4E8B\u4EF6\u53EF\u56DE\u653E\u8DEF\u5F84"))), React.createElement("svg", {
+      className: "ck-svg-bridge",
+      viewBox: "0 0 72 340",
+      preserveAspectRatio: "none"
+    }, pools.map((pool, idx) => {
+      const y2 = yForSlot(idx, pools.length);
+      const d = `M 0 170 C 36 170, 36 ${y2}, 72 ${y2}`;
+      const active = !!(pulse && pulse.pool === pool.key);
+      return React.createElement("g", {
+        key: pool.key
+      }, React.createElement("path", {
+        d: d,
+        className: active ? pathActiveCls : 'ck-path-base'
+      }), active && React.createElement("circle", {
+        r: "3.5",
+        fill: particleColor
+      }, React.createElement("animateMotion", {
+        dur: "1.1s",
+        repeatCount: "indefinite",
+        path: d
+      })));
+    })), React.createElement("div", {
+      className: "ck-col-stack"
+    }, React.createElement("div", {
+      className: "ck-col-tag"
+    }, React.createElement("span", null, "03 \xB7 \u5B58\u50A8\u6C60\u4E0E\u51FA\u53E3"), React.createElement("span", null, "\u70B9\u51FB\u76F4\u8FBE")), pools.map(pool => React.createElement("div", {
+      key: pool.key,
+      className: 'ck-node' + (pulse && pulse.pool === pool.key ? ' ' + pulseStateCls : ''),
+      onClick: pool.onClick
+    }, React.createElement("div", {
+      className: "ck-node-head"
+    }, React.createElement("span", null, React.createElement(UIIcon, {
+      name: pool.icon,
+      style: {
+        marginRight: 6,
+        color: 'var(--color-text-secondary)'
+      }
+    }), pool.name), React.createElement("span", {
+      className: "ck-num-pill"
+    }, pool.metric)), React.createElement("div", {
+      className: "ck-node-meta"
+    }, React.createElement("span", null, pool.sub))))))), React.createElement("div", {
+      className: "ck-bottom"
+    }, React.createElement("div", {
+      className: "ck-panel"
+    }, React.createElement("div", {
+      className: "ck-panel-hd"
+    }, React.createElement(Space, {
+      size: 8
+    }, React.createElement("span", {
+      style: {
+        fontSize: 13,
+        fontWeight: 600
+      }
+    }, "\u5B9E\u65F6\u6570\u636E\u6D41\u4E8B\u4EF6"), React.createElement(Segmented, {
+      size: "small",
+      value: cockpitFeedFilter,
+      options: [{
+        value: 'all',
+        label: '全部'
+      }, {
+        value: 'agent',
+        label: '仅 Agent'
+      }, {
+        value: 'deny',
+        label: '仅拦截'
+      }],
+      onChange: setCockpitFeedFilter
+    })), React.createElement(Button, {
+      size: "small",
+      type: "link",
+      style: {
+        padding: 0,
+        height: 'auto'
+      },
+      onClick: () => jumpManage('tokens')
+    }, "\u5B8C\u6574\u5BA1\u8BA1")), filteredFeed.length === 0 ? React.createElement(Empty, {
+      image: Empty.PRESENTED_IMAGE_SIMPLE,
+      description: "\u6682\u65E0\u7B26\u5408\u6761\u4EF6\u7684\u5B9E\u65F6\u8BB0\u5F55"
+    }) : React.createElement("div", {
+      className: "ck-feed-list"
+    }, filteredFeed.map(ev => React.createElement("div", {
+      key: ev.id,
+      className: 'ck-feed-item' + (pulse && pulse.id === ev.id ? ' is-selected' : ''),
+      onClick: () => triggerFlowPulse(ev)
+    }, React.createElement("span", {
+      className: "mono",
+      style: {
+        color: 'var(--color-text-tertiary)'
+      }
+    }, fmtTime(ev.created_at).slice(11, 19)), React.createElement("span", {
+      className: 'ck-pill ' + (ev.actor_type === 'agent_token' ? 'agent' : ''),
+      title: ev.actor_name
+    }, ev.actor_name || ev.actor_type), React.createElement("span", {
+      className: "ck-feed-hide-m",
+      style: {
+        color: 'var(--color-text-tertiary)',
+        textAlign: 'center'
+      }
+    }, "\u2192"), React.createElement("span", {
+      className: "ck-pill ck-feed-hide-m",
+      title: ev.action
+    }, ev.action), React.createElement("span", {
+      style: {
+        color: 'var(--color-text-secondary)',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap'
+      },
+      title: ev.target_name
+    }, ev.target_name || '-'), React.createElement("span", {
+      className: 'ck-pill ' + (ev.decision === 'deny' ? 'deny' : 'allow')
+    }, ev.decision === 'deny' ? '拦截' : '放行'), React.createElement(Button, {
+      size: "small",
+      type: "link",
+      style: {
+        padding: 0,
+        height: 'auto'
+      },
+      onClick: e => {
+        e.stopPropagation();
+        setCockpitEventModal(ev);
+      }
+    }, "\u8BE6\u60C5"))))), React.createElement("div", {
+      className: "ck-panel"
+    }, React.createElement("div", {
+      className: "ck-panel-hd"
+    }, React.createElement("span", {
+      style: {
+        fontSize: 13,
+        fontWeight: 600
+      }
+    }, "\u70ED\u70B9\u8BFB\u53D6 & 0 \u547D\u4E2D\u76F2\u533A"), React.createElement(Button, {
+      size: "small",
+      type: "link",
+      style: {
+        padding: 0,
+        height: 'auto'
+      },
+      onClick: () => openInsightsDrawer(30)
+    }, "\u5168\u90E8\u6D1E\u5BDF")), React.createElement("div", {
+      style: {
+        fontSize: 11,
+        fontWeight: 600,
+        color: 'var(--color-text-tertiary)',
+        letterSpacing: '0.04em'
+      }
+    }, "\u9AD8\u9891\u8BFB\u53D6 TOP 5"), tops.length === 0 ? React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, "\u6682\u65E0\u8BFB\u53D6\u8BB0\u5F55") : tops.slice(0, 5).map(m => {
+      const pct = Math.max(8, Math.round((Number(m.read_count) || 0) / maxRead * 100));
+      return React.createElement("div", {
+        key: m.id,
+        className: "ck-rank-row",
+        onClick: () => openMemoryDetail({
+          id: m.id,
+          slug: m.slug,
+          title: m.title
+        })
+      }, React.createElement("div", {
+        style: {
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: 8
+        }
+      }, React.createElement("span", {
+        style: {
+          fontSize: 12,
+          fontWeight: 600,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap'
+        }
+      }, m.title), React.createElement("span", {
+        className: "ck-num-pill"
+      }, m.read_count, " \u6B21")), React.createElement("div", {
+        className: "ck-bar-track"
+      }, React.createElement("div", {
+        className: "ck-bar-fill",
+        style: {
+          width: pct + '%'
+        }
+      })));
+    }), React.createElement("div", {
+      style: {
+        fontSize: 11,
+        fontWeight: 600,
+        color: 'var(--color-text-tertiary)',
+        letterSpacing: '0.04em',
+        marginTop: 4
+      }
+    }, "0 \u547D\u4E2D\u641C\u7D22\u8BCD\uFF08\u70B9\u51FB\u590D\u5236\u8865\u522B\u540D\uFF09"), zeros.length === 0 ? React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, "\u8FD1 30 \u5929\u65E0 0 \u547D\u4E2D\u641C\u7D22\u76F2\u533A") : React.createElement("div", {
+      style: {
+        display: 'flex',
+        flexWrap: 'wrap',
+        gap: 6
+      }
+    }, zeros.slice(0, 8).map((z, idx) => React.createElement("span", {
+      key: idx,
+      className: "ck-zero-chip",
+      onClick: () => copyText(z.query, '搜索词（可贴入记忆别名）')
+    }, React.createElement("span", null, z.query), React.createElement("span", {
+      className: "mono",
+      style: {
+        fontSize: 11,
+        color: '#d97706'
+      }
+    }, "\xD7", z.count)))))));
+  })() : React.createElement(React.Fragment, null, React.createElement("div", {
     className: "summary-strip"
   }, React.createElement("div", {
     className: "stat-box",
@@ -5230,7 +6219,44 @@ function App() {
         }
       }))
     }]
-  })))), React.createElement(Modal, {
+  }))))), React.createElement(Modal, {
+    title: "\u5B9E\u65F6\u6570\u636E\u6D41\u4E8B\u4EF6\u8BE6\u60C5",
+    open: !!cockpitEventModal,
+    onCancel: () => setCockpitEventModal(null),
+    footer: [React.createElement(Button, {
+      key: "close",
+      onClick: () => setCockpitEventModal(null)
+    }, "\u5173\u95ED")],
+    width: isMobile ? '95vw' : 520
+  }, cockpitEventModal && React.createElement(Descriptions, {
+    bordered: true,
+    size: "small",
+    column: 1
+  }, React.createElement(Descriptions.Item, {
+    label: "\u65F6\u95F4"
+  }, fmtTime(cockpitEventModal.created_at)), React.createElement(Descriptions.Item, {
+    label: "\u8C03\u7528\u65B9"
+  }, renderActorTag(cockpitEventModal.actor_type, cockpitEventModal.actor_name)), React.createElement(Descriptions.Item, {
+    label: "\u52A8\u4F5C"
+  }, React.createElement("span", {
+    className: "code-pill"
+  }, cockpitEventModal.action)), React.createElement(Descriptions.Item, {
+    label: "\u76EE\u6807"
+  }, React.createElement("span", {
+    className: "mono"
+  }, cockpitEventModal.target_type, ":", cockpitEventModal.target_name)), React.createElement(Descriptions.Item, {
+    label: "\u7ED3\u679C"
+  }, cockpitEventModal.decision === 'deny' ? React.createElement(Tag, {
+    color: "error"
+  }, "\u62D2\u7EDD") : React.createElement(Tag, {
+    color: "success"
+  }, "\u653E\u884C")), React.createElement(Descriptions.Item, {
+    label: "\u6765\u6E90 IP"
+  }, React.createElement("span", {
+    className: "mono"
+  }, cockpitEventModal.client_ip || '-')), React.createElement(Descriptions.Item, {
+    label: "\u5907\u6CE8"
+  }, cockpitEventModal.reason || '-'))), React.createElement(Modal, {
     title: "\u5168\u5C40\u8DE8\u5E93\u68C0\u7D22\uFF08\u670D\u52A1\u5668 / \u5171\u4EAB\u8BB0\u5FC6 / \u4EFB\u52A1\u63A5\u529B / Prompt \u6A21\u677F / \u8131\u654F\u5BC6\u94A5\uFF09",
     open: globalSearchOpen,
     onCancel: () => setGlobalSearchOpen(false),
