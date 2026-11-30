@@ -11,6 +11,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -40,6 +42,38 @@ func useRealTemplatesDir(t *testing.T) {
 	t.Helper()
 	old := indexPath
 	indexPath = "templates"
+	t.Cleanup(func() { indexPath = old })
+}
+
+// useTemplateFixtureDir 构造测试专用模板目录：仓库 templates/ 里存在的文件原样复制，
+// 只在本机存在的草稿页（templates/pv-*.html 被 .gitignore 排除，CI 干净检出里没有）生成最小占位页。
+//
+// 兜底路由的访问控制只取决于文件名与登录态（publicTemplatePages / rbacTemplatePages），
+// 与文件内容无关，因此占位页足以锁定行为；这样测试在开发机（有草稿）和 CI（无草稿）上结论一致，
+// 不会再因为"本机多几个未入库的设计草稿"而整条流水线变红。
+func useTemplateFixtureDir(t *testing.T, paths ...string) {
+	t.Helper()
+	dir := t.TempDir()
+	stub := []byte("<!doctype html><html><head><meta charset=\"utf-8\"><title>fixture</title></head><body>fixture</body></html>")
+	for _, p := range paths {
+		name := strings.TrimPrefix(p, "/")
+		if name == "" || name == "." {
+			name = "index.html"
+		}
+		data, err := os.ReadFile(filepath.Join("templates", name))
+		if err != nil {
+			data = stub
+		}
+		dst := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatalf("创建测试模板目录失败: %v", err)
+		}
+		if err := os.WriteFile(dst, data, 0o644); err != nil {
+			t.Fatalf("写入测试模板 %s 失败: %v", name, err)
+		}
+	}
+	old := indexPath
+	indexPath = dir
 	t.Cleanup(func() { indexPath = old })
 }
 
@@ -90,15 +124,15 @@ func TestStaticPageUnauthenticatedPanelPagesRedirect(t *testing.T) {
 // 登录入口与对外分享/下载页必须保持公开，否则未登录访客连登录页和分享链接都打不开。
 func TestStaticPagePublicPagesRemainOpen(t *testing.T) {
 	setupSecurityEnv(t)
-	useRealTemplatesDir(t)
-	h := staticFileHandler()
-
 	publicPaths := []string{
 		"/", "/index.html", "/share.html", "/dl.html", "/download.html",
 		"/audio-share.html", "/pv-share.html", "/pv-share-pw.html", "/pv-share-bad.html",
 		"/mqtt-screen.html",
 		"/ui.css",
 	}
+	useTemplateFixtureDir(t, publicPaths...)
+	h := staticFileHandler()
+
 	for _, p := range publicPaths {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, staticPageReq(nil, p))
@@ -111,11 +145,12 @@ func TestStaticPagePublicPagesRemainOpen(t *testing.T) {
 // 已登录用户访问后台页面必须正常放行——访问控制只挡未登录，不能把功能改坏。
 func TestStaticPageAuthenticatedPanelPagesAllowed(t *testing.T) {
 	setupSecurityEnv(t)
-	useRealTemplatesDir(t)
+	allowed := []string{"/docker.html", "/rbac.html", "/trojan.html", "/files.html", "/pv-c.html"}
+	useTemplateFixtureDir(t, allowed...)
 	h := staticFileHandler()
 	sess := newTestSession("admin")
 
-	for _, p := range []string{"/docker.html", "/rbac.html", "/trojan.html", "/files.html", "/pv-c.html"} {
+	for _, p := range allowed {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, staticPageReq(sess, p))
 		if rec.Code != http.StatusOK {
