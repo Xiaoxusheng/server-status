@@ -2809,3 +2809,93 @@ func TestVaultSessionBootstrapAndHandoffTimeline(t *testing.T) {
 		t.Fatalf("dev-standard-frontend should appear in other_pinned: %s", body)
 	}
 }
+
+// TestVaultInsightsFuzzyHandoffNeedsReviewAndSyncRules 覆盖：
+// 1. AI 修改记忆自动标 needs_review=true，管理员刷新 verified_at 后消除
+// 2. ResolveHandoffFuzzy 支持口语中文名与记忆别名关联匹配接力棒
+// 3. GetVaultInsights 聚合 0 命中搜索词、命中率、高频记忆与多 Agent 活跃度
+// 4. buildVaultRulesMarkdown 生成口语化规则与置顶规范索引
+func TestVaultInsightsFuzzyHandoffNeedsReviewAndSyncRules(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+
+	created, _, err := st.UpsertMemoryByAgent(VaultMemory{
+		Slug:     "server-status-arch",
+		Title:    "服务器监控面板架构",
+		Aliases:  []string{"监控面板", "server-status"},
+		Category: "project",
+		Pinned:   true,
+		Summary:  "单二进制 Go 监控面板说明",
+		Content:  "server-status 端口与部署说明",
+	}, false, "workbuddy-win", "init")
+	if err != nil {
+		t.Fatalf("UpsertMemoryByAgent failed: %v", err)
+	}
+	if !created.NeedsReview {
+		t.Fatalf("expected agent-written memory to have NeedsReview=true")
+	}
+	verified, err := st.UpdateMemoryWithActor(created.ID, VaultMemory{
+		Slug:       created.Slug,
+		Title:      created.Title,
+		Aliases:    created.Aliases,
+		Category:   created.Category,
+		Pinned:     true,
+		Summary:    created.Summary,
+		Content:    created.Content,
+		VerifiedAt: time.Now().UTC().Add(time.Second).Format(time.RFC3339),
+	}, "web_user", "admin", "verify")
+	if err != nil {
+		t.Fatalf("UpdateMemoryWithActor failed: %v", err)
+	}
+	if verified.NeedsReview {
+		t.Fatalf("expected NeedsReview=false after admin verification, got true")
+	}
+
+	if _, _, err := st.UpsertHandoff(VaultHandoff{
+		Project:     "server-status",
+		Title:       "监控面板迭代",
+		Status:      "done",
+		SourceAgent: "zcode-win",
+		Summary:     "完成最新修复",
+	}); err != nil {
+		t.Fatalf("UpsertHandoff failed: %v", err)
+	}
+	h1, fuzzy1, err := st.ResolveHandoffFuzzy("监控面板")
+	if err != nil || !fuzzy1 || h1.Project != "server-status" {
+		t.Fatalf("expected fuzzy match by title to server-status, got h=%v fuzzy=%v err=%v", h1, fuzzy1, err)
+	}
+	h2, fuzzy2, err := st.ResolveHandoffFuzzy("服务器监控面板")
+	if err != nil || !fuzzy2 || h2.Project != "server-status" {
+		t.Fatalf("expected fuzzy match via memory alias/title to server-status, got h=%v fuzzy=%v err=%v", h2, fuzzy2, err)
+	}
+
+	_, plainTok, err := st.CreateToken(VaultTokenInput{
+		Name:   "workbuddy-win",
+		Scopes: []string{"memory:read"},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateToken failed: %v", err)
+	}
+	_ = mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vault_search","arguments":{"query":"监控面板"}}}`)
+	_ = mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vault_search","arguments":{"query":"不存在的神秘词"}}}`)
+	_ = mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vault_search","arguments":{"query":"不存在的神秘词"}}}`)
+	_ = mcpCall(t, mux, plainTok, "", `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"session_bootstrap","arguments":{"project":"监控面板","scene":"backend_go"}}}`)
+
+	rep, err := st.GetVaultInsights(30)
+	if err != nil {
+		t.Fatalf("GetVaultInsights failed: %v", err)
+	}
+	if rep.SearchTotal != 3 || rep.SearchZeroHit != 2 {
+		t.Fatalf("unexpected search stats: total=%d zero=%d", rep.SearchTotal, rep.SearchZeroHit)
+	}
+	if len(rep.ZeroHitQueries) == 0 || rep.ZeroHitQueries[0].Query != "不存在的神秘词" || rep.ZeroHitQueries[0].Count != 2 {
+		t.Fatalf("unexpected zero_hit_queries: %+v", rep.ZeroHitQueries)
+	}
+	if len(rep.AgentActivity) == 0 || rep.AgentActivity[0].AgentName != "workbuddy-win" || rep.AgentActivity[0].CallsCount < 4 {
+		t.Fatalf("unexpected agent_activity: %+v", rep.AgentActivity)
+	}
+
+	md := buildVaultRulesMarkdown(st)
+	if !strings.Contains(md, "session_bootstrap") || !strings.Contains(md, "server-status-arch") {
+		t.Fatalf("unexpected rules markdown: %s", md)
+	}
+}

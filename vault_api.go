@@ -63,6 +63,8 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	// Agent 记忆变更每日 Diff 日报
 	mux.HandleFunc("GET /api/vault/digest/preview", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultDigestPreviewHandler))))
 	mux.HandleFunc("GET /api/vault/bootstrap/preview", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultBootstrapPreviewHandler))))
+	mux.HandleFunc("GET /api/vault/insights", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultInsightsHandler))))
+	mux.HandleFunc("GET /api/vault/rules-bundle", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultRulesBundleHandler))))
 	mux.HandleFunc("PUT /api/vault/digest/config", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDigestConfigHandler))))
 	mux.HandleFunc("POST /api/vault/digest/send", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDigestSendHandler))))
 
@@ -1075,4 +1077,34 @@ func vaultBootstrapPreviewHandler(w http.ResponseWriter, r *http.Request) {
 	includeFull := r.URL.Query().Get("include_full") != "0"
 	data, _ := buildSessionBootstrapData(project, scene, includeFull, false, nil)
 	writeJSON(w, http.StatusOK, "ok", data)
+}
+
+// vaultInsightsHandler 返回最近 N 天 0 命中搜索词、命中率、高频读取记忆与多 Agent 活跃度
+func vaultInsightsHandler(w http.ResponseWriter, r *http.Request) {
+	if !vaultRequireStore(w) {
+		return
+	}
+	days := 30
+	if raw := strings.TrimSpace(r.URL.Query().Get("days")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			days = v
+		}
+	}
+	rep, err := vaultStore.GetVaultInsights(days)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", rep)
+}
+
+// vaultRulesBundleHandler 返回当前知识库的口语化规则 Markdown 与 MCP 接入地址，供 Web 面板一键复制
+func vaultRulesBundleHandler(w http.ResponseWriter, r *http.Request) {
+	if !vaultRequireStore(w) {
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", map[string]interface{}{
+		"markdown": buildVaultRulesMarkdown(vaultStore),
+		"mcp_url":  vaultMCPPublicURL(r),
+	})
 }

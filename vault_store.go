@@ -128,6 +128,7 @@ type VaultMemory struct {
 	LastReadAt     string            `json:"last_read_at,omitempty"`
 	VerifiedAt     string            `json:"verified_at,omitempty"`
 	TTLDays        int               `json:"ttl_days,omitempty"`
+	NeedsReview    bool              `json:"needs_review,omitempty"`
 	OpenFlagsCount int               `json:"open_flags_count"`
 	OpenFlags      []VaultMemoryFlag `json:"open_flags,omitempty"`
 	CreatedAt      string            `json:"created_at"`
@@ -312,6 +313,7 @@ type VaultSummary struct {
 	ServersCount              int    `json:"servers_count"`
 	MemoriesCount             int    `json:"memories_count"`
 	LockedMemoriesCount       int    `json:"locked_memories_count"`
+	NeedsReviewMemoriesCount  int    `json:"needs_review_memories_count"`
 	FlaggedMemoriesCount      int    `json:"flagged_memories_count"`
 	OpenFlagsCount            int    `json:"open_flags_count"`
 	ActiveHandoffsCount       int    `json:"active_handoffs_count"`
@@ -1296,7 +1298,18 @@ func scanVaultMemory(scan func(dest ...interface{}) error) (*VaultMemory, error)
 	m.Aliases = vaultUnmarshalStringSlice(aliasesJSON)
 	m.Pinned = pinned != 0
 	m.Locked = locked != 0
+	vaultApplyReviewState(&m)
 	return &m, nil
+}
+
+// vaultApplyReviewState 统一派生“AI 写入但尚未经管理员复核”标记（内存态字段，不落库）；
+// 判定口径与 Summary/GetVaultInsights 的 SQL 保持一致，避免不同读路径给出矛盾结论。
+func vaultApplyReviewState(m *VaultMemory) {
+	if m == nil {
+		return
+	}
+	m.NeedsReview = m.UpdatedByType == "agent_token" &&
+		(strings.TrimSpace(m.VerifiedAt) == "" || m.VerifiedAt < m.UpdatedAt)
 }
 
 const vaultMemorySelectCols = `
@@ -1461,6 +1474,8 @@ func (s *VaultStore) CreateMemoryWithActor(in VaultMemory, actorType, actorName 
 		}
 		return nil, err
 	}
+	// 返回前补派生标记：创建路径不经 scanVaultMemory，不补会漏掉 AI 写入待复核标记
+	vaultApplyReviewState(&in)
 	return &in, nil
 }
 
@@ -3967,6 +3982,7 @@ func (s *VaultStore) Summary() (*VaultSummary, error) {
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_servers`).Scan(&sum.ServersCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memories`).Scan(&sum.MemoriesCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memories WHERE locked = 1`).Scan(&sum.LockedMemoriesCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memories WHERE updated_by_type = 'agent_token' AND (verified_at = '' OR verified_at < updated_at)`).Scan(&sum.NeedsReviewMemoriesCount)
 	_ = s.db.QueryRow(`SELECT COUNT(DISTINCT memory_id) FROM vault_memory_flags WHERE status = 'open'`).Scan(&sum.FlaggedMemoriesCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memory_flags WHERE status = 'open'`).Scan(&sum.OpenFlagsCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_handoffs WHERE status NOT IN ('done', 'archived')`).Scan(&sum.ActiveHandoffsCount)
@@ -3993,4 +4009,243 @@ func (s *VaultStore) Summary() (*VaultSummary, error) {
 	dayAgo := now.Add(-24 * time.Hour).Format(time.RFC3339)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_access_logs WHERE decision = 'deny' AND created_at >= ?`, dayAgo).Scan(&sum.RecentDenyCount)
 	return sum, nil
+}
+
+// ==================== 项目模糊匹配与知识库洞察统计 ====================
+
+// ResolveHandoffFuzzy 按精确标识或口语模糊匹配定位项目接力棒：
+// 1. 先按 project/id 精确查找；
+// 2. 回退按所有接力棒的 project/title/summary/branch 子串匹配；
+// 3. 仍未命中时，通过记忆库的 title/aliases/tags 关联匹配（例如口语“服务器监控面板”→ 关联到 server-status）。
+func (s *VaultStore) ResolveHandoffFuzzy(query string) (*VaultHandoff, bool, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, false, vaultErrInvalidArg
+	}
+	if h, err := s.GetHandoff(q); err == nil && h != nil {
+		return h, false, nil
+	}
+	all, err := s.ListHandoffs("", "", 100)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(all) == 0 {
+		return nil, false, vaultErrNotFound
+	}
+	lq := strings.ToLower(q)
+	bestIdx := -1
+	bestScore := 0
+	for i, h := range all {
+		score := 0
+		lp := strings.ToLower(h.Project)
+		lt := strings.ToLower(h.Title)
+		ls := strings.ToLower(h.Summary)
+		lb := strings.ToLower(h.Branch)
+		if lp == lq {
+			score = 100
+		} else if strings.Contains(lp, lq) || strings.Contains(lq, lp) {
+			score = 70
+		} else if strings.Contains(lt, lq) {
+			score = 60
+		} else if strings.Contains(ls, lq) || strings.Contains(lb, lq) {
+			score = 40
+		}
+		if score > bestScore {
+			bestScore = score
+			bestIdx = i
+		}
+	}
+	if bestIdx >= 0 {
+		matched := all[bestIdx]
+		return &matched, true, nil
+	}
+
+	if mems, merr := s.ListMemoriesFiltered("", "", q, false, false, "", 20); merr == nil && len(mems) > 0 {
+		for _, m := range mems {
+			hay := strings.ToLower(m.Slug + " " + m.Title + " " + strings.Join(m.Aliases, " ") + " " + strings.Join(m.Tags, " "))
+			for i, h := range all {
+				lp := strings.ToLower(strings.TrimSpace(h.Project))
+				if lp != "" && strings.Contains(hay, lp) {
+					matched := all[i]
+					return &matched, true, nil
+				}
+			}
+		}
+	}
+	return nil, false, vaultErrNotFound
+}
+
+// VaultZeroHitQuery 0 命中搜索词聚合项（数据驱动发现缺失别名或文档盲区）
+type VaultZeroHitQuery struct {
+	Query     string `json:"query"`
+	Count     int    `json:"count"`
+	LastAt    string `json:"last_at"`
+	LastActor string `json:"last_actor,omitempty"`
+}
+
+// VaultTopMemory 高频读取记忆排行项
+type VaultTopMemory struct {
+	ID          string `json:"id"`
+	Slug        string `json:"slug"`
+	Title       string `json:"title"`
+	ReadCount   int    `json:"read_count"`
+	LastReadAt  string `json:"last_read_at,omitempty"`
+	NeedsReview bool   `json:"needs_review,omitempty"`
+}
+
+// VaultAgentActivity 多 Agent 实时协作活动项
+type VaultAgentActivity struct {
+	AgentName   string `json:"agent_name"`
+	CallsCount  int    `json:"calls_count"`
+	LastAt      string `json:"last_at"`
+	LastAction  string `json:"last_action"`
+	LastTarget  string `json:"last_target,omitempty"`
+	LastProject string `json:"last_project,omitempty"`
+}
+
+// VaultInsightsReport 知识库检索命中率、0 命中词、高频记忆与多 Agent 活跃度报告
+type VaultInsightsReport struct {
+	Days            int                  `json:"days"`
+	SearchTotal     int                  `json:"search_total"`
+	SearchZeroHit   int                  `json:"search_zero_hit"`
+	SearchHitRate   float64              `json:"search_hit_rate"`
+	ZeroHitQueries  []VaultZeroHitQuery  `json:"zero_hit_queries"`
+	TopReadMemories []VaultTopMemory     `json:"top_read_memories"`
+	AgentActivity   []VaultAgentActivity `json:"agent_activity"`
+}
+
+// GetVaultInsights 聚合最近 N 天审计流水与记忆热度，供面板洞察看板与多 Agent 状态条展示。
+func (s *VaultStore) GetVaultInsights(days int) (*VaultInsightsReport, error) {
+	if days <= 0 {
+		days = 30
+	}
+	if days > 365 {
+		days = 365
+	}
+	since := time.Now().UTC().AddDate(0, 0, -days).Format(time.RFC3339)
+	rep := &VaultInsightsReport{
+		Days:            days,
+		ZeroHitQueries:  []VaultZeroHitQuery{},
+		TopReadMemories: []VaultTopMemory{},
+		AgentActivity:   []VaultAgentActivity{},
+	}
+
+	rows, err := s.db.Query(`
+		SELECT actor_name, target_name, reason, created_at
+		FROM vault_access_logs
+		WHERE action = 'mcp.search' AND created_at >= ?
+		ORDER BY created_at DESC`, since)
+	if err != nil {
+		return nil, err
+	}
+	zeroMap := make(map[string]*VaultZeroHitQuery)
+	for rows.Next() {
+		var actor, target, reason, createdAt string
+		if err := rows.Scan(&actor, &target, &reason, &createdAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rep.SearchTotal++
+		if strings.Contains(reason, "hits=0") {
+			rep.SearchZeroHit++
+			q := strings.TrimSpace(target)
+			if q == "" {
+				continue
+			}
+			key := strings.ToLower(q)
+			if cur, ok := zeroMap[key]; ok {
+				cur.Count++
+			} else {
+				zeroMap[key] = &VaultZeroHitQuery{
+					Query:     q,
+					Count:     1,
+					LastAt:    createdAt,
+					LastActor: actor,
+				}
+			}
+		}
+	}
+	rows.Close()
+	if rep.SearchTotal > 0 {
+		rep.SearchHitRate = float64(rep.SearchTotal-rep.SearchZeroHit) * 100.0 / float64(rep.SearchTotal)
+	}
+	for _, z := range zeroMap {
+		rep.ZeroHitQueries = append(rep.ZeroHitQueries, *z)
+	}
+	sort.Slice(rep.ZeroHitQueries, func(i, j int) bool {
+		if rep.ZeroHitQueries[i].Count != rep.ZeroHitQueries[j].Count {
+			return rep.ZeroHitQueries[i].Count > rep.ZeroHitQueries[j].Count
+		}
+		return rep.ZeroHitQueries[i].LastAt > rep.ZeroHitQueries[j].LastAt
+	})
+	if len(rep.ZeroHitQueries) > 20 {
+		rep.ZeroHitQueries = rep.ZeroHitQueries[:20]
+	}
+
+	mRows, err := s.db.Query(`
+		SELECT id, slug, title, read_count, last_read_at, updated_by_type, verified_at, updated_at
+		FROM vault_memories
+		WHERE read_count > 0
+		ORDER BY read_count DESC, last_read_at DESC
+		LIMIT 10`)
+	if err != nil {
+		return nil, err
+	}
+	for mRows.Next() {
+		var item VaultTopMemory
+		var updType, verAt, updAt string
+		if err := mRows.Scan(&item.ID, &item.Slug, &item.Title, &item.ReadCount, &item.LastReadAt, &updType, &verAt, &updAt); err != nil {
+			mRows.Close()
+			return nil, err
+		}
+		item.NeedsReview = updType == "agent_token" && (strings.TrimSpace(verAt) == "" || verAt < updAt)
+		rep.TopReadMemories = append(rep.TopReadMemories, item)
+	}
+	mRows.Close()
+
+	aRows, err := s.db.Query(`
+		SELECT actor_name, action, target_type, target_name, created_at
+		FROM vault_access_logs
+		WHERE actor_type = 'agent_token' AND created_at >= ?
+		ORDER BY created_at DESC`, since)
+	if err != nil {
+		return nil, err
+	}
+	agentMap := make(map[string]*VaultAgentActivity)
+	for aRows.Next() {
+		var actor, action, ttype, target, createdAt string
+		if err := aRows.Scan(&actor, &action, &ttype, &target, &createdAt); err != nil {
+			aRows.Close()
+			return nil, err
+		}
+		actor = strings.TrimSpace(actor)
+		if actor == "" {
+			continue
+		}
+		cur, ok := agentMap[actor]
+		if !ok {
+			cur = &VaultAgentActivity{
+				AgentName:  actor,
+				LastAt:     createdAt,
+				LastAction: action,
+				LastTarget: target,
+			}
+			agentMap[actor] = cur
+		}
+		cur.CallsCount++
+		if cur.LastProject == "" && target != "" && target != "*" {
+			if ttype == "handoff" || action == "mcp.session_bootstrap" || action == "mcp.save_handoff" || action == "mcp.get_handoff" {
+				cur.LastProject = target
+			}
+		}
+	}
+	aRows.Close()
+	for _, a := range agentMap {
+		rep.AgentActivity = append(rep.AgentActivity, *a)
+	}
+	sort.Slice(rep.AgentActivity, func(i, j int) bool {
+		return rep.AgentActivity[i].LastAt > rep.AgentActivity[j].LastAt
+	})
+
+	return rep, nil
 }

@@ -948,9 +948,14 @@ func buildSessionBootstrapData(project, scene string, includeFull, recordRead bo
 
 	// 1. 项目最新接力棒（不限状态：即使刚标 done/archived 也能看到收尾内容与最近 5 次时间线）
 	if project != "" {
-		if h, herr := vaultStore.GetHandoff(project); herr == nil && h != nil {
+		if h, fuzzy, herr := vaultStore.ResolveHandoffFuzzy(project); herr == nil && h != nil {
 			resp["handoff"] = h
 			totalChars += len([]rune(h.Summary)) + len([]rune(h.Notes))
+			if fuzzy {
+				resp["matched_project"] = h.Project
+				resp["fuzzy_matched"] = true
+				project = h.Project
+			}
 		}
 	} else if active, herr := vaultStore.ListHandoffs("active", "", 3); herr == nil && len(active) > 0 {
 		resp["active_handoffs"] = active
@@ -1666,12 +1671,16 @@ func execMCPGetHandoff(ctx context.Context, raw json.RawMessage, tok *VaultToken
 	if key == "" {
 		return mcpToolJSON(map[string]string{"error": "project 参数不能为空"}, true)
 	}
-	h, err := vaultStore.GetHandoff(key)
+	h, fuzzy, err := vaultStore.ResolveHandoffFuzzy(key)
 	if err != nil {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_handoff", "handoff", key, "deny", "not_found", false)
 		return mcpToolJSON(map[string]string{"error": "未找到对应项目任务接力棒: " + key}, true)
 	}
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_handoff", "handoff", h.Project, "allow", "", false)
+	reason := ""
+	if fuzzy {
+		reason = "fuzzy_from=" + key
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_handoff", "handoff", h.Project, "allow", reason, false)
 	return mcpToolJSON(h, false)
 }
 
@@ -2029,7 +2038,7 @@ func execMCPGetSecret(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 
 func runVaultCLI(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: server-status vault-cli <token-create|token-temp|server-upsert|memory-upsert|memory-lock|memory-audit|prompt-upsert|secret-unused|memory-cold|audit-archive-stats|backup|backup-list|backup-restore> ...")
+		fmt.Fprintln(os.Stderr, "用法: server-status vault-cli <token-create|token-temp|sync-rules|server-upsert|memory-upsert|memory-lock|memory-audit|prompt-upsert|secret-unused|memory-cold|audit-archive-stats|backup|backup-list|backup-restore> ...")
 		return 2
 	}
 	st, err := NewVaultStore(dataRoot() + string(os.PathSeparator) + "agent_vault.db")
@@ -2076,6 +2085,39 @@ func runVaultCLI(args []string) int {
 			"ttl":         ttl.String(),
 			"expires_at":  tok.ExpiresAt,
 		})
+		return 0
+
+	case "sync-rules":
+		// 用法: vault-cli sync-rules [--out=AGENTS.md | --claude]
+		outPath := "AGENTS.md"
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			switch {
+			case a == "--claude":
+				outPath = filepath.Join(".claude", "rules", "home-vault.md")
+			case strings.HasPrefix(a, "--out="):
+				if v := strings.TrimSpace(strings.TrimPrefix(a, "--out=")); v != "" {
+					outPath = v
+				}
+			case a == "--out" && i+1 < len(args):
+				i++
+				if v := strings.TrimSpace(args[i]); v != "" {
+					outPath = v
+				}
+			}
+		}
+		content := buildVaultRulesMarkdown(st)
+		if dir := filepath.Dir(outPath); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				fmt.Fprintf(os.Stderr, "创建目录失败: %v\n", err)
+				return 1
+			}
+		}
+		if err := os.WriteFile(outPath, []byte(content), 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "写入规则文件失败: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(os.Stderr, "已同步 Home-Vault 规则到 %s（%d 字节）\n", outPath, len(content))
 		return 0
 
 	case "server-upsert":
@@ -2399,4 +2441,40 @@ func issueTempVaultToken(st *VaultStore, args []string) (*VaultToken, string, ti
 		return nil, "", 0, err
 	}
 	return tok, plain, ttl, nil
+}
+
+// buildVaultRulesMarkdown 生成可直接写入 AGENTS.md 或 .claude/rules/home-vault.md 的规则文件，
+// 汇总知识库口语化协作约定与当前置顶总纲/子规范索引（供 vault-cli sync-rules 与 Web 一键复制共用）。
+func buildVaultRulesMarkdown(st *VaultStore) string {
+	var b strings.Builder
+	b.WriteString("# Home-Vault 跨 Agent 协作规则\n\n")
+	b.WriteString("> 由 `home-vault` 自动生成，支持直接用口语对话触发，无需记住函数名。\n\n")
+	b.WriteString("## 口语触发与协作闭环\n")
+	b.WriteString("1. **新会话开工 / 查项目进度与规范**：当用户说“看下项目进度和规范”“继续做 xxx”或新开窗口涉及本地项目/运维时，优先调用 `session_bootstrap(project=当前目录名或用户口语项目名, scene=backend_go|frontend|testing|ops|fullstack)`，1 次拉取接力棒（含历史时间线）、总纲与对应场景子规范。\n")
+	b.WriteString("2. **长对话防遗忘**：感觉上下文被压缩或用户提醒“忘了规范”时，重调一次 `session_bootstrap` 恢复上下文。\n")
+	b.WriteString("3. **省流查记忆**：查长记忆优先 `get_memory(slug, outline_only=true)` 看大纲，再用 `section` 只读需要的小节；多条规范用 `get_memory(slugs=[...])` 一次拉回。\n")
+	b.WriteString("4. **收尾交接与沉淀**：阶段完成、准备切 Agent 或用户说“存一下进度/交接记录”时，调用 `save_handoff` 更新进度（自动保留最近 5 次历史时间线）；遇到长期复用的踩坑经验调用 `upsert_memory` 沉淀；遇锁定条目冲突用 `flag_memory` 吹哨。\n")
+	b.WriteString("5. **事实红线**：记忆仅作线索，源码/端口/线上实况永远高于记忆；严禁将明文密码、Token 或私钥写入共享记忆或代码仓库。\n")
+
+	if st != nil {
+		if all, err := st.ListMemoriesFiltered("", "", "", false, false, "", 100); err == nil {
+			var pinned []VaultMemory
+			for _, m := range all {
+				if m.Pinned {
+					pinned = append(pinned, m)
+				}
+			}
+			if len(pinned) > 0 {
+				b.WriteString("\n## 当前置顶规范索引\n")
+				for _, m := range pinned {
+					line := fmt.Sprintf("- `%s`：**%s**", m.Slug, m.Title)
+					if s := strings.TrimSpace(m.Summary); s != "" {
+						line += " — " + s
+					}
+					b.WriteString(line + "\n")
+				}
+			}
+		}
+	}
+	return b.String()
 }
