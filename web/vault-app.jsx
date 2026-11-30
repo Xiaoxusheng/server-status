@@ -959,8 +959,12 @@
 
             const openPromoteInbox = useCallback((item) => {
                 if (!item) return;
-                const created = String(item.created_at || '').slice(0, 10).replace(/-/g, '');
-                const stamp = created || String(Date.now()).slice(0, 8);
+                // 带上时分且按本地时区：同项目同一天可能有多条线索，只用日期会让第二条覆盖第一条的记忆正文
+                const d = new Date(item.created_at || '');
+                const pad2 = (n) => String(n).padStart(2, '0');
+                const stamp = Number.isNaN(d.getTime())
+                    ? String(Date.now()).slice(0, 8)
+                    : `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}`;
                 const proj = String(item.project || 'inbox').trim().toLowerCase()
                     .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-').replace(/^-+|-+$/g, '') || 'inbox';
                 const firstLine = String(item.summary || '').split('\n').map(s => s.trim()).find(Boolean) || '';
