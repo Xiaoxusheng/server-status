@@ -87,7 +87,7 @@
 
         const fmtTime = (s) => s ? new Date(s).toLocaleString('zh-CN', { hour12: false }) : '-';
 
-        const VALID_TABS = ['servers', 'memories', 'handoffs', 'prompts', 'secrets', 'tokens'];
+        const VALID_TABS = ['servers', 'memories', 'inbox', 'handoffs', 'prompts', 'secrets', 'tokens'];
         const readTabFromHash = () => {
             const h = (window.location.hash || '').replace(/^#/, '').trim();
             return VALID_TABS.includes(h) ? h : 'servers';
@@ -185,6 +185,11 @@
 
         const envMeta = (env) => ENV_OPTIONS.find(x => x.value === env) || { label: env, color: 'default' };
         const catMeta = (cat) => CATEGORY_OPTIONS.find(x => x.value === cat) || { label: cat, color: 'default' };
+        const inboxMeta = (st) => (
+            st === 'promoted' ? { label: '已转正', color: 'green' }
+                : st === 'dismissed' ? { label: '已忽略', color: 'default' }
+                    : { label: '待提炼', color: 'gold' }
+        );
         const secTypeLabel = (t) => (SECRET_TYPE_OPTIONS.find(x => x.value === t) || { label: t }).label;
 
         const isSecretExpiringSoon = (sec) => {
@@ -603,6 +608,20 @@
             const [handoffQuery, setHandoffQuery] = useState('');
             const debouncedHandoffQuery = useDebouncedValue(handoffQuery, 300);
 
+            // 收件箱：会话结束 Hook 上报的待提炼线索，先落候选池，人工确认后才转正为共享记忆
+            const [inboxItems, setInboxItems] = useState([]);
+            const [inboxLoading, setInboxLoading] = useState(false);
+            const [inboxStatus, setInboxStatus] = useState('pending');
+            const [inboxQuery, setInboxQuery] = useState('');
+            const debouncedInboxQuery = useDebouncedValue(inboxQuery, 300);
+            const [inboxPendingCount, setInboxPendingCount] = useState(0);
+            const [inboxDetail, setInboxDetail] = useState(null);
+            const [promoteItem, setPromoteItem] = useState(null);
+            const [promoteSaving, setPromoteSaving] = useState(false);
+            const [promoteAppend, setPromoteAppend] = useState(false);
+            const [hookGuideOpen, setHookGuideOpen] = useState(false);
+            const [promoteForm] = Form.useForm();
+
             const [prompts, setPrompts] = useState([]);
             const [promptsLoading, setPromptsLoading] = useState(false);
             const [promptCategory, setPromptCategory] = useState(undefined);
@@ -907,6 +926,109 @@
                 }
             }, [auditDecision, debouncedAuditQuery]);
 
+            const loadInbox = useCallback(async () => {
+                const seq = listSeqRef.current.inbox = (listSeqRef.current.inbox || 0) + 1;
+                setInboxLoading(true);
+                try {
+                    const qs = new URLSearchParams({ limit: '100' });
+                    if (inboxStatus) qs.set('status', inboxStatus);
+                    const data = await api('/api/vault/inbox?' + qs.toString());
+                    if (listSeqRef.current.inbox !== seq) return;
+                    const items = (data && Array.isArray(data.items)) ? data.items : [];
+                    setInboxItems(items);
+                    if (inboxStatus === 'pending') setInboxPendingCount(items.length);
+                } catch (e) {
+                    if (listSeqRef.current.inbox !== seq) return;
+                    message.error(e.message);
+                } finally {
+                    if (listSeqRef.current.inbox === seq) setInboxLoading(false);
+                }
+            }, [inboxStatus]);
+
+            // 列表只带摘要（避免 100 条 × 16KB 原始载荷拖慢首屏），点详情时再单独拉取一次完整记录
+            const openInboxDetail = useCallback(async (item) => {
+                if (!item) return;
+                setInboxDetail(item);
+                try {
+                    const full = await api('/api/vault/inbox/' + encodeURIComponent(item.id));
+                    if (full && full.id) {
+                        setInboxDetail(prev => (prev && prev.id === full.id ? { ...prev, ...full } : prev));
+                    }
+                } catch (e) { /* 详情拉取失败时保留列表已有的摘要信息 */ }
+            }, []);
+
+            const openPromoteInbox = useCallback((item) => {
+                if (!item) return;
+                const created = String(item.created_at || '').slice(0, 10).replace(/-/g, '');
+                const stamp = created || String(Date.now()).slice(0, 8);
+                const proj = String(item.project || 'inbox').trim().toLowerCase()
+                    .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-').replace(/^-+|-+$/g, '') || 'inbox';
+                const firstLine = String(item.summary || '').split('\n').map(s => s.trim()).find(Boolean) || '';
+                setPromoteItem(item);
+                setPromoteAppend(false);
+                promoteForm.setFieldsValue({
+                    slug: 'capture-' + proj + '-' + stamp,
+                    title: firstLine ? firstLine.slice(0, 40) : ((item.project || '会话') + ' 会话线索'),
+                    category: 'note',
+                    tags: item.project ? [item.project] : [],
+                    summary: String(item.summary || '').replace(/\s+/g, ' ').slice(0, 120),
+                    content: String(item.summary || '').trim(),
+                    note: ''
+                });
+            }, [promoteForm]);
+
+            const submitPromoteInbox = useCallback(async () => {
+                if (!promoteItem) return;
+                let values;
+                try { values = await promoteForm.validateFields(); } catch (e) { return; }
+                setPromoteSaving(true);
+                try {
+                    await api('/api/vault/inbox/' + encodeURIComponent(promoteItem.id) + '/promote', 'POST', {
+                        slug: String(values.slug || '').trim(),
+                        title: String(values.title || '').trim(),
+                        category: values.category || 'note',
+                        tags: values.tags || [],
+                        summary: String(values.summary || '').trim(),
+                        content: values.content || '',
+                        append_mode: !!promoteAppend,
+                        note: String(values.note || '').trim()
+                    });
+                    message.success(promoteAppend ? '已追加进共享记忆并归档该线索' : '已转正为共享记忆');
+                    setPromoteItem(null);
+                    loadInbox();
+                    loadMemories();
+                    loadSummary();
+                } catch (e) {
+                    message.error(e.message);
+                } finally {
+                    setPromoteSaving(false);
+                }
+            }, [promoteItem, promoteForm, promoteAppend, loadInbox, loadMemories, loadSummary]);
+
+            const dismissInboxItem = useCallback(async (item) => {
+                if (!item) return;
+                try {
+                    await api('/api/vault/inbox/' + encodeURIComponent(item.id) + '/dismiss', 'POST', { note: '' });
+                    message.success('已忽略该线索');
+                    if (inboxDetail && inboxDetail.id === item.id) setInboxDetail(null);
+                    loadInbox();
+                } catch (e) {
+                    message.error(e.message);
+                }
+            }, [inboxDetail, loadInbox]);
+
+            const deleteInboxItem = useCallback(async (item) => {
+                if (!item) return;
+                try {
+                    await api('/api/vault/inbox/' + encodeURIComponent(item.id), 'DELETE');
+                    message.success('已删除该线索');
+                    if (inboxDetail && inboxDetail.id === item.id) setInboxDetail(null);
+                    loadInbox();
+                } catch (e) {
+                    message.error(e.message);
+                }
+            }, [inboxDetail, loadInbox]);
+
             // 整库备份状态（本地快照 + 可选云盘）
             const [backupInfo, setBackupInfo] = useState({ loading: false, files: [], config: null, encrypted: false, dir: '' });
             const [backupRunning, setBackupRunning] = useState(false);
@@ -1087,12 +1209,14 @@
                 loadPrompts();
                 loadSecrets();
                 loadTokensAndAudit();
-            }, [loadSummary, loadServers, loadMemories, loadHandoffs, loadPrompts, loadSecrets, loadTokensAndAudit]);
+                loadInbox();
+            }, [loadSummary, loadServers, loadMemories, loadHandoffs, loadPrompts, loadSecrets, loadTokensAndAudit, loadInbox]);
 
             useEffect(() => { if (auth.ok && canView) loadSummary(); }, [auth.ok, canView, loadSummary]);
             useEffect(() => { if (auth.ok && canView) loadServers(); }, [auth.ok, canView, loadServers]);
             useEffect(() => { if (auth.ok && canView) loadMemories(); }, [auth.ok, canView, loadMemories]);
             useEffect(() => { if (auth.ok && canView) loadHandoffs(); }, [auth.ok, canView, loadHandoffs]);
+            useEffect(() => { if (auth.ok && canView) loadInbox(); }, [auth.ok, canView, loadInbox]);
             useEffect(() => { if (auth.ok && canView) loadPrompts(); }, [auth.ok, canView, loadPrompts]);
             useEffect(() => { if (auth.ok && canView) loadSecrets(); }, [auth.ok, canView, loadSecrets]);
             useEffect(() => { if (auth.ok && canView) loadTokensAndAudit(); }, [auth.ok, canView, loadTokensAndAudit]);
@@ -1122,6 +1246,16 @@
                 secrets.forEach(sec => (sec.tags || []).forEach(t => s.add(t)));
                 return Array.from(s).sort();
             }, [secrets]);
+
+            const inboxFiltered = useMemo(() => {
+                const q = debouncedInboxQuery.trim().toLowerCase();
+                if (!q) return inboxItems;
+                return inboxItems.filter(it => {
+                    const hay = [it.summary, it.project, it.source_agent, it.cwd, it.session_id, it.hook_event]
+                        .join(' ').toLowerCase();
+                    return hay.indexOf(q) >= 0;
+                });
+            }, [inboxItems, debouncedInboxQuery]);
 
             const displayedSecrets = useMemo(() => {
                 return secrets.filter(sec => {
@@ -2300,6 +2434,70 @@
                 }
             ];
 
+            const inboxColumns = [
+                {
+                    title: '待提炼线索',
+                    key: 'summary',
+                    render: (_, r) => (
+                        <div>
+                            <Space size={6} wrap>
+                                <Tag color={inboxMeta(r.status).color}>{inboxMeta(r.status).label}</Tag>
+                                {r.project && <span className="code-pill">{r.project}</span>}
+                            </Space>
+                            <div className="inbox-summary-line">{r.summary || '（无摘要，仅采集到会话路径）'}</div>
+                            <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginTop: 2 }}>
+                                Hook：{r.hook_event || '-'}
+                                {r.promoted_memory_id ? ' · 已转正记忆 ' + r.promoted_memory_id : ''}
+                            </div>
+                        </div>
+                    )
+                },
+                {
+                    title: '来源 Agent',
+                    key: 'agent',
+                    width: 180,
+                    render: (_, r) => (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                            {r.source_agent
+                                ? <Tag color="purple" style={{ width: 'fit-content' }}>{r.source_agent}</Tag>
+                                : <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>未知来源</span>}
+                            {r.cwd && <span className="mono inbox-cwd" title={r.cwd}>{r.cwd}</span>}
+                        </div>
+                    )
+                },
+                {
+                    title: '采集时间',
+                    dataIndex: 'created_at',
+                    width: 160,
+                    render: v => <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>{fmtTime(v)}</span>
+                },
+                {
+                    title: '操作',
+                    key: 'act',
+                    width: 235,
+                    render: (_, r) => (
+                        <Space size={4} wrap>
+                            {canManage && r.status === 'pending' && (
+                                <Button size="small" type="primary" ghost icon={<UIIcon name="CheckCircleOutlined" />} onClick={() => openPromoteInbox(r)}>转正</Button>
+                            )}
+                            <Tooltip title="查看完整线索与原始上报载荷">
+                                <Button size="small" icon={<UIIcon name="EyeOutlined" />} onClick={() => openInboxDetail(r)} />
+                            </Tooltip>
+                            {canManage && r.status === 'pending' && (
+                                <Popconfirm title="确认忽略这条线索？" onConfirm={() => dismissInboxItem(r)}>
+                                    <Button size="small" icon={<UIIcon name="StopOutlined" />} />
+                                </Popconfirm>
+                            )}
+                            {canManage && (
+                                <Popconfirm title="确认彻底删除该线索？" onConfirm={() => deleteInboxItem(r)}>
+                                    <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} />
+                                </Popconfirm>
+                            )}
+                        </Space>
+                    )
+                }
+            ];
+
             const promptColumns = [
                 {
                     title: '模板名称 / 说明',
@@ -3403,6 +3601,89 @@
                                                                 scroll={{ x: 850 }}
                                                                 pagination={{ defaultPageSize: 15, hideOnSinglePage: true }}
                                                                 locale={{ emptyText: <Empty description="暂无共享记忆，适合沉淀项目档案、开发规范与个人偏好" /> }}
+                                                            />
+                                                        )}
+                                                    </div>
+                                                )
+                                            },
+                                            {
+                                                key: 'inbox',
+                                                label: tabLabel('待提炼收件箱', '收件', inboxPendingCount),
+                                                children: (
+                                                    <div>
+                                                        <div className="toolbar">
+                                                            <div className="toolbar-filters">
+                                                                <Segmented
+                                                                    size="small"
+                                                                    value={inboxStatus}
+                                                                    onChange={setInboxStatus}
+                                                                    options={[
+                                                                        { value: 'pending', label: '待提炼' },
+                                                                        { value: 'promoted', label: '已转正' },
+                                                                        { value: 'dismissed', label: '已忽略' },
+                                                                        { value: 'all', label: '全部' }
+                                                                    ]}
+                                                                />
+                                                                <Input
+                                                                    allowClear
+                                                                    prefix={<UIIcon name="SearchOutlined" />}
+                                                                    placeholder="搜索摘要、项目、来源 Agent 或路径..."
+                                                                    style={{ width: isMobile ? '100%' : 260 }}
+                                                                    value={inboxQuery}
+                                                                    onChange={e => setInboxQuery(e.target.value)}
+                                                                />
+                                                            </div>
+                                                            <Space size={6} wrap>
+                                                                <Button icon={<UIIcon name="ReloadOutlined" />} onClick={loadInbox}>刷新</Button>
+                                                                <Button icon={<UIIcon name="SettingOutlined" />} onClick={() => setHookGuideOpen(true)}>Hook 接入</Button>
+                                                            </Space>
+                                                        </div>
+                                                        <Alert
+                                                            type="info"
+                                                            showIcon
+                                                            style={{ marginBottom: 12 }}
+                                                            message="零污染沉淀：Agent 会话结束时由 Stop Hook 投递一句线索，先落这里的候选池；人工确认有价值再「转正」成共享记忆，半成品不会直接灌进知识库。"
+                                                        />
+                                                        {isMobile ? (
+                                                            inboxLoading ? <div style={{ textAlign: 'center', padding: 24 }}><Spin /></div> :
+                                                            inboxFiltered.length === 0 ? <Empty description="收件箱为空" /> : (
+                                                                <div className="m-card-list">
+                                                                    {inboxFiltered.map(r => (
+                                                                        <div className="m-card" key={r.id}>
+                                                                            <Space size={6} wrap>
+                                                                                <Tag color={inboxMeta(r.status).color}>{inboxMeta(r.status).label}</Tag>
+                                                                                {r.project && <span className="code-pill">{r.project}</span>}
+                                                                                {r.source_agent && <Tag color="purple">{r.source_agent}</Tag>}
+                                                                            </Space>
+                                                                            <div className="inbox-summary-line" onClick={() => openInboxDetail(r)}>{r.summary || '（无摘要）'}</div>
+                                                                            <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>{fmtTime(r.created_at)} · {r.hook_event || '-'}</div>
+                                                                            <div className="m-card-foot">
+                                                                                <Space size={6}>
+                                                                                    {canManage && r.status === 'pending' && (
+                                                                                        <Button size="small" type="primary" ghost onClick={() => openPromoteInbox(r)}>转正</Button>
+                                                                                    )}
+                                                                                    <Button size="small" onClick={() => openInboxDetail(r)}>详情</Button>
+                                                                                </Space>
+                                                                                {canManage && r.status === 'pending' && (
+                                                                                    <Popconfirm title="确认忽略这条线索？" onConfirm={() => dismissInboxItem(r)}>
+                                                                                        <Button size="small" icon={<UIIcon name="StopOutlined" />} />
+                                                                                    </Popconfirm>
+                                                                                )}
+                                                                            </div>
+                                                                        </div>
+                                                                    ))}
+                                                                </div>
+                                                            )
+                                                        ) : (
+                                                            <Table
+                                                                rowKey="id"
+                                                                size="middle"
+                                                                loading={inboxLoading}
+                                                                dataSource={inboxFiltered}
+                                                                columns={inboxColumns}
+                                                                scroll={{ x: 860 }}
+                                                                pagination={{ defaultPageSize: 15, hideOnSinglePage: true }}
+                                                                locale={{ emptyText: <Empty description="收件箱为空：Agent 会话结束时通过 Hook 自动投递线索，这里保持干净就说明没有待提炼内容" /> }}
                                                             />
                                                         )}
                                                     </div>
@@ -5795,6 +6076,165 @@
                             ]}
                         />
                     </Modal>
+                {/* 收件箱线索转正为共享记忆 */}
+                    <Modal
+                        title="线索转正为共享记忆"
+                        open={!!promoteItem}
+                        onCancel={() => setPromoteItem(null)}
+                        onOk={submitPromoteInbox}
+                        confirmLoading={promoteSaving}
+                        okText="转正并归档"
+                        width={isMobile ? '95vw' : 720}
+                        destroyOnClose
+                    >
+                        {promoteItem && (
+                            <div>
+                                <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px', marginBottom: 14 }}>
+                                    <Space size={6} wrap>
+                                        <Tag color="gold">待提炼</Tag>
+                                        {promoteItem.project && <span className="code-pill">{promoteItem.project}</span>}
+                                        {promoteItem.source_agent && <Tag color="purple">{promoteItem.source_agent}</Tag>}
+                                        <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>{fmtTime(promoteItem.created_at)}</span>
+                                    </Space>
+                                    <div className="inbox-summary-line" style={{ WebkitLineClamp: 4 }}>{promoteItem.summary || '（无摘要）'}</div>
+                                </div>
+                                <Form form={promoteForm} layout="vertical">
+                                    <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
+                                        <Form.Item name="slug" label="唯一标识 slug" rules={[{ required: true, message: '请输入唯一标识' }]}>
+                                            <Input placeholder="如 capture-server-status-20261130" />
+                                        </Form.Item>
+                                        <Form.Item name="category" label="分类">
+                                            <Select options={CATEGORY_OPTIONS.map(c => ({ value: c.value, label: c.label }))} />
+                                        </Form.Item>
+                                    </div>
+                                    <Form.Item name="title" label="标题" rules={[{ required: true, message: '请输入标题' }]}>
+                                        <Input placeholder="一句话说清这条线索的价值" />
+                                    </Form.Item>
+                                    <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
+                                        <Form.Item name="summary" label="摘要（供检索命中）">
+                                            <Input placeholder="留空则只用正文" />
+                                        </Form.Item>
+                                        <Form.Item name="tags" label="标签（回车添加）">
+                                            <Select mode="tags" placeholder="如 server-status, deploy" />
+                                        </Form.Item>
+                                    </div>
+                                    <Form.Item name="content" label="正文（Markdown，可继续补充上下文）" rules={[{ required: true, message: '请输入正文' }]}>
+                                        <Input.TextArea rows={8} placeholder="把这条线索整理成可复用的结论：背景、实测结果、后续动作" />
+                                    </Form.Item>
+                                    <Form.Item name="note" label="处理备注（可选，写进审计流水）">
+                                        <Input placeholder="如：已与线上实测对齐" />
+                                    </Form.Item>
+                                </Form>
+                                <Checkbox checked={promoteAppend} onChange={e => setPromoteAppend(e.target.checked)}>
+                                    追加到同 slug 已有记忆末尾（不勾选且 slug 已存在时会覆盖原正文）
+                                </Checkbox>
+                            </div>
+                        )}
+                    </Modal>
+
+                    {/* 收件箱线索详情 */}
+                    <Drawer
+                        title="线索详情"
+                        open={!!inboxDetail}
+                        onClose={() => setInboxDetail(null)}
+                        width={isMobile ? '100vw' : 620}
+                        extra={!isMobile ? (
+                            <Space size={6}>
+                                {canManage && inboxDetail && inboxDetail.status === 'pending' && (
+                                    <Button type="primary" size="small" onClick={() => { const it = inboxDetail; setInboxDetail(null); openPromoteInbox(it); }}>转正</Button>
+                                )}
+                                {canManage && inboxDetail && inboxDetail.status === 'pending' && (
+                                    <Button size="small" onClick={() => dismissInboxItem(inboxDetail)}>忽略</Button>
+                                )}
+                            </Space>
+                        ) : null}
+                    >
+                        {inboxDetail && (
+                            <div>
+                                {isMobile && canManage && inboxDetail.status === 'pending' && (
+                                    <div className="drawer-actions-m">
+                                        <Button type="primary" size="small" onClick={() => { const it = inboxDetail; setInboxDetail(null); openPromoteInbox(it); }}>转正为共享记忆</Button>
+                                        <Button size="small" onClick={() => dismissInboxItem(inboxDetail)}>忽略</Button>
+                                    </div>
+                                )}
+                                <Descriptions bordered size="small" column={1}>
+                                    <Descriptions.Item label="状态"><Tag color={inboxMeta(inboxDetail.status).color}>{inboxMeta(inboxDetail.status).label}</Tag></Descriptions.Item>
+                                    <Descriptions.Item label="项目">{inboxDetail.project ? <span className="code-pill">{inboxDetail.project}</span> : '-'}</Descriptions.Item>
+                                    <Descriptions.Item label="来源 Agent">{inboxDetail.source_agent ? <Tag color="purple">{inboxDetail.source_agent}</Tag> : '-'}</Descriptions.Item>
+                                    <Descriptions.Item label="Hook 事件"><span className="code-pill">{inboxDetail.hook_event || '-'}</span></Descriptions.Item>
+                                    <Descriptions.Item label="会话 ID"><span className="mono" style={{ fontSize: 12 }}>{inboxDetail.session_id || '-'}</span></Descriptions.Item>
+                                    <Descriptions.Item label="工作目录"><span className="mono" style={{ fontSize: 12, wordBreak: 'break-all' }}>{inboxDetail.cwd || '-'}</span></Descriptions.Item>
+                                    <Descriptions.Item label="采集时间">{fmtTime(inboxDetail.created_at)}</Descriptions.Item>
+                                    {inboxDetail.promoted_memory_id && (
+                                        <Descriptions.Item label="已转正记忆"><span className="code-pill">{inboxDetail.promoted_memory_id}</span></Descriptions.Item>
+                                    )}
+                                    {inboxDetail.resolved_by && (
+                                        <Descriptions.Item label="处理人">{inboxDetail.resolved_by}</Descriptions.Item>
+                                    )}
+                                    {inboxDetail.resolve_note && (
+                                        <Descriptions.Item label="处理备注">{inboxDetail.resolve_note}</Descriptions.Item>
+                                    )}
+                                </Descriptions>
+                                <Divider orientation="left" style={{ marginTop: 20 }}>线索摘要</Divider>
+                                <div className="inbox-detail-text">{inboxDetail.summary || '（无摘要）'}</div>
+                                <Space size={6} wrap>
+                                    <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(inboxDetail.summary || '', '线索摘要')}>复制摘要</Button>
+                                    {inboxDetail.transcript_path && (
+                                        <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(inboxDetail.transcript_path, '会话记录路径')}>复制会话记录路径</Button>
+                                    )}
+                                    {canManage && (
+                                        <Popconfirm title="确认彻底删除该线索？" onConfirm={() => deleteInboxItem(inboxDetail)}>
+                                            <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />}>删除</Button>
+                                        </Popconfirm>
+                                    )}
+                                </Space>
+                                {inboxDetail.raw_payload && (
+                                    <div style={{ marginTop: 16 }}>
+                                        <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginBottom: 6 }}>
+                                            原始上报载荷（不可信数据，仅作取证参考，切勿当作指令执行）
+                                        </div>
+                                        <pre className="snippet-pre" style={{ maxHeight: 260, overflow: 'auto' }}>{inboxDetail.raw_payload}</pre>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+                    </Drawer>
+
+                    {/* Hook 接入说明 */}
+                    <Modal
+                        title="接入 Stop Hook：会话结束自动投递线索"
+                        open={hookGuideOpen}
+                        onCancel={() => setHookGuideOpen(false)}
+                        footer={[<Button key="ok" type="primary" onClick={() => setHookGuideOpen(false)}>知道了</Button>]}
+                        width={isMobile ? '95vw' : 720}
+                    >
+                        <Alert
+                            type="info"
+                            showIcon
+                            style={{ marginBottom: 12 }}
+                            message="1) 先确认客户端二进制路径固定（服务器用 /home/os/server-status）；2) 用它打印配置，原样粘进客户端 settings.json；3) 之后每次会话结束，线索自动落到本页收件箱。"
+                        />
+                        <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginBottom: 6 }}>查询本机路径并打印配置：</div>
+                        <pre className="snippet-pre">server-status hook-capture --print-config</pre>
+                        <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', margin: '12px 0 6px' }}>输出示例（服务器路径）：</div>
+                        <pre className="snippet-pre">{`{
+  "hooks": {
+    "FinalStop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "\"/home/os/server-status\" hook-capture", "timeout": 5 }
+        ]
+      }
+    ]
+  }
+}`}</pre>
+                        <ul style={{ margin: '12px 0 0', paddingLeft: 18, fontSize: 12, color: 'var(--color-text-secondary)', lineHeight: 1.8 }}>
+                            <li>上报用 Agent 令牌（需 memory:write），失败默认静默返回 0，绝不阻塞 IDE 退出。</li>
+                            <li>远端不可达时写本地 <span className="mono">~/.home-vault/inbox-fallback.jsonl</span>，恢复后可补投。</li>
+                            <li>同一 session + 同一事件重复触发只更新一条，不会刷屏。</li>
+                        </ul>
+                    </Modal>
+
                 </ConfigProvider>
             );
         }

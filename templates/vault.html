@@ -193,6 +193,43 @@
             text-overflow: ellipsis;
         }
 
+        /* 收件箱线索摘要：多行截断，避免长会话摘要把表格行撑成一屏 */
+        .inbox-summary-line {
+            margin-top: 4px;
+            font-size: 13px;
+            line-height: 1.5;
+            color: var(--color-text);
+            display: -webkit-box;
+            -webkit-line-clamp: 3;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+            word-break: break-word;
+        }
+
+        .inbox-cwd {
+            font-size: 12px;
+            max-width: 160px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            color: var(--color-text-tertiary);
+        }
+
+        /* 收件箱详情正文：按内容自适应高度，不用编辑器用的 360px 定高预览框 */
+        .inbox-detail-text {
+            background: var(--color-bg-subtle);
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-sm);
+            padding: 10px 12px;
+            font-size: 13px;
+            line-height: 1.7;
+            white-space: pre-wrap;
+            word-break: break-word;
+            max-height: 320px;
+            overflow: auto;
+            margin-bottom: 10px;
+        }
+
         .panel-card {
             background: var(--color-surface);
             border: 1px solid var(--color-border);
@@ -1179,7 +1216,7 @@ async function copyText(text, label) {
 const fmtTime = s => s ? new Date(s).toLocaleString('zh-CN', {
   hour12: false
 }) : '-';
-const VALID_TABS = ['servers', 'memories', 'handoffs', 'prompts', 'secrets', 'tokens'];
+const VALID_TABS = ['servers', 'memories', 'inbox', 'handoffs', 'prompts', 'secrets', 'tokens'];
 const readTabFromHash = () => {
   const h = (window.location.hash || '').replace(/^#/, '').trim();
   return VALID_TABS.includes(h) ? h : 'servers';
@@ -1369,6 +1406,16 @@ const envMeta = env => ENV_OPTIONS.find(x => x.value === env) || {
 const catMeta = cat => CATEGORY_OPTIONS.find(x => x.value === cat) || {
   label: cat,
   color: 'default'
+};
+const inboxMeta = st => st === 'promoted' ? {
+  label: '已转正',
+  color: 'green'
+} : st === 'dismissed' ? {
+  label: '已忽略',
+  color: 'default'
+} : {
+  label: '待提炼',
+  color: 'gold'
 };
 const secTypeLabel = t => (SECRET_TYPE_OPTIONS.find(x => x.value === t) || {
   label: t
@@ -1857,6 +1904,18 @@ function App() {
   const [handoffStatus, setHandoffStatus] = useState('active');
   const [handoffQuery, setHandoffQuery] = useState('');
   const debouncedHandoffQuery = useDebouncedValue(handoffQuery, 300);
+  const [inboxItems, setInboxItems] = useState([]);
+  const [inboxLoading, setInboxLoading] = useState(false);
+  const [inboxStatus, setInboxStatus] = useState('pending');
+  const [inboxQuery, setInboxQuery] = useState('');
+  const debouncedInboxQuery = useDebouncedValue(inboxQuery, 300);
+  const [inboxPendingCount, setInboxPendingCount] = useState(0);
+  const [inboxDetail, setInboxDetail] = useState(null);
+  const [promoteItem, setPromoteItem] = useState(null);
+  const [promoteSaving, setPromoteSaving] = useState(false);
+  const [promoteAppend, setPromoteAppend] = useState(false);
+  const [hookGuideOpen, setHookGuideOpen] = useState(false);
+  const [promoteForm] = Form.useForm();
   const [prompts, setPrompts] = useState([]);
   const [promptsLoading, setPromptsLoading] = useState(false);
   const [promptCategory, setPromptCategory] = useState(undefined);
@@ -2166,6 +2225,112 @@ function App() {
       }
     }
   }, [auditDecision, debouncedAuditQuery]);
+  const loadInbox = useCallback(async () => {
+    const seq = listSeqRef.current.inbox = (listSeqRef.current.inbox || 0) + 1;
+    setInboxLoading(true);
+    try {
+      const qs = new URLSearchParams({
+        limit: '100'
+      });
+      if (inboxStatus) qs.set('status', inboxStatus);
+      const data = await api('/api/vault/inbox?' + qs.toString());
+      if (listSeqRef.current.inbox !== seq) return;
+      const items = data && Array.isArray(data.items) ? data.items : [];
+      setInboxItems(items);
+      if (inboxStatus === 'pending') setInboxPendingCount(items.length);
+    } catch (e) {
+      if (listSeqRef.current.inbox !== seq) return;
+      message.error(e.message);
+    } finally {
+      if (listSeqRef.current.inbox === seq) setInboxLoading(false);
+    }
+  }, [inboxStatus]);
+  const openInboxDetail = useCallback(async item => {
+    if (!item) return;
+    setInboxDetail(item);
+    try {
+      const full = await api('/api/vault/inbox/' + encodeURIComponent(item.id));
+      if (full && full.id) {
+        setInboxDetail(prev => prev && prev.id === full.id ? {
+          ...prev,
+          ...full
+        } : prev);
+      }
+    } catch (e) {}
+  }, []);
+  const openPromoteInbox = useCallback(item => {
+    if (!item) return;
+    const created = String(item.created_at || '').slice(0, 10).replace(/-/g, '');
+    const stamp = created || String(Date.now()).slice(0, 8);
+    const proj = String(item.project || 'inbox').trim().toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-').replace(/^-+|-+$/g, '') || 'inbox';
+    const firstLine = String(item.summary || '').split('\n').map(s => s.trim()).find(Boolean) || '';
+    setPromoteItem(item);
+    setPromoteAppend(false);
+    promoteForm.setFieldsValue({
+      slug: 'capture-' + proj + '-' + stamp,
+      title: firstLine ? firstLine.slice(0, 40) : (item.project || '会话') + ' 会话线索',
+      category: 'note',
+      tags: item.project ? [item.project] : [],
+      summary: String(item.summary || '').replace(/\s+/g, ' ').slice(0, 120),
+      content: String(item.summary || '').trim(),
+      note: ''
+    });
+  }, [promoteForm]);
+  const submitPromoteInbox = useCallback(async () => {
+    if (!promoteItem) return;
+    let values;
+    try {
+      values = await promoteForm.validateFields();
+    } catch (e) {
+      return;
+    }
+    setPromoteSaving(true);
+    try {
+      await api('/api/vault/inbox/' + encodeURIComponent(promoteItem.id) + '/promote', 'POST', {
+        slug: String(values.slug || '').trim(),
+        title: String(values.title || '').trim(),
+        category: values.category || 'note',
+        tags: values.tags || [],
+        summary: String(values.summary || '').trim(),
+        content: values.content || '',
+        append_mode: !!promoteAppend,
+        note: String(values.note || '').trim()
+      });
+      message.success(promoteAppend ? '已追加进共享记忆并归档该线索' : '已转正为共享记忆');
+      setPromoteItem(null);
+      loadInbox();
+      loadMemories();
+      loadSummary();
+    } catch (e) {
+      message.error(e.message);
+    } finally {
+      setPromoteSaving(false);
+    }
+  }, [promoteItem, promoteForm, promoteAppend, loadInbox, loadMemories, loadSummary]);
+  const dismissInboxItem = useCallback(async item => {
+    if (!item) return;
+    try {
+      await api('/api/vault/inbox/' + encodeURIComponent(item.id) + '/dismiss', 'POST', {
+        note: ''
+      });
+      message.success('已忽略该线索');
+      if (inboxDetail && inboxDetail.id === item.id) setInboxDetail(null);
+      loadInbox();
+    } catch (e) {
+      message.error(e.message);
+    }
+  }, [inboxDetail, loadInbox]);
+  const deleteInboxItem = useCallback(async item => {
+    if (!item) return;
+    try {
+      await api('/api/vault/inbox/' + encodeURIComponent(item.id), 'DELETE');
+      message.success('已删除该线索');
+      if (inboxDetail && inboxDetail.id === item.id) setInboxDetail(null);
+      loadInbox();
+    } catch (e) {
+      message.error(e.message);
+    }
+  }, [inboxDetail, loadInbox]);
   const [backupInfo, setBackupInfo] = useState({
     loading: false,
     files: [],
@@ -2397,7 +2562,8 @@ function App() {
     loadPrompts();
     loadSecrets();
     loadTokensAndAudit();
-  }, [loadSummary, loadServers, loadMemories, loadHandoffs, loadPrompts, loadSecrets, loadTokensAndAudit]);
+    loadInbox();
+  }, [loadSummary, loadServers, loadMemories, loadHandoffs, loadPrompts, loadSecrets, loadTokensAndAudit, loadInbox]);
   useEffect(() => {
     if (auth.ok && canView) loadSummary();
   }, [auth.ok, canView, loadSummary]);
@@ -2410,6 +2576,9 @@ function App() {
   useEffect(() => {
     if (auth.ok && canView) loadHandoffs();
   }, [auth.ok, canView, loadHandoffs]);
+  useEffect(() => {
+    if (auth.ok && canView) loadInbox();
+  }, [auth.ok, canView, loadInbox]);
   useEffect(() => {
     if (auth.ok && canView) loadPrompts();
   }, [auth.ok, canView, loadPrompts]);
@@ -2448,6 +2617,14 @@ function App() {
     secrets.forEach(sec => (sec.tags || []).forEach(t => s.add(t)));
     return Array.from(s).sort();
   }, [secrets]);
+  const inboxFiltered = useMemo(() => {
+    const q = debouncedInboxQuery.trim().toLowerCase();
+    if (!q) return inboxItems;
+    return inboxItems.filter(it => {
+      const hay = [it.summary, it.project, it.source_agent, it.cwd, it.session_id, it.hook_event].join(' ').toLowerCase();
+      return hay.indexOf(q) >= 0;
+    });
+  }, [inboxItems, debouncedInboxQuery]);
   const displayedSecrets = useMemo(() => {
     return secrets.filter(sec => {
       if (secretQuickFilter === 'readable') return !!sec.agent_readable;
@@ -3886,6 +4063,101 @@ function App() {
     }), canManage && React.createElement(Popconfirm, {
       title: "\u786E\u8BA4\u5220\u9664\u8BE5\u6761\u4EFB\u52A1\u63A5\u529B\u68D2\uFF1F",
       onConfirm: () => deleteHandoff(r.id)
+    }, React.createElement(Button, {
+      size: "small",
+      danger: true,
+      icon: React.createElement(UIIcon, {
+        name: "DeleteOutlined"
+      })
+    })))
+  }];
+  const inboxColumns = [{
+    title: '待提炼线索',
+    key: 'summary',
+    render: (_, r) => React.createElement("div", null, React.createElement(Space, {
+      size: 6,
+      wrap: true
+    }, React.createElement(Tag, {
+      color: inboxMeta(r.status).color
+    }, inboxMeta(r.status).label), r.project && React.createElement("span", {
+      className: "code-pill"
+    }, r.project)), React.createElement("div", {
+      className: "inbox-summary-line"
+    }, r.summary || '（无摘要，仅采集到会话路径）'), React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: 'var(--color-text-tertiary)',
+        marginTop: 2
+      }
+    }, "Hook\uFF1A", r.hook_event || '-', r.promoted_memory_id ? ' · 已转正记忆 ' + r.promoted_memory_id : ''))
+  }, {
+    title: '来源 Agent',
+    key: 'agent',
+    width: 180,
+    render: (_, r) => React.createElement("div", {
+      style: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 4
+      }
+    }, r.source_agent ? React.createElement(Tag, {
+      color: "purple",
+      style: {
+        width: 'fit-content'
+      }
+    }, r.source_agent) : React.createElement("span", {
+      style: {
+        fontSize: 12,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, "\u672A\u77E5\u6765\u6E90"), r.cwd && React.createElement("span", {
+      className: "mono inbox-cwd",
+      title: r.cwd
+    }, r.cwd))
+  }, {
+    title: '采集时间',
+    dataIndex: 'created_at',
+    width: 160,
+    render: v => React.createElement("span", {
+      style: {
+        fontSize: 12,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, fmtTime(v))
+  }, {
+    title: '操作',
+    key: 'act',
+    width: 235,
+    render: (_, r) => React.createElement(Space, {
+      size: 4,
+      wrap: true
+    }, canManage && r.status === 'pending' && React.createElement(Button, {
+      size: "small",
+      type: "primary",
+      ghost: true,
+      icon: React.createElement(UIIcon, {
+        name: "CheckCircleOutlined"
+      }),
+      onClick: () => openPromoteInbox(r)
+    }, "\u8F6C\u6B63"), React.createElement(Tooltip, {
+      title: "\u67E5\u770B\u5B8C\u6574\u7EBF\u7D22\u4E0E\u539F\u59CB\u4E0A\u62A5\u8F7D\u8377"
+    }, React.createElement(Button, {
+      size: "small",
+      icon: React.createElement(UIIcon, {
+        name: "EyeOutlined"
+      }),
+      onClick: () => openInboxDetail(r)
+    })), canManage && r.status === 'pending' && React.createElement(Popconfirm, {
+      title: "\u786E\u8BA4\u5FFD\u7565\u8FD9\u6761\u7EBF\u7D22\uFF1F",
+      onConfirm: () => dismissInboxItem(r)
+    }, React.createElement(Button, {
+      size: "small",
+      icon: React.createElement(UIIcon, {
+        name: "StopOutlined"
+      })
+    })), canManage && React.createElement(Popconfirm, {
+      title: "\u786E\u8BA4\u5F7B\u5E95\u5220\u9664\u8BE5\u7EBF\u7D22\uFF1F",
+      onConfirm: () => deleteInboxItem(r)
     }, React.createElement(Button, {
       size: "small",
       danger: true,
@@ -5456,6 +5728,129 @@ function App() {
         locale: {
           emptyText: React.createElement(Empty, {
             description: "\u6682\u65E0\u5171\u4EAB\u8BB0\u5FC6\uFF0C\u9002\u5408\u6C89\u6DC0\u9879\u76EE\u6863\u6848\u3001\u5F00\u53D1\u89C4\u8303\u4E0E\u4E2A\u4EBA\u504F\u597D"
+          })
+        }
+      }))
+    }, {
+      key: 'inbox',
+      label: tabLabel('待提炼收件箱', '收件', inboxPendingCount),
+      children: React.createElement("div", null, React.createElement("div", {
+        className: "toolbar"
+      }, React.createElement("div", {
+        className: "toolbar-filters"
+      }, React.createElement(Segmented, {
+        size: "small",
+        value: inboxStatus,
+        onChange: setInboxStatus,
+        options: [{
+          value: 'pending',
+          label: '待提炼'
+        }, {
+          value: 'promoted',
+          label: '已转正'
+        }, {
+          value: 'dismissed',
+          label: '已忽略'
+        }, {
+          value: 'all',
+          label: '全部'
+        }]
+      }), React.createElement(Input, {
+        allowClear: true,
+        prefix: React.createElement(UIIcon, {
+          name: "SearchOutlined"
+        }),
+        placeholder: "\u641C\u7D22\u6458\u8981\u3001\u9879\u76EE\u3001\u6765\u6E90 Agent \u6216\u8DEF\u5F84...",
+        style: {
+          width: isMobile ? '100%' : 260
+        },
+        value: inboxQuery,
+        onChange: e => setInboxQuery(e.target.value)
+      })), React.createElement(Space, {
+        size: 6,
+        wrap: true
+      }, React.createElement(Button, {
+        icon: React.createElement(UIIcon, {
+          name: "ReloadOutlined"
+        }),
+        onClick: loadInbox
+      }, "\u5237\u65B0"), React.createElement(Button, {
+        icon: React.createElement(UIIcon, {
+          name: "SettingOutlined"
+        }),
+        onClick: () => setHookGuideOpen(true)
+      }, "Hook \u63A5\u5165"))), React.createElement(Alert, {
+        type: "info",
+        showIcon: true,
+        style: {
+          marginBottom: 12
+        },
+        message: "\u96F6\u6C61\u67D3\u6C89\u6DC0\uFF1AAgent \u4F1A\u8BDD\u7ED3\u675F\u65F6\u7531 Stop Hook \u6295\u9012\u4E00\u53E5\u7EBF\u7D22\uFF0C\u5148\u843D\u8FD9\u91CC\u7684\u5019\u9009\u6C60\uFF1B\u4EBA\u5DE5\u786E\u8BA4\u6709\u4EF7\u503C\u518D\u300C\u8F6C\u6B63\u300D\u6210\u5171\u4EAB\u8BB0\u5FC6\uFF0C\u534A\u6210\u54C1\u4E0D\u4F1A\u76F4\u63A5\u704C\u8FDB\u77E5\u8BC6\u5E93\u3002"
+      }), isMobile ? inboxLoading ? React.createElement("div", {
+        style: {
+          textAlign: 'center',
+          padding: 24
+        }
+      }, React.createElement(Spin, null)) : inboxFiltered.length === 0 ? React.createElement(Empty, {
+        description: "\u6536\u4EF6\u7BB1\u4E3A\u7A7A"
+      }) : React.createElement("div", {
+        className: "m-card-list"
+      }, inboxFiltered.map(r => React.createElement("div", {
+        className: "m-card",
+        key: r.id
+      }, React.createElement(Space, {
+        size: 6,
+        wrap: true
+      }, React.createElement(Tag, {
+        color: inboxMeta(r.status).color
+      }, inboxMeta(r.status).label), r.project && React.createElement("span", {
+        className: "code-pill"
+      }, r.project), r.source_agent && React.createElement(Tag, {
+        color: "purple"
+      }, r.source_agent)), React.createElement("div", {
+        className: "inbox-summary-line",
+        onClick: () => openInboxDetail(r)
+      }, r.summary || '（无摘要）'), React.createElement("div", {
+        style: {
+          fontSize: 12,
+          color: 'var(--color-text-tertiary)'
+        }
+      }, fmtTime(r.created_at), " \xB7 ", r.hook_event || '-'), React.createElement("div", {
+        className: "m-card-foot"
+      }, React.createElement(Space, {
+        size: 6
+      }, canManage && r.status === 'pending' && React.createElement(Button, {
+        size: "small",
+        type: "primary",
+        ghost: true,
+        onClick: () => openPromoteInbox(r)
+      }, "\u8F6C\u6B63"), React.createElement(Button, {
+        size: "small",
+        onClick: () => openInboxDetail(r)
+      }, "\u8BE6\u60C5")), canManage && r.status === 'pending' && React.createElement(Popconfirm, {
+        title: "\u786E\u8BA4\u5FFD\u7565\u8FD9\u6761\u7EBF\u7D22\uFF1F",
+        onConfirm: () => dismissInboxItem(r)
+      }, React.createElement(Button, {
+        size: "small",
+        icon: React.createElement(UIIcon, {
+          name: "StopOutlined"
+        })
+      })))))) : React.createElement(Table, {
+        rowKey: "id",
+        size: "middle",
+        loading: inboxLoading,
+        dataSource: inboxFiltered,
+        columns: inboxColumns,
+        scroll: {
+          x: 860
+        },
+        pagination: {
+          defaultPageSize: 15,
+          hideOnSinglePage: true
+        },
+        locale: {
+          emptyText: React.createElement(Empty, {
+            description: "\u6536\u4EF6\u7BB1\u4E3A\u7A7A\uFF1AAgent \u4F1A\u8BDD\u7ED3\u675F\u65F6\u901A\u8FC7 Hook \u81EA\u52A8\u6295\u9012\u7EBF\u7D22\uFF0C\u8FD9\u91CC\u4FDD\u6301\u5E72\u51C0\u5C31\u8BF4\u660E\u6CA1\u6709\u5F85\u63D0\u70BC\u5185\u5BB9"
           })
         }
       }))
@@ -9392,7 +9787,290 @@ function App() {
         }
       }, guideSnippets.rule))
     }]
-  })));
+  })), React.createElement(Modal, {
+    title: "\u7EBF\u7D22\u8F6C\u6B63\u4E3A\u5171\u4EAB\u8BB0\u5FC6",
+    open: !!promoteItem,
+    onCancel: () => setPromoteItem(null),
+    onOk: submitPromoteInbox,
+    confirmLoading: promoteSaving,
+    okText: "\u8F6C\u6B63\u5E76\u5F52\u6863",
+    width: isMobile ? '95vw' : 720,
+    destroyOnClose: true
+  }, promoteItem && React.createElement("div", null, React.createElement("div", {
+    style: {
+      background: 'var(--color-bg-subtle)',
+      border: '1px solid var(--color-border)',
+      borderRadius: 6,
+      padding: '8px 10px',
+      marginBottom: 14
+    }
+  }, React.createElement(Space, {
+    size: 6,
+    wrap: true
+  }, React.createElement(Tag, {
+    color: "gold"
+  }, "\u5F85\u63D0\u70BC"), promoteItem.project && React.createElement("span", {
+    className: "code-pill"
+  }, promoteItem.project), promoteItem.source_agent && React.createElement(Tag, {
+    color: "purple"
+  }, promoteItem.source_agent), React.createElement("span", {
+    style: {
+      fontSize: 12,
+      color: 'var(--color-text-tertiary)'
+    }
+  }, fmtTime(promoteItem.created_at))), React.createElement("div", {
+    className: "inbox-summary-line",
+    style: {
+      WebkitLineClamp: 4
+    }
+  }, promoteItem.summary || '（无摘要）')), React.createElement(Form, {
+    form: promoteForm,
+    layout: "vertical"
+  }, React.createElement("div", {
+    style: {
+      display: 'grid',
+      gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr',
+      gap: 12
+    }
+  }, React.createElement(Form.Item, {
+    name: "slug",
+    label: "\u552F\u4E00\u6807\u8BC6 slug",
+    rules: [{
+      required: true,
+      message: '请输入唯一标识'
+    }]
+  }, React.createElement(Input, {
+    placeholder: "\u5982 capture-server-status-20261130"
+  })), React.createElement(Form.Item, {
+    name: "category",
+    label: "\u5206\u7C7B"
+  }, React.createElement(Select, {
+    options: CATEGORY_OPTIONS.map(c => ({
+      value: c.value,
+      label: c.label
+    }))
+  }))), React.createElement(Form.Item, {
+    name: "title",
+    label: "\u6807\u9898",
+    rules: [{
+      required: true,
+      message: '请输入标题'
+    }]
+  }, React.createElement(Input, {
+    placeholder: "\u4E00\u53E5\u8BDD\u8BF4\u6E05\u8FD9\u6761\u7EBF\u7D22\u7684\u4EF7\u503C"
+  })), React.createElement("div", {
+    style: {
+      display: 'grid',
+      gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr',
+      gap: 12
+    }
+  }, React.createElement(Form.Item, {
+    name: "summary",
+    label: "\u6458\u8981\uFF08\u4F9B\u68C0\u7D22\u547D\u4E2D\uFF09"
+  }, React.createElement(Input, {
+    placeholder: "\u7559\u7A7A\u5219\u53EA\u7528\u6B63\u6587"
+  })), React.createElement(Form.Item, {
+    name: "tags",
+    label: "\u6807\u7B7E\uFF08\u56DE\u8F66\u6DFB\u52A0\uFF09"
+  }, React.createElement(Select, {
+    mode: "tags",
+    placeholder: "\u5982 server-status, deploy"
+  }))), React.createElement(Form.Item, {
+    name: "content",
+    label: "\u6B63\u6587\uFF08Markdown\uFF0C\u53EF\u7EE7\u7EED\u8865\u5145\u4E0A\u4E0B\u6587\uFF09",
+    rules: [{
+      required: true,
+      message: '请输入正文'
+    }]
+  }, React.createElement(Input.TextArea, {
+    rows: 8,
+    placeholder: "\u628A\u8FD9\u6761\u7EBF\u7D22\u6574\u7406\u6210\u53EF\u590D\u7528\u7684\u7ED3\u8BBA\uFF1A\u80CC\u666F\u3001\u5B9E\u6D4B\u7ED3\u679C\u3001\u540E\u7EED\u52A8\u4F5C"
+  })), React.createElement(Form.Item, {
+    name: "note",
+    label: "\u5904\u7406\u5907\u6CE8\uFF08\u53EF\u9009\uFF0C\u5199\u8FDB\u5BA1\u8BA1\u6D41\u6C34\uFF09"
+  }, React.createElement(Input, {
+    placeholder: "\u5982\uFF1A\u5DF2\u4E0E\u7EBF\u4E0A\u5B9E\u6D4B\u5BF9\u9F50"
+  }))), React.createElement(Checkbox, {
+    checked: promoteAppend,
+    onChange: e => setPromoteAppend(e.target.checked)
+  }, "\u8FFD\u52A0\u5230\u540C slug \u5DF2\u6709\u8BB0\u5FC6\u672B\u5C3E\uFF08\u4E0D\u52FE\u9009\u4E14 slug \u5DF2\u5B58\u5728\u65F6\u4F1A\u8986\u76D6\u539F\u6B63\u6587\uFF09"))), React.createElement(Drawer, {
+    title: "\u7EBF\u7D22\u8BE6\u60C5",
+    open: !!inboxDetail,
+    onClose: () => setInboxDetail(null),
+    width: isMobile ? '100vw' : 620,
+    extra: !isMobile ? React.createElement(Space, {
+      size: 6
+    }, canManage && inboxDetail && inboxDetail.status === 'pending' && React.createElement(Button, {
+      type: "primary",
+      size: "small",
+      onClick: () => {
+        const it = inboxDetail;
+        setInboxDetail(null);
+        openPromoteInbox(it);
+      }
+    }, "\u8F6C\u6B63"), canManage && inboxDetail && inboxDetail.status === 'pending' && React.createElement(Button, {
+      size: "small",
+      onClick: () => dismissInboxItem(inboxDetail)
+    }, "\u5FFD\u7565")) : null
+  }, inboxDetail && React.createElement("div", null, isMobile && canManage && inboxDetail.status === 'pending' && React.createElement("div", {
+    className: "drawer-actions-m"
+  }, React.createElement(Button, {
+    type: "primary",
+    size: "small",
+    onClick: () => {
+      const it = inboxDetail;
+      setInboxDetail(null);
+      openPromoteInbox(it);
+    }
+  }, "\u8F6C\u6B63\u4E3A\u5171\u4EAB\u8BB0\u5FC6"), React.createElement(Button, {
+    size: "small",
+    onClick: () => dismissInboxItem(inboxDetail)
+  }, "\u5FFD\u7565")), React.createElement(Descriptions, {
+    bordered: true,
+    size: "small",
+    column: 1
+  }, React.createElement(Descriptions.Item, {
+    label: "\u72B6\u6001"
+  }, React.createElement(Tag, {
+    color: inboxMeta(inboxDetail.status).color
+  }, inboxMeta(inboxDetail.status).label)), React.createElement(Descriptions.Item, {
+    label: "\u9879\u76EE"
+  }, inboxDetail.project ? React.createElement("span", {
+    className: "code-pill"
+  }, inboxDetail.project) : '-'), React.createElement(Descriptions.Item, {
+    label: "\u6765\u6E90 Agent"
+  }, inboxDetail.source_agent ? React.createElement(Tag, {
+    color: "purple"
+  }, inboxDetail.source_agent) : '-'), React.createElement(Descriptions.Item, {
+    label: "Hook \u4E8B\u4EF6"
+  }, React.createElement("span", {
+    className: "code-pill"
+  }, inboxDetail.hook_event || '-')), React.createElement(Descriptions.Item, {
+    label: "\u4F1A\u8BDD ID"
+  }, React.createElement("span", {
+    className: "mono",
+    style: {
+      fontSize: 12
+    }
+  }, inboxDetail.session_id || '-')), React.createElement(Descriptions.Item, {
+    label: "\u5DE5\u4F5C\u76EE\u5F55"
+  }, React.createElement("span", {
+    className: "mono",
+    style: {
+      fontSize: 12,
+      wordBreak: 'break-all'
+    }
+  }, inboxDetail.cwd || '-')), React.createElement(Descriptions.Item, {
+    label: "\u91C7\u96C6\u65F6\u95F4"
+  }, fmtTime(inboxDetail.created_at)), inboxDetail.promoted_memory_id && React.createElement(Descriptions.Item, {
+    label: "\u5DF2\u8F6C\u6B63\u8BB0\u5FC6"
+  }, React.createElement("span", {
+    className: "code-pill"
+  }, inboxDetail.promoted_memory_id)), inboxDetail.resolved_by && React.createElement(Descriptions.Item, {
+    label: "\u5904\u7406\u4EBA"
+  }, inboxDetail.resolved_by), inboxDetail.resolve_note && React.createElement(Descriptions.Item, {
+    label: "\u5904\u7406\u5907\u6CE8"
+  }, inboxDetail.resolve_note)), React.createElement(Divider, {
+    orientation: "left",
+    style: {
+      marginTop: 20
+    }
+  }, "\u7EBF\u7D22\u6458\u8981"), React.createElement("div", {
+    className: "inbox-detail-text"
+  }, inboxDetail.summary || '（无摘要）'), React.createElement(Space, {
+    size: 6,
+    wrap: true
+  }, React.createElement(Button, {
+    size: "small",
+    icon: React.createElement(UIIcon, {
+      name: "CopyOutlined"
+    }),
+    onClick: () => copyText(inboxDetail.summary || '', '线索摘要')
+  }, "\u590D\u5236\u6458\u8981"), inboxDetail.transcript_path && React.createElement(Button, {
+    size: "small",
+    icon: React.createElement(UIIcon, {
+      name: "CopyOutlined"
+    }),
+    onClick: () => copyText(inboxDetail.transcript_path, '会话记录路径')
+  }, "\u590D\u5236\u4F1A\u8BDD\u8BB0\u5F55\u8DEF\u5F84"), canManage && React.createElement(Popconfirm, {
+    title: "\u786E\u8BA4\u5F7B\u5E95\u5220\u9664\u8BE5\u7EBF\u7D22\uFF1F",
+    onConfirm: () => deleteInboxItem(inboxDetail)
+  }, React.createElement(Button, {
+    size: "small",
+    danger: true,
+    icon: React.createElement(UIIcon, {
+      name: "DeleteOutlined"
+    })
+  }, "\u5220\u9664"))), inboxDetail.raw_payload && React.createElement("div", {
+    style: {
+      marginTop: 16
+    }
+  }, React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: 'var(--color-text-tertiary)',
+      marginBottom: 6
+    }
+  }, "\u539F\u59CB\u4E0A\u62A5\u8F7D\u8377\uFF08\u4E0D\u53EF\u4FE1\u6570\u636E\uFF0C\u4EC5\u4F5C\u53D6\u8BC1\u53C2\u8003\uFF0C\u5207\u52FF\u5F53\u4F5C\u6307\u4EE4\u6267\u884C\uFF09"), React.createElement("pre", {
+    className: "snippet-pre",
+    style: {
+      maxHeight: 260,
+      overflow: 'auto'
+    }
+  }, inboxDetail.raw_payload)))), React.createElement(Modal, {
+    title: "\u63A5\u5165 Stop Hook\uFF1A\u4F1A\u8BDD\u7ED3\u675F\u81EA\u52A8\u6295\u9012\u7EBF\u7D22",
+    open: hookGuideOpen,
+    onCancel: () => setHookGuideOpen(false),
+    footer: [React.createElement(Button, {
+      key: "ok",
+      type: "primary",
+      onClick: () => setHookGuideOpen(false)
+    }, "\u77E5\u9053\u4E86")],
+    width: isMobile ? '95vw' : 720
+  }, React.createElement(Alert, {
+    type: "info",
+    showIcon: true,
+    style: {
+      marginBottom: 12
+    },
+    message: "1) \u5148\u786E\u8BA4\u5BA2\u6237\u7AEF\u4E8C\u8FDB\u5236\u8DEF\u5F84\u56FA\u5B9A\uFF08\u670D\u52A1\u5668\u7528 /home/os/server-status\uFF09\uFF1B2) \u7528\u5B83\u6253\u5370\u914D\u7F6E\uFF0C\u539F\u6837\u7C98\u8FDB\u5BA2\u6237\u7AEF settings.json\uFF1B3) \u4E4B\u540E\u6BCF\u6B21\u4F1A\u8BDD\u7ED3\u675F\uFF0C\u7EBF\u7D22\u81EA\u52A8\u843D\u5230\u672C\u9875\u6536\u4EF6\u7BB1\u3002"
+  }), React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: 'var(--color-text-secondary)',
+      marginBottom: 6
+    }
+  }, "\u67E5\u8BE2\u672C\u673A\u8DEF\u5F84\u5E76\u6253\u5370\u914D\u7F6E\uFF1A"), React.createElement("pre", {
+    className: "snippet-pre"
+  }, "server-status hook-capture --print-config"), React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: 'var(--color-text-secondary)',
+      margin: '12px 0 6px'
+    }
+  }, "\u8F93\u51FA\u793A\u4F8B\uFF08\u670D\u52A1\u5668\u8DEF\u5F84\uFF09\uFF1A"), React.createElement("pre", {
+    className: "snippet-pre"
+  }, `{
+  "hooks": {
+    "FinalStop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "\"/home/os/server-status\" hook-capture", "timeout": 5 }
+        ]
+      }
+    ]
+  }
+}`), React.createElement("ul", {
+    style: {
+      margin: '12px 0 0',
+      paddingLeft: 18,
+      fontSize: 12,
+      color: 'var(--color-text-secondary)',
+      lineHeight: 1.8
+    }
+  }, React.createElement("li", null, "\u4E0A\u62A5\u7528 Agent \u4EE4\u724C\uFF08\u9700 memory:write\uFF09\uFF0C\u5931\u8D25\u9ED8\u8BA4\u9759\u9ED8\u8FD4\u56DE 0\uFF0C\u7EDD\u4E0D\u963B\u585E IDE \u9000\u51FA\u3002"), React.createElement("li", null, "\u8FDC\u7AEF\u4E0D\u53EF\u8FBE\u65F6\u5199\u672C\u5730 ", React.createElement("span", {
+    className: "mono"
+  }, "~/.home-vault/inbox-fallback.jsonl"), "\uFF0C\u6062\u590D\u540E\u53EF\u8865\u6295\u3002"), React.createElement("li", null, "\u540C\u4E00 session + \u540C\u4E00\u4E8B\u4EF6\u91CD\u590D\u89E6\u53D1\u53EA\u66F4\u65B0\u4E00\u6761\uFF0C\u4E0D\u4F1A\u5237\u5C4F\u3002"))));
 }
 ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(App, null));
 /*VAULT_APP_JS_END*/</script>

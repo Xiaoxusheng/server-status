@@ -13,6 +13,7 @@ html {
     /* 背景 / 表面 */
     --color-bg: #f5f5f5;
     --color-surface: #ffffff;
+    --color-bg-subtle: #fafafa; /* 表面内的弱底（提示块/只读信息条），比 surface 低一档、比页面底色轻 */
 
     /* 文字层级 */
     --color-text: rgba(0, 0, 0, .88);
@@ -71,6 +72,7 @@ html {
 html.dark {
     --color-bg: #141414;
     --color-surface: #1f1f1f;
+    --color-bg-subtle: #262626;
 
     --color-text: rgba(255, 255, 255, .88);
     --color-text-secondary: rgba(255, 255, 255, .65);

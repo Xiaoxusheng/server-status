@@ -107,6 +107,7 @@ func registerVaultRoutes(mux *http.ServeMux) {
 
 	// 待提炼会话收件箱（Capture Inbox）：Web 端管理 + Agent Bearer Token 零 token Hook 上报
 	mux.HandleFunc("GET /api/vault/inbox", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListInboxHandler))))
+	mux.HandleFunc("GET /api/vault/inbox/{id}", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultGetInboxHandler))))
 	mux.HandleFunc("POST /api/vault/inbox/{id}/promote", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultPromoteInboxHandler))))
 	mux.HandleFunc("POST /api/vault/inbox/{id}/dismiss", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDismissInboxHandler))))
 	mux.HandleFunc("DELETE /api/vault/inbox/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteInboxHandler))))
@@ -1117,7 +1118,6 @@ func vaultRulesBundleHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-
 // ==================== 功能 4：记忆双向链接 API ====================
 
 func vaultGetMemoryLinksHandler(w http.ResponseWriter, r *http.Request) {
@@ -1203,6 +1203,20 @@ func vaultListInboxHandler(w http.ResponseWriter, r *http.Request) {
 		"count": len(items),
 		"items": items,
 	})
+}
+
+// vaultGetInboxHandler 返回单条收件箱记录（含原始上报载荷），供 Web 详情抽屉按需拉取
+func vaultGetInboxHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	item, err := vaultStore.GetCaptureInboxItem(r.PathValue("id"))
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", item)
 }
 
 func vaultPromoteInboxHandler(w http.ResponseWriter, r *http.Request) {

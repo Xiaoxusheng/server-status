@@ -3055,3 +3055,96 @@ func TestVaultCaptureInboxFlow(t *testing.T) {
 		t.Fatalf("ResolveCaptureInboxItem failed: %+v err=%v", res, err)
 	}
 }
+
+// TestVaultInboxAPIListAndDetail 锁住收件箱面板依赖的两条契约：
+// 1) status=all 必须返回全部状态（前端「全部」页签直接透传 all，后端不能把空值默认成 pending）；
+// 2) 列表不带 raw_payload（避免 100 条 × 16KB 拖慢首屏），单条详情接口必须能取到原始载荷。
+func TestVaultInboxAPIListAndDetail(t *testing.T) {
+	st, mux := setupVaultTestEnv(t)
+	adminSess := newTestSession("admin")
+
+	pending, err := st.CreateCaptureInboxItem(VaultCaptureInboxItem{
+		SourceAgent: "workbuddy-win",
+		Project:     "server-status",
+		SessionID:   "sess-pending",
+		HookEvent:   "FinalStop",
+		Summary:     "待提炼线索",
+		RawPayload:  `{"hook":"FinalStop","token":"should-not-leak-to-list"}`,
+	})
+	if err != nil {
+		t.Fatalf("create pending item: %v", err)
+	}
+	done, err := st.CreateCaptureInboxItem(VaultCaptureInboxItem{
+		SourceAgent: "zcode-win",
+		Project:     "server-status",
+		SessionID:   "sess-promoted",
+		HookEvent:   "FinalStop",
+		Summary:     "已转正线索",
+	})
+	if err != nil {
+		t.Fatalf("create promoted item: %v", err)
+	}
+	if _, err := st.ResolveCaptureInboxItem(done.ID, "promoted", "mem_x", "admin", "已提炼"); err != nil {
+		t.Fatalf("resolve promoted item: %v", err)
+	}
+
+	// 未登录一律 401
+	noSess := httptest.NewRecorder()
+	mux.ServeHTTP(noSess, httptest.NewRequest(http.MethodGet, "/api/vault/inbox?status=all", nil))
+	if noSess.Code != http.StatusUnauthorized {
+		t.Fatalf("inbox list without session expected 401, got %d", noSess.Code)
+	}
+
+	// status=all -> 两条都在
+	allRec := httptest.NewRecorder()
+	mux.ServeHTTP(allRec, secureReq(adminSess, http.MethodGet, "/api/vault/inbox?status=all", "", true))
+	if allRec.Code != http.StatusOK {
+		t.Fatalf("inbox list all expected 200, got %d %s", allRec.Code, allRec.Body.String())
+	}
+	var allResp struct {
+		Data struct {
+			Count int                     `json:"count"`
+			Items []VaultCaptureInboxItem `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(allRec.Body.Bytes(), &allResp); err != nil {
+		t.Fatalf("decode inbox list: %v", err)
+	}
+	if allResp.Data.Count != 2 || len(allResp.Data.Items) != 2 {
+		t.Fatalf("status=all should return both items, got count=%d items=%d", allResp.Data.Count, len(allResp.Data.Items))
+	}
+	for _, it := range allResp.Data.Items {
+		if it.RawPayload != "" {
+			t.Fatalf("list must not carry raw_payload, got %q", it.RawPayload)
+		}
+	}
+
+	// status=pending 只回一条
+	pendRec := httptest.NewRecorder()
+	mux.ServeHTTP(pendRec, secureReq(adminSess, http.MethodGet, "/api/vault/inbox?status=pending", "", true))
+	var pendResp struct {
+		Data struct {
+			Items []VaultCaptureInboxItem `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(pendRec.Body.Bytes(), &pendResp); err != nil {
+		t.Fatalf("decode pending list: %v", err)
+	}
+	if len(pendResp.Data.Items) != 1 || pendResp.Data.Items[0].ID != pending.ID {
+		t.Fatalf("status=pending should return only the pending item, got %+v", pendResp.Data.Items)
+	}
+
+	// 单条详情：带 raw_payload
+	detailRec := httptest.NewRecorder()
+	mux.ServeHTTP(detailRec, secureReq(adminSess, http.MethodGet, "/api/vault/inbox/"+pending.ID, "", true))
+	if detailRec.Code != http.StatusOK || !strings.Contains(detailRec.Body.String(), "should-not-leak-to-list") {
+		t.Fatalf("inbox detail expected 200 with raw_payload, got %d %s", detailRec.Code, detailRec.Body.String())
+	}
+
+	// 不存在的 id -> 404
+	missRec := httptest.NewRecorder()
+	mux.ServeHTTP(missRec, secureReq(adminSess, http.MethodGet, "/api/vault/inbox/inbox_missing", "", true))
+	if missRec.Code != http.StatusNotFound {
+		t.Fatalf("missing inbox item expected 404, got %d %s", missRec.Code, missRec.Body.String())
+	}
+}

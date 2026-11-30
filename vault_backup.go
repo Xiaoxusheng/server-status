@@ -701,7 +701,7 @@ func uploadVaultBackupCLI(remoteDir, localPath string, keepRemote int) (string, 
 
 	name := filepath.Base(localPath)
 	if out, err := vaultRunCLI(bin, 10*time.Minute, "upload", "--np", "--ow", localPath, remoteDir); err != nil {
-		return "", fmt.Errorf("aliyunpan 上传失败: %v %s", err, tailString(out, 200))
+		return "", fmt.Errorf("aliyunpan 上传失败: %v %s", err, vaultCLIErrorSnippet(out, 200))
 	}
 	// 上传后回查一次，确认真的落到网盘（CLI 对部分失败仍返回 0）
 	out, err := vaultRunCLI(bin, 2*time.Minute, "ls", remoteDir)
@@ -724,6 +724,29 @@ func vaultRunCLI(bin string, timeout time.Duration, args ...string) (string, err
 	cmd.Env = append(os.Environ(), "LANG=C.UTF-8")
 	out, err := cmd.CombinedOutput()
 	return string(out), err
+}
+
+// vaultCLIErrorSnippet 摘取 CLI 失败输出里的“能用来定位问题”的部分。
+// 为什么不是纯 tail：aliyunpan token 过期时，真正有用的首行是「尝试登录失败，请使用 login 命令重新登录」，
+// 后面才是几十行 panic 堆栈；只取尾部 200 字符恰好把首行切掉，日志看起来像程序崩溃而非登录过期。
+func vaultCLIErrorSnippet(out string, n int) string {
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" {
+		return ""
+	}
+	first := strings.TrimSpace(strings.SplitN(trimmed, "\n", 2)[0])
+	if r := []rune(first); len(r) > 160 {
+		first = string(r[:160]) + "…"
+	}
+	// 输出本身就很短时，首行已经是全部信息
+	if r := []rune(trimmed); len(r) <= n {
+		return trimmed
+	}
+	tail := tailString(trimmed, n)
+	if tail == "" || strings.Contains(tail, first) {
+		return first
+	}
+	return first + " … " + tail
 }
 
 func tailString(s string, n int) string {
