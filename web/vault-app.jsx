@@ -625,6 +625,10 @@
                 open: false, loading: false, project: '', scene: 'backend_go',
                 includeFull: true, data: null
             });
+            const [insightsDrawer, setInsightsDrawer] = useState({
+                open: false, loading: false, days: 30, data: null
+            });
+            const [agentActivityBar, setAgentActivityBar] = useState([]);
 
             const [handoffDetail, setHandoffDetail] = useState(null);
             const [handoffModal, setHandoffModal] = useState(null);
@@ -1252,8 +1256,9 @@
                         ttl_days: Number(mem.ttl_days) || 0,
                         verified_at: new Date().toISOString()
                     });
-                    message.success('已刷新核验时间');
+                    message.success('已确认核验并更新核验时间');
                     if (updated) setMemoryDetail(prev => (prev && prev.id === mem.id ? { ...prev, ...updated } : prev));
+                    loadSummary();
                     loadMemories();
                 } catch (e) {
                     message.error(e.message);
@@ -1451,6 +1456,72 @@
                     message.error(e.message);
                 }
             };
+
+            const loadInsightsData = async (days) => {
+                const d = Number(days) || 30;
+                const seq = listSeqRef.current.insights = (listSeqRef.current.insights || 0) + 1;
+                setInsightsDrawer(prev => ({ ...prev, open: true, loading: true, days: d }));
+                try {
+                    const data = await api('/api/vault/insights?days=' + d);
+                    if (listSeqRef.current.insights !== seq) return;
+                    setInsightsDrawer(prev => ({ ...prev, open: true, loading: false, days: d, data }));
+                    if (data && Array.isArray(data.agent_activity)) {
+                        setAgentActivityBar(data.agent_activity);
+                    }
+                } catch (e) {
+                    if (listSeqRef.current.insights !== seq) return;
+                    setInsightsDrawer(prev => ({ ...prev, loading: false }));
+                    message.error(e.message);
+                }
+            };
+
+            const openInsightsDrawer = (days) => {
+                setHandoffDetail(null);
+                setMemoryDetail(null);
+                loadInsightsData(days || insightsDrawer.days || 30);
+            };
+
+            const copyDynamicAgentRules = async () => {
+                try {
+                    const d = await api('/api/vault/rules-bundle');
+                    copyText((d && d.markdown) || AGENT_GLOBAL_RULE_TEXT, '最新口语化 Agent 规则');
+                } catch (e) {
+                    copyText(AGENT_GLOBAL_RULE_TEXT, '跨 Agent 全局规则');
+                }
+            };
+
+            const copyOnboardingBundle = async () => {
+                if (!issuedWizard) return;
+                let rulesMd = AGENT_GLOBAL_RULE_TEXT;
+                try {
+                    const d = await api('/api/vault/rules-bundle');
+                    if (d && d.markdown) rulesMd = d.markdown;
+                } catch (e) { }
+                const pack = [
+                    '# Home-Vault 新客户端一键接入包',
+                    '',
+                    '## 1. MCP 配置（mcp.json / Antigravity / Cursor / Claude Code）',
+                    '```json',
+                    wizardSnippets.antigravity,
+                    '```',
+                    '',
+                    '## 2. 跨 Agent 口语协作规则（贴入 CLAUDE.md / AGENTS.md / 全局规则）',
+                    rulesMd
+                ].join('\n');
+                copyText(pack, '新客户端一键接入包（配置+口语规则）');
+            };
+
+            useEffect(() => {
+                if (!auth.ok || !canView) return;
+                if (tab !== 'handoffs' && tab !== 'tokens') return;
+                let cancelled = false;
+                api('/api/vault/insights?days=30').then(d => {
+                    if (!cancelled && d && Array.isArray(d.agent_activity)) {
+                        setAgentActivityBar(d.agent_activity);
+                    }
+                }).catch(() => {});
+                return () => { cancelled = true; };
+            }, [tab, auth.ok, canView]);
 
             const openBootstrapDrawer = (projectInit, sceneInit) => {
                 const proj = projectInit !== undefined ? projectInit : (bootstrapDrawer.project || (handoffs[0] && handoffs[0].project) || '');
@@ -2011,6 +2082,11 @@
                                 {r.open_flags_count > 0 && (
                                     <Tag color="warning" icon={<UIIcon name="FlagOutlined" />} style={{ cursor: 'pointer' }} onClick={() => openMemoryDetail(r)}>
                                         存疑 {r.open_flags_count}
+                                    </Tag>
+                                )}
+                                {r.needs_review && (
+                                    <Tag color="orange" style={{ cursor: 'pointer' }} onClick={() => openMemoryDetail(r)}>
+                                        待复核
                                     </Tag>
                                 )}
                                 <Tag color={catMeta(r.category).color}>{catMeta(r.category).label}</Tag>
@@ -2631,7 +2707,7 @@
                                         <Tag color="blue">MCP Streamable HTTP</Tag>
                                         <span className="code-pill">{mcpUrl}</span>
                                         <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(mcpUrl, 'MCP 地址')}>复制地址</Button>
-                                        <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(AGENT_GLOBAL_RULE_TEXT, '跨 Agent 全局规则')}>复制 Agent 规则</Button>
+                                        <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={copyDynamicAgentRules}>复制最新 Agent 规则</Button>
                                     </div>
                                     <Space size={8}>
                                         {canManage && (
@@ -2769,6 +2845,9 @@
                                                                 <Button icon={<UIIcon name="RocketOutlined" />} onClick={() => openBootstrapDrawer()}>
                                                                     开工预览
                                                                 </Button>
+                                                                <Button icon={<UIIcon name="BarChartOutlined" />} onClick={() => openInsightsDrawer(30)}>
+                                                                    知识洞察
+                                                                </Button>
                                                                 <Button icon={<UIIcon name="SafetyCertificateOutlined" />} onClick={() => openAuditDrawer(60)}>
                                                                     记忆体检
                                                                 </Button>
@@ -2874,9 +2953,29 @@
                                                         <Alert
                                                             type="info"
                                                             showIcon
-                                                            style={{ marginBottom: 12 }}
+                                                            style={{ marginBottom: 10 }}
                                                             message="跨 Agent 无缝接力：一个 Agent 做到一半调用 save_handoff 保存当前进度后，点「接力口令」复制一句话发给另一个 Agent（Antigravity / Codex / WorkBuddy / ZCode），对方即刻接手继续干。"
                                                         />
+                                                        {agentActivityBar.length > 0 && (
+                                                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 12, padding: '8px 10px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
+                                                                <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)', fontWeight: 500 }}>近 30 天活跃 Agent：</span>
+                                                                {agentActivityBar.slice(0, 6).map(a => (
+                                                                    <Tag
+                                                                        key={a.agent_name}
+                                                                        color="purple"
+                                                                        style={{ cursor: a.last_project ? 'pointer' : 'default', marginRight: 0 }}
+                                                                        onClick={() => { if (a.last_project) openBootstrapDrawer(a.last_project, 'backend_go'); }}
+                                                                    >
+                                                                        {a.agent_name}
+                                                                        {a.last_project ? ` · ${a.last_project}` : ''}
+                                                                        {` · ${fmtTime(a.last_at).slice(5, 16)} (${a.calls_count}次)`}
+                                                                    </Tag>
+                                                                ))}
+                                                                <Button size="small" type="link" style={{ padding: 0, height: 'auto', marginLeft: 'auto' }} onClick={() => openInsightsDrawer(30)}>
+                                                                    查看洞察
+                                                                </Button>
+                                                            </div>
+                                                        )}
                                                         {isMobile ? (
                                                             handoffsLoading ? <div style={{ textAlign: 'center', padding: 24 }}><Spin /></div> :
                                                             handoffs.length === 0 ? <Empty description="暂无匹配的任务接力棒" /> : (
@@ -3509,10 +3608,18 @@
                                     {(memoryDetail.tags || []).map(t => <Tag key={t}>{t}</Tag>)}
                                     {(memoryDetail.aliases || []).map(a => <Tag key={'alias:' + a} color="cyan">别名: {a}</Tag>)}
                                     {memoryDetail.ttl_days > 0 && <Tag color="purple">保质期 {memoryDetail.ttl_days} 天</Tag>}
+                                    {memoryDetail.needs_review && <Tag color="orange">AI 改动待复核</Tag>}
                                     {memoryDetail.verified_at && <Tag color="green">已核验 {memoryDetail.verified_at.slice(0, 10)}</Tag>}
                                     {canManage && (
-                                        <Button size="small" type="link" style={{ padding: '0 4px', height: 22 }} icon={<UIIcon name="CheckCircleOutlined" />} onClick={() => markMemoryVerified(memoryDetail)}>
-                                            刷新核验
+                                        <Button
+                                            size="small"
+                                            type={memoryDetail.needs_review ? 'primary' : 'link'}
+                                            ghost={!!memoryDetail.needs_review}
+                                            style={memoryDetail.needs_review ? { height: 22 } : { padding: '0 4px', height: 22 }}
+                                            icon={<UIIcon name="CheckCircleOutlined" />}
+                                            onClick={() => markMemoryVerified(memoryDetail)}
+                                        >
+                                            {memoryDetail.needs_review ? '确认核验' : '刷新核验'}
                                         </Button>
                                     )}
                                 </Space>
@@ -4414,6 +4521,134 @@
                         </div>
                     </Drawer>
 
+                    {/* 知识库洞察抽屉（0 命中搜索词 / 命中率 / 高频记忆 / 多 Agent 活跃度） */}
+                    <Drawer
+                        title={
+                            <Space size={8}>
+                                <UIIcon name="BarChartOutlined" />
+                                <span>知识库检索洞察与多 Agent 协作看板</span>
+                            </Space>
+                        }
+                        open={insightsDrawer.open}
+                        onClose={() => setInsightsDrawer(prev => ({ ...prev, open: false }))}
+                        width={isMobile ? '100vw' : 760}
+                        extra={
+                            <Segmented
+                                size="small"
+                                value={insightsDrawer.days}
+                                options={[
+                                    { value: 7, label: '近 7 天' },
+                                    { value: 30, label: '近 30 天' },
+                                    { value: 90, label: '近 90 天' }
+                                ]}
+                                onChange={d => loadInsightsData(d)}
+                            />
+                        }
+                    >
+                        {insightsDrawer.loading ? (
+                            <div style={{ textAlign: 'center', padding: 40 }}><Spin /></div>
+                        ) : insightsDrawer.data && (() => {
+                            const ins = insightsDrawer.data;
+                            const zeros = Array.isArray(ins.zero_hit_queries) ? ins.zero_hit_queries : [];
+                            const tops = Array.isArray(ins.top_read_memories) ? ins.top_read_memories : [];
+                            const agents = Array.isArray(ins.agent_activity) ? ins.agent_activity : [];
+                            const hitRateStr = ins.search_total > 0 ? (Number(ins.search_hit_rate) || 0).toFixed(1) + '%' : '-';
+                            return (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                                    <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr 1fr' : 'repeat(4, 1fr)', gap: 8 }}>
+                                        <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                            <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>近 {ins.days} 天检索次数</div>
+                                            <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}>{ins.search_total}</div>
+                                        </div>
+                                        <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                            <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>检索命中率</div>
+                                            <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}>{hitRateStr}</div>
+                                        </div>
+                                        <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                            <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>0 命中搜索词</div>
+                                            <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2, color: zeros.length > 0 ? 'var(--color-warning)' : undefined }}>{zeros.length} 个</div>
+                                        </div>
+                                        <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                            <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>活跃 Agent</div>
+                                            <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}>{agents.length} 个</div>
+                                        </div>
+                                    </div>
+
+                                    <div>
+                                        <Divider orientation="left" style={{ margin: '6px 0 10px' }}>① 0 命中搜索词（补别名 / 补文档盲区）</Divider>
+                                        {zeros.length === 0 ? (
+                                            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无 0 命中搜索词，检索覆盖良好" />
+                                        ) : (
+                                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                                {zeros.map((z, idx) => (
+                                                    <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                                        <Space size={6} wrap>
+                                                            <span className="code-pill">{z.query}</span>
+                                                            <Tag color="warning">0 命中 {z.count} 次</Tag>
+                                                            {z.last_actor && <Tag color="purple">{z.last_actor}</Tag>}
+                                                            <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>{fmtTime(z.last_at)}</span>
+                                                        </Space>
+                                                        <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(z.query, '搜索词（可贴入记忆别名）')}>
+                                                            复制词
+                                                        </Button>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+
+                                    <div>
+                                        <Divider orientation="left" style={{ margin: '6px 0 10px' }}>② 高频读取记忆 Top 10</Divider>
+                                        {tops.length === 0 ? (
+                                            <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>暂无被 Agent 读取过的记忆记录</div>
+                                        ) : (
+                                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                                {tops.map(m => (
+                                                    <div
+                                                        key={m.id}
+                                                        style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px', cursor: 'pointer' }}
+                                                        onClick={() => { setInsightsDrawer(p => ({ ...p, open: false })); openMemoryDetail({ id: m.id, slug: m.slug, title: m.title }); }}
+                                                    >
+                                                        <Space size={6} wrap>
+                                                            <span className="code-pill">{m.slug}</span>
+                                                            <strong>{m.title}</strong>
+                                                            {m.needs_review && <Tag color="orange">待复核</Tag>}
+                                                        </Space>
+                                                        <Space size={6}>
+                                                            <Tag color="blue">被读 {m.read_count} 次</Tag>
+                                                            {m.last_read_at && <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>{fmtTime(m.last_read_at)}</span>}
+                                                        </Space>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+
+                                    <div>
+                                        <Divider orientation="left" style={{ margin: '6px 0 10px' }}>③ 多 Agent 协作活跃度</Divider>
+                                        {agents.length === 0 ? (
+                                            <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>近 {ins.days} 天暂无 Agent 调用记录</div>
+                                        ) : (
+                                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                                {agents.map(a => (
+                                                    <div key={a.agent_name} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                                        <Space size={6} wrap>
+                                                            <Tag color="purple">{a.agent_name}</Tag>
+                                                            <Tag>{a.calls_count} 次调用</Tag>
+                                                            {a.last_project && <span className="code-pill">{a.last_project}</span>}
+                                                            <span style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>最近：{a.last_action}</span>
+                                                        </Space>
+                                                        <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>{fmtTime(a.last_at)}</span>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+                                </div>
+                            );
+                        })()}
+                    </Drawer>
+
                     {/* 任务接力棒新增/编辑抽屉 */}
                     <Drawer
                         title={handoffModal?.mode === 'edit' ? '编辑任务接力棒' : '新建任务接力棒'}
@@ -4903,9 +5138,14 @@
                                     style={{ marginBottom: 12 }}
                                     message="服务端仅保存 SHA-256 哈希，关闭弹窗后无法再次找回明文，请立即复制保存。"
                                 />
-                                <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 14 }}>
+                                <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 10 }}>
                                     <div className="secret-plain-box" style={{ flex: 1 }}>{issuedWizard.plain_token}</div>
-                                    <Button type="primary" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(issuedWizard.plain_token, '令牌明文')}>复制</Button>
+                                    <Button type="primary" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(issuedWizard.plain_token, '令牌明文')}>复制令牌</Button>
+                                </div>
+                                <div style={{ marginBottom: 14 }}>
+                                    <Button size="small" icon={<UIIcon name="RocketOutlined" />} onClick={copyOnboardingBundle}>
+                                        一键复制：新客户端接入包（MCP 配置 + 口语协作规则二合一）
+                                    </Button>
                                 </div>
                                 <Tabs
                                     size="small"
