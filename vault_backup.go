@@ -798,12 +798,16 @@ func StartVaultBackupLoop(parent context.Context) {
 		vaultBackupRunner.cancel()
 	}
 	done := make(chan struct{})
+	// 关闭收口到 sync.Once：cancel 与协程退出都会走到关闭，双 close 会在停服时 panic
+	// （2026-11-30 线上重启实测：close of closed channel，导致 systemd 记 failed 状态）
+	var doneOnce sync.Once
+	closeDone := func() { doneOnce.Do(func() { close(done) }) }
 	vaultBackupRunner.done = done
-	vaultBackupRunner.cancel = func() { close(done) }
+	vaultBackupRunner.cancel = closeDone
 	vaultBackupRunner.mu.Unlock()
 
 	go func() {
-		defer close(done)
+		defer closeDone()
 		ticker := time.NewTicker(vaultBackupCheckInterval)
 		defer ticker.Stop()
 		timer := time.NewTimer(45 * time.Second)

@@ -8,6 +8,7 @@ package main
 //     特别校验失败时 OpenList 仍返回 HTTP 200、必须解析 body.code。
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"io"
@@ -224,4 +225,27 @@ func TestPlanVaultRemotePrune(t *testing.T) {
 	if got := planVaultRemotePrune(lsOut, 5); len(got) != 0 {
 		t.Fatalf("未超保留数不应删除，实际 %v", got)
 	}
+}
+
+// TestVaultBackupLoopStopNoDoubleClose 回归：StopVaultBackupLoop 的 cancel 与协程退出
+// defer 都会关闭同一个 done 通道，未用 sync.Once 收口时停服必然 panic（close of closed
+// channel，2026-11-30 线上重启实测）。该用例在旧实现下会让测试进程 panic 失败。
+func TestVaultBackupLoopStopNoDoubleClose(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	StartVaultBackupLoop(ctx)
+	StopVaultBackupLoop() // 关闭 done → 协程 select 命中后 defer 再关一次
+	StopVaultBackupLoop() // 二次 Stop 不应 panic
+
+	// 重复启停同样不能 panic（配置热更新 / 信号处理都会走到）
+	StartVaultBackupLoop(context.Background())
+	StopVaultBackupLoop()
+
+	// 由父 context 先取消、协程自行退出的路径
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	StartVaultBackupLoop(ctx2)
+	cancel2()
+	time.Sleep(50 * time.Millisecond)
+	StopVaultBackupLoop()
 }
