@@ -151,7 +151,7 @@ type failedLoginStats struct {
 // parseRecentFailedLogins 从审计日志（JSONL）统计近期的登录失败（action=auth.login.failed）
 func parseRecentFailedLogins(window time.Duration) failedLoginStats {
 	out := failedLoginStats{byIP: map[string]int{}}
-	data, err := os.ReadFile(auditLogFile)
+	data, err := os.ReadFile(auditLogPath())
 	if err != nil {
 		return out
 	}

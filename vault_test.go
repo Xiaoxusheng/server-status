@@ -34,14 +34,14 @@ func setupVaultTestEnv(t *testing.T) (*VaultStore, *http.ServeMux) {
 	userManager.Unlock()
 
 	oldStore := vaultStore
-	oldAuditFile := auditLogFile
+	oldAuditFile := auditLogPath()
 	oldKey := encryptionKey
 	oldLimiter := mcpFailLimiter
 	oldFlagLimiter := vaultFlagRateLimiterInst
 	oldTokenLimiter := vaultTokenRateLimiterInst
 
 	dir := t.TempDir()
-	auditLogFile = filepath.Join(dir, "audit.log")
+	setAuditLogPath(filepath.Join(dir, "audit.log"))
 	encryptionKey = "test-strong-vault-encryption-key-0123456789abcdef"
 	mcpFailLimiter = &vaultMCPFailLimiter{records: make(map[string]*vaultMCPFailRecord)}
 	// 限流器用例间隔离：滑窗计数是包级全局状态，不重置会跨用例累计误触发 429
@@ -57,7 +57,7 @@ func setupVaultTestEnv(t *testing.T) (*VaultStore, *http.ServeMux) {
 	t.Cleanup(func() {
 		_ = st.Close()
 		vaultStore = oldStore
-		auditLogFile = oldAuditFile
+		setAuditLogPath(oldAuditFile)
 		encryptionKey = oldKey
 		mcpFailLimiter = oldLimiter
 		vaultFlagRateLimiterInst = oldFlagLimiter

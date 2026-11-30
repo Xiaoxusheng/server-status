@@ -10,11 +10,31 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-// auditLogFile 审计日志路径（默认 <数据根目录>/audit.log，可用环境变量 AUDIT_LOG_FILE 覆盖）
-var auditLogFile = getEnvOr("AUDIT_LOG_FILE", filepath.Join(dataRoot(), "audit.log"))
+// auditLogFile 审计日志路径（默认 <数据根目录>/audit.log，可用环境变量 AUDIT_LOG_FILE 覆盖）。
+// 只允许经 auditLogPath / setAuditLogPath 读写：测试会改写该路径做隔离，而尚未结束的
+// 后台会话 goroutine 仍会写审计，裸读裸写会被 -race 判为数据竞争。
+var (
+	auditLogFileMu sync.RWMutex
+	auditLogFile   = getEnvOr("AUDIT_LOG_FILE", filepath.Join(dataRoot(), "audit.log"))
+)
+
+// auditLogPath 返回当前审计日志路径（并发安全）
+func auditLogPath() string {
+	auditLogFileMu.RLock()
+	defer auditLogFileMu.RUnlock()
+	return auditLogFile
+}
+
+// setAuditLogPath 改写审计日志路径（生产仅初始化时生效，测试用于隔离临时目录）
+func setAuditLogPath(p string) {
+	auditLogFileMu.Lock()
+	auditLogFile = p
+	auditLogFileMu.Unlock()
+}
 
 // auditAction 记录高风险操作到审计日志（服务变更、防火墙修改等）
 func auditAction(r *http.Request, action, detail string) {
@@ -53,11 +73,12 @@ func writeAuditEntry(username, clientIP, action, detail string) {
 	if err != nil {
 		return
 	}
-	if err := os.MkdirAll(dirOf(auditLogFile), 0755); err != nil {
+	path := auditLogPath()
+	if err := os.MkdirAll(dirOf(path), 0755); err != nil {
 		log.Printf("创建审计日志目录失败: %v", err)
 		return
 	}
-	f, err := os.OpenFile(auditLogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		log.Printf("写入审计日志失败: %v", err)
 		return
@@ -76,7 +97,7 @@ func auditQueryHandler(w http.ResponseWriter, r *http.Request) {
 	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 && n <= 200 {
 		limit = n
 	}
-	data, err := os.ReadFile(auditLogFile)
+	data, err := os.ReadFile(auditLogPath())
 	if err != nil {
 		writeJSON(w, http.StatusOK, "获取审计记录成功", []map[string]interface{}{})
 		return

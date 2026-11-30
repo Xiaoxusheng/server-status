@@ -514,19 +514,26 @@ func TestMediaReencryptMigration(t *testing.T) {
 		t.Fatal("首次触发应成功")
 	}
 	deadline := time.Now().Add(3 * time.Second)
-	for st.reenc.running && time.Now().Before(deadline) {
+	for reencRunning(st) && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if st.reenc.running {
+	if reencRunning(st) {
 		t.Fatal("后台迁移应完成")
 	}
 	if started := st.startMediaReencrypt(); !started {
 		t.Fatal("完成后再次触发应成功")
 	}
 	deadline = time.Now().Add(3 * time.Second)
-	for st.reenc.running && time.Now().Before(deadline) {
+	for reencRunning(st) && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// reencRunning 并发安全地读取后台迁移运行态（reenc 字段由 reencMu 保护，直接读会被 -race 抓）
+func reencRunning(st *PrivateStore) bool {
+	st.reencMu.Lock()
+	defer st.reencMu.Unlock()
+	return st.reenc.running
 }
 
 // TestCloudDisabledNoSideEffects 云同步关闭时：入队直接短路、新上传仍是 PVMEDIA2、旧接口可读

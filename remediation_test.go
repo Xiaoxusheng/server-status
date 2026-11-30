@@ -72,9 +72,9 @@ func setupRemediationTest(t *testing.T) (*OpsStore, string) {
 	t.Cleanup(func() { remEngine.store = oldStore })
 
 	tmpAudit := filepath.Join(t.TempDir(), "audit.log")
-	oldAudit := auditLogFile
-	auditLogFile = tmpAudit
-	t.Cleanup(func() { auditLogFile = oldAudit })
+	oldAudit := auditLogPath()
+	setAuditLogPath(tmpAudit)
+	t.Cleanup(func() { setAuditLogPath(oldAudit) })
 
 	remEngine.mu.Lock()
 	remEngine.inFlight = map[string]bool{}

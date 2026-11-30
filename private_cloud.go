@@ -534,9 +534,11 @@ func (s *PrivateStore) runMediaReencrypt() {
 	}
 	s.reencMu.Lock()
 	s.reenc.running = false
+	// 锁内取计数快照：日志里的 scanned/migrated 等由 bump 系列在锁内更新，锁外读会与并发迁移竞争
+	done := s.reenc
 	s.reencMu.Unlock()
 	log.Printf("🔐 手记媒体重加密迁移完成：扫描 %d，迁移 %d，跳过 %d，失败 %d，耗时 %s",
-		s.reenc.scanned, s.reenc.migrated, s.reenc.skipped, s.reenc.errors, time.Since(start).Round(time.Millisecond))
+		done.scanned, done.migrated, done.skipped, done.errors, time.Since(start).Round(time.Millisecond))
 }
 
 // bumpReenc 系列更新迁移计数（短临界区）
