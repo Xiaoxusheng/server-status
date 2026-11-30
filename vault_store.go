@@ -339,7 +339,7 @@ type VaultSearchHit struct {
 	Env           string   `json:"env,omitempty"`
 	Region        string   `json:"region,omitempty"`
 	Summary       string   `json:"summary,omitempty"`
-	Snippet       string   `json:"snippet,omitempty"` // FTS5 高亮片段（【】标记关键词）
+	Snippet       string   `json:"snippet,omitempty"`    // FTS5 高亮片段（【】标记关键词）
 	Section       string   `json:"section,omitempty"`    // 命中所处的 Markdown 小节标题（便于 get_memory 按节读取）
 	MatchMode     string   `json:"match_mode,omitempty"` // 检索命中阶段（fts_and / fts_or / token_fallback）
 	MaskedPreview string   `json:"masked_preview,omitempty"`
@@ -725,6 +725,30 @@ func (s *VaultStore) migrate() error {
 		}
 	}
 	s.backfillMemoryLinksIfEmpty()
+	// 历史数据清理：把浏览器 new Date().toISOString() 写入的带毫秒 verified_at 规范为无毫秒 RFC3339，修复 SQL 字符串比较误判待复核
+	_, _ = s.db.Exec(`
+		UPDATE vault_memories
+		SET verified_at = substr(verified_at, 1, 19) || 'Z'
+		WHERE length(verified_at) > 20 AND substr(verified_at, 20, 1) = '.' AND substr(verified_at, -1) = 'Z'
+	`)
+	// 历史数据修复：早期 Web 端「确认核验」把浏览器时间写进 verified_at（本机实测比服务器慢约 4 秒），
+	// 同一次保存又用服务器时间刷了 updated_at，于是点过核验的条目仍被判为待复核。
+	// 判定依据用内容版本而不是时间差：核验之后没有任何新版本 ⇒ 此后只有核验/元数据变动，条目确实是已核验状态。
+	if res, err := s.db.Exec(`
+		UPDATE vault_memories
+		SET verified_at = updated_at
+		WHERE updated_by_type = 'agent_token'
+		  AND verified_at != ''
+		  AND verified_at < updated_at
+		  AND NOT EXISTS (
+		      SELECT 1 FROM vault_memory_revisions r
+		      WHERE r.memory_id = vault_memories.id AND r.created_at > vault_memories.verified_at
+		  )
+	`); err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			log.Printf("🩹 已修复 %d 条「已核验仍待复核」记录（浏览器时钟落后导致，无后续内容版本佐证）", n)
+		}
+	}
 	s.seedBuiltinPrompts()
 	// FTS5 全文检索虚表 + 触发器 + 重建（失败仅告警，检索自动回退包含匹配）
 	migrateVaultFTS(s)
@@ -1367,12 +1391,37 @@ func scanVaultMemory(scan func(dest ...interface{}) error) (*VaultMemory, error)
 
 // vaultApplyReviewState 统一派生“AI 写入但尚未经管理员复核”标记（内存态字段，不落库）；
 // 判定口径与 Summary/GetVaultInsights 的 SQL 保持一致，避免不同读路径给出矛盾结论。
+func vaultNormalizeRFC3339UTC(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return ts.UTC().Format(time.RFC3339)
+	}
+	return s
+}
+
 func vaultApplyReviewState(m *VaultMemory) {
 	if m == nil {
 		return
 	}
-	m.NeedsReview = m.UpdatedByType == "agent_token" &&
-		(strings.TrimSpace(m.VerifiedAt) == "" || m.VerifiedAt < m.UpdatedAt)
+	if m.UpdatedByType != "agent_token" {
+		m.NeedsReview = false
+		return
+	}
+	vs := strings.TrimSpace(m.VerifiedAt)
+	if vs == "" {
+		m.NeedsReview = true
+		return
+	}
+	vt, verr := time.Parse(time.RFC3339Nano, vs)
+	ut, uerr := time.Parse(time.RFC3339Nano, strings.TrimSpace(m.UpdatedAt))
+	if verr == nil && uerr == nil {
+		m.NeedsReview = vt.Before(ut)
+		return
+	}
+	m.NeedsReview = vs < m.UpdatedAt
 }
 
 const vaultMemorySelectCols = `
@@ -1630,9 +1679,16 @@ func (s *VaultStore) updateMemoryWithExistingLocked(existing *VaultMemory, in Va
 		nextActorName = actorName
 	}
 
-	nextVerifiedAt := in.VerifiedAt
+	nextUpdatedAt := existing.UpdatedAt
+	if changed || nextUpdatedAt == "" {
+		nextUpdatedAt = now
+	}
+	nextVerifiedAt := vaultNormalizeRFC3339UTC(in.VerifiedAt)
 	if nextVerifiedAt == "" {
-		nextVerifiedAt = existing.VerifiedAt
+		nextVerifiedAt = vaultNormalizeRFC3339UTC(existing.VerifiedAt)
+	} else if actorType == "web_user" {
+		// 前端确认核验传来的浏览器时钟可能带毫秒（ASCII '.' < 'Z'）或落后服务器几秒，统一对齐服务端时钟
+		nextVerifiedAt = now
 	}
 	res, err := tx.Exec(`
 		UPDATE vault_memories
@@ -1640,7 +1696,7 @@ func (s *VaultStore) updateMemoryWithExistingLocked(existing *VaultMemory, in Va
 		    pinned = ?, locked = ?, updated_by_type = ?, updated_by = ?, verified_at = ?, ttl_days = ?, updated_at = ?
 		WHERE id = ?`,
 		in.Slug, in.Title, in.Category, vaultMarshalJSON(in.Tags, "[]"), vaultMarshalJSON(in.Aliases, "[]"),
-		in.Summary, in.Content, pinned, locked, nextActorType, nextActorName, nextVerifiedAt, in.TTLDays, now, existing.ID,
+		in.Summary, in.Content, pinned, locked, nextActorType, nextActorName, nextVerifiedAt, in.TTLDays, nextUpdatedAt, existing.ID,
 	)
 	if err != nil {
 		if vaultIsUniqueErr(err) {
@@ -4315,7 +4371,6 @@ func (s *VaultStore) GetVaultInsights(days int) (*VaultInsightsReport, error) {
 
 	return rep, nil
 }
-
 
 // ==================== 功能 4：[[slug]] 双向链接与一跳图谱 ====================
 

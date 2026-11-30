@@ -3148,3 +3148,143 @@ func TestVaultInboxAPIListAndDetail(t *testing.T) {
 		t.Fatalf("missing inbox item expected 404, got %d %s", missRec.Code, missRec.Body.String())
 	}
 }
+
+// TestVaultMemoryVerifiedAtNormalization 锁住「核验时间带毫秒导致待复核永不消失」的修复：
+// 1) 读取路径（vaultApplyReviewState）按时间解析比较，不再依赖字符串字典序；
+// 2) 管理员确认核验时用服务端时钟覆盖浏览器时钟，避免毫秒/时钟偏移写进库；
+// 3) 启动迁移把历史带毫秒的 verified_at 规范为无毫秒 RFC3339，SQL 侧 string compare 才不会误判。
+func TestVaultMemoryVerifiedAtNormalization(t *testing.T) {
+	s, err := NewVaultStore(filepath.Join(t.TempDir(), "vault_verify.db"))
+	if err != nil {
+		t.Fatalf("NewVaultStore failed: %v", err)
+	}
+	defer s.Close()
+
+	mem, err := s.CreateMemoryWithActor(VaultMemory{
+		Slug: "verify-case", Title: "核验用例", Category: "note", Content: "第一版正文",
+	}, "agent_token", "agent-a")
+	if err != nil {
+		t.Fatalf("create memory: %v", err)
+	}
+	// AI 写入且从未核验 -> 待复核（预期口径）
+	if !mem.NeedsReview {
+		t.Fatalf("agent 新建且未核验应标待复核: %+v", mem)
+	}
+
+	// 管理员确认核验，前端传来带毫秒的时间 -> 落库应为无毫秒的服务端时间，待复核消失
+	confirm := *mem
+	confirm.VerifiedAt = "2026-11-30T08:00:00.123Z"
+	verified, err := s.UpdateMemoryWithActor(mem.ID, confirm, "web_user", "admin", "确认核验")
+	if err != nil {
+		t.Fatalf("web verify: %v", err)
+	}
+	if verified.NeedsReview {
+		t.Fatalf("确认核验后不应再标待复核: verified_at=%q updated_at=%q", verified.VerifiedAt, verified.UpdatedAt)
+	}
+	if len(verified.VerifiedAt) != 20 || strings.Contains(verified.VerifiedAt, ".") {
+		t.Fatalf("核验时间应规范为无毫秒 RFC3339，got %q", verified.VerifiedAt)
+	}
+
+	// SQL 派生口径（Summary 用字符串比较）必须同步为 0，否则列表与概览会互相矛盾
+	sum, err := s.Summary()
+	if err != nil {
+		t.Fatalf("summary: %v", err)
+	}
+	if sum.NeedsReviewMemoriesCount != 0 {
+		t.Fatalf("核验后 SQL 口径仍报待复核 %d 条", sum.NeedsReviewMemoriesCount)
+	}
+
+	// Agent 再次改内容 -> 待复核回归（时间戳精确到秒，先跨过这一秒再改，否则同秒内无法区分先后）
+	time.Sleep(1100 * time.Millisecond)
+	upd, err := s.GetMemoryBySlugOrID(mem.ID)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	upd.Content = "第二版正文"
+	agentEdited, err := s.UpdateMemoryWithActor(mem.ID, *upd, "agent_token", "agent-a", "agent 更新")
+	if err != nil {
+		t.Fatalf("agent update: %v", err)
+	}
+	if !agentEdited.NeedsReview {
+		t.Fatalf("agent 覆盖内容后应重新标待复核")
+	}
+
+	// 历史脏数据：直接写入与 updated_at 同秒的带毫秒 verified_at，重启触发迁移后应被清洗且判定为已核验
+	legacy := agentEdited.UpdatedAt
+	if len(legacy) != 20 {
+		t.Fatalf("预期 updated_at 为无毫秒 RFC3339，got %q", legacy)
+	}
+	if _, err := s.db.Exec(`UPDATE vault_memories SET verified_at = ? WHERE id = ?`, legacy[:19]+".456Z", mem.ID); err != nil {
+		t.Fatalf("inject legacy verified_at: %v", err)
+	}
+	if err := s.migrate(); err != nil {
+		t.Fatalf("re-run migrate: %v", err)
+	}
+	got, err := s.GetMemoryBySlugOrID(mem.ID)
+	if err != nil {
+		t.Fatalf("reload after migrate: %v", err)
+	}
+	if got.VerifiedAt != legacy {
+		t.Fatalf("历史带毫秒核验时间应被清洗为 %q, got %q", legacy, got.VerifiedAt)
+	}
+	if got.NeedsReview {
+		t.Fatalf("清洗后同秒核验不应判为待复核: verified_at=%q updated_at=%q", got.VerifiedAt, got.UpdatedAt)
+	}
+}
+
+// TestVaultRepairFalseNeedsReview 覆盖历史数据修复：早期 Web 端核验写入的是浏览器时间（比服务器慢几秒），
+// 同一次保存又把 updated_at 刷成服务器时间，导致「点过核验仍带待复核」。修复只认「核验后无新内容版本」的条目，
+// 核验之后确实被改过内容的条目必须保持待复核。
+func TestVaultRepairFalseNeedsReview(t *testing.T) {
+	s, err := NewVaultStore(filepath.Join(t.TempDir(), "vault_repair.db"))
+	if err != nil {
+		t.Fatalf("NewVaultStore failed: %v", err)
+	}
+	defer s.Close()
+
+	mk := func(slug string) *VaultMemory {
+		m, err := s.CreateMemoryWithActor(VaultMemory{
+			Slug: slug, Title: slug, Category: "note", Content: "正文",
+		}, "agent_token", "agent-a")
+		if err != nil {
+			t.Fatalf("create %s: %v", slug, err)
+		}
+		return m
+	}
+
+	// A：核验时间比 updated_at 早 4 秒，且核验后没有任何新版本 -> 应被修复
+	a := mk("repair-a")
+	aUpd, _ := time.Parse(time.RFC3339, a.UpdatedAt)
+	if _, err := s.db.Exec(`UPDATE vault_memories SET verified_at = ? WHERE id = ?`,
+		aUpd.Add(-4*time.Second).Format(time.RFC3339), a.ID); err != nil {
+		t.Fatalf("inject skew verified_at: %v", err)
+	}
+
+	// B：同样先核验，但之后 Agent 确实改过内容（留下新版本）-> 必须保持待复核
+	b := mk("repair-b")
+	bUpd, _ := time.Parse(time.RFC3339, b.UpdatedAt)
+	if _, err := s.db.Exec(`UPDATE vault_memories SET verified_at = ? WHERE id = ?`,
+		bUpd.Add(-4*time.Second).Format(time.RFC3339), b.ID); err != nil {
+		t.Fatalf("inject skew verified_at: %v", err)
+	}
+	time.Sleep(1100 * time.Millisecond) // 时间戳精确到秒，跨秒后才能产生"核验之后"的版本
+	bNow, _ := s.GetMemoryBySlugOrID(b.ID)
+	bNow.Content = "核验之后又被 Agent 改过"
+	if _, err := s.UpdateMemoryWithActor(b.ID, *bNow, "agent_token", "agent-a", "agent 更新"); err != nil {
+		t.Fatalf("agent update b: %v", err)
+	}
+
+	if err := s.migrate(); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	gotA, _ := s.GetMemoryBySlugOrID(a.ID)
+	if gotA.NeedsReview || gotA.VerifiedAt != gotA.UpdatedAt {
+		t.Fatalf("A 应被修复为已核验（verified_at=updated_at），got verified=%q updated=%q needs_review=%v",
+			gotA.VerifiedAt, gotA.UpdatedAt, gotA.NeedsReview)
+	}
+	gotB, _ := s.GetMemoryBySlugOrID(b.ID)
+	if !gotB.NeedsReview {
+		t.Fatalf("B 核验后内容被改过，必须保持待复核: verified=%q updated=%q", gotB.VerifiedAt, gotB.UpdatedAt)
+	}
+}
