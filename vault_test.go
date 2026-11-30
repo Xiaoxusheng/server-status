@@ -2013,14 +2013,25 @@ func TestVaultFTSSearch(t *testing.T) {
 		t.Fatalf("slug search unexpected: %+v", hits)
 	}
 
-	// 1c. 多词查询为 AND 语义（每个词都出现在同一条记忆才命中）
+	// 1c. 多词查询先走严格 AND：每个词都出现在同一条记忆时优先命中
 	hits = st.searchMemoriesHybrid("原子替换 systemctl", "", 10)
 	if len(hits) != 1 || hits[0].Key != "fts-pinned" {
 		t.Fatalf("multi-word AND unexpected: %+v", hits)
 	}
+	if hits[0].MatchMode != "fts_and" {
+		t.Fatalf("strict AND hit should be marked fts_and: %+v", hits)
+	}
+
+	// 1c-2. 严格 AND 无结果时按 OR 降级补齐（召回优先），降级结果必须带 fts_or 标记，
+	// 便于前端区分"精确命中"与"降级召回"。
 	hits = st.searchMemoriesHybrid("原子替换 watchdog", "", 10)
-	if len(hits) != 0 {
-		t.Fatalf("AND across memories should not hit: %+v", hits)
+	if len(hits) != 2 {
+		t.Fatalf("progressive OR fallback unexpected: %+v", hits)
+	}
+	for _, h := range hits {
+		if h.MatchMode != "fts_or" {
+			t.Fatalf("relaxed hit should be marked fts_or: %+v", h)
+		}
 	}
 
 	// 2. 两处都含的关键词：pinned 加权后排前
@@ -2897,5 +2908,150 @@ func TestVaultInsightsFuzzyHandoffNeedsReviewAndSyncRules(t *testing.T) {
 	md := buildVaultRulesMarkdown(st)
 	if !strings.Contains(md, "session_bootstrap") || !strings.Contains(md, "server-status-arch") {
 		t.Fatalf("unexpected rules markdown: %s", md)
+	}
+}
+
+// ==================== 功能 1/2/4/5 单元测试 ====================
+
+func TestVaultMCPToolAnnotations(t *testing.T) {
+	tok := &VaultToken{
+		Name:   "test-agent",
+		Scopes: []string{"server:read", "memory:read", "memory:write", "secret:read", "ops:read"},
+	}
+	tools := buildMCPToolsForToken(tok)
+	if len(tools) == 0 {
+		t.Fatal("expected non-empty MCP tools")
+	}
+	foundInboxList := false
+	foundInboxResolve := false
+	for _, td := range tools {
+		if td.Annotations == nil {
+			t.Fatalf("tool %s missing MCP ToolAnnotations", td.Name)
+		}
+		if td.Annotations.ReadOnlyHint == nil || td.Annotations.DestructiveHint == nil {
+			t.Fatalf("tool %s missing readOnlyHint/destructiveHint", td.Name)
+		}
+		if td.Name == "vault_search" && !*td.Annotations.ReadOnlyHint {
+			t.Fatalf("vault_search should be readOnlyHint=true")
+		}
+		if td.Name == "upsert_memory" && *td.Annotations.ReadOnlyHint {
+			t.Fatalf("upsert_memory should be readOnlyHint=false")
+		}
+		if td.Name == "list_inbox" {
+			foundInboxList = true
+		}
+		if td.Name == "resolve_inbox" {
+			foundInboxResolve = true
+		}
+	}
+	if !foundInboxList || !foundInboxResolve {
+		t.Fatalf("expected list_inbox and resolve_inbox tools to be registered")
+	}
+}
+
+func TestVaultSearchProgressiveRelaxation(t *testing.T) {
+	s, err := NewVaultStore(filepath.Join(t.TempDir(), "vault_search_relax.db"))
+	if err != nil {
+		t.Fatalf("NewVaultStore failed: %v", err)
+	}
+	defer s.Close()
+
+	_, err = s.CreateMemory(VaultMemory{
+		Slug:     "nginx-proxy-guide",
+		Title:    "Nginx 反向代理与 TLS 配置",
+		Category: "network",
+		Aliases:  []string{"反代", "nginx-tls"},
+		Content:  "使用 Nginx 配置 HTTPS 反向代理与 WebSocket 转发。",
+		Pinned:   true,
+	})
+	if err != nil {
+		t.Fatalf("CreateMemory failed: %v", err)
+	}
+
+	// 含短词 + 不存在的组合词，旧实现会直接 0 命中；渐进降级应能稳定召回
+	hits := s.searchMemoriesHybrid("nginx 不存在词", "", 5)
+	if len(hits) == 0 || hits[0].Key != "nginx-proxy-guide" {
+		t.Fatalf("expected progressive relaxation hit for nginx-proxy-guide, got %+v", hits)
+	}
+	// 纯 2-rune 短词组合
+	shortHits := s.searchMemoriesHybrid("反代 转发", "", 5)
+	if len(shortHits) == 0 || shortHits[0].Key != "nginx-proxy-guide" {
+		t.Fatalf("expected token_fallback hit for short CJK words, got %+v", shortHits)
+	}
+}
+
+func TestVaultWikiLinksBidirectional(t *testing.T) {
+	s, err := NewVaultStore(filepath.Join(t.TempDir(), "vault_links.db"))
+	if err != nil {
+		t.Fatalf("NewVaultStore failed: %v", err)
+	}
+	defer s.Close()
+
+	m1, err := s.CreateMemory(VaultMemory{
+		Slug:     "dev-standard-index",
+		Title:    "全局开发规范总纲",
+		Category: "note",
+		Content:  "请阅读 [[backend-go-spec|Go后端规范]] 与 [[missing-doc]]。\n```\n[[ignored-in-code]]\n```",
+	})
+	if err != nil {
+		t.Fatalf("CreateMemory m1 failed: %v", err)
+	}
+	m2, err := s.CreateMemory(VaultMemory{
+		Slug:     "backend-go-spec",
+		Title:    "Go 后端开发规范",
+		Category: "note",
+		Content:  "回看总纲 [[dev-standard-index]]",
+	})
+	if err != nil {
+		t.Fatalf("CreateMemory m2 failed: %v", err)
+	}
+
+	out1, back1 := s.GetMemoryGraphLinks(m1.ID, m1.Slug)
+	if len(out1) != 2 {
+		t.Fatalf("expected 2 out links (ignoring code fence), got %+v", out1)
+	}
+	if len(back1) != 1 || back1[0].Slug != "backend-go-spec" {
+		t.Fatalf("expected backlink from backend-go-spec, got %+v", back1)
+	}
+	_, back2 := s.GetMemoryGraphLinks(m2.ID, m2.Slug)
+	if len(back2) != 1 || back2[0].Slug != "dev-standard-index" {
+		t.Fatalf("expected backlink from dev-standard-index, got %+v", back2)
+	}
+}
+
+func TestVaultCaptureInboxFlow(t *testing.T) {
+	s, err := NewVaultStore(filepath.Join(t.TempDir(), "vault_inbox.db"))
+	if err != nil {
+		t.Fatalf("NewVaultStore failed: %v", err)
+	}
+	defer s.Close()
+
+	it1, err := s.CreateCaptureInboxItem(VaultCaptureInboxItem{
+		SourceAgent:    "workbuddy-win",
+		CWD:            `C:\Users\dev\server-status`,
+		SessionID:      "sess-001",
+		TranscriptPath: `C:\Users\dev\transcript.jsonl`,
+		HookEvent:      "FinalStop",
+		Summary:        "完成了 FTS5 降级检索改造",
+	})
+	if err != nil {
+		t.Fatalf("CreateCaptureInboxItem failed: %v", err)
+	}
+	if it1.Project != "server-status" {
+		t.Fatalf("expected inferred project server-status, got %q", it1.Project)
+	}
+	// 同 session_id 重复上报应幂等更新同一条 pending 记录
+	it2, err := s.CreateCaptureInboxItem(VaultCaptureInboxItem{
+		SourceAgent: "workbuddy-win",
+		SessionID:   "sess-001",
+		HookEvent:   "FinalStop",
+		Summary:     "更新后的会话摘要",
+	})
+	if err != nil || it2.ID != it1.ID {
+		t.Fatalf("expected idempotent update to %s, got %+v err=%v", it1.ID, it2, err)
+	}
+	res, err := s.ResolveCaptureInboxItem(it1.ID, "promoted", "mem_123", "admin", "已提炼")
+	if err != nil || res.Status != "promoted" || res.PromotedMemoryID != "mem_123" {
+		t.Fatalf("ResolveCaptureInboxItem failed: %+v err=%v", res, err)
 	}
 }

@@ -7,8 +7,11 @@ package main
 
 import (
 	"log"
+	"math"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -375,22 +378,117 @@ func vaultFTSSnippetFor(content, query string, radius int) string {
 	return "…" + string(cr[start:end]) + "…"
 }
 
-// searchMemoriesHybrid 记忆检索统一入口：rune≥3 且 FTS 可用时走 FTS5 加权检索，
-// 否则（短查询 / 虚表缺失 / FTS 报错）回退全量包含匹配。检索增强失败绝不影响主流程。
+// vaultSearchCompositeBoost 统一复合重排加分：权威度（pinned/locked）+ 热度（log2 read_count）+ 近期活跃衰减
+func vaultSearchCompositeBoost(pinned, locked bool, readCount int, updatedAt string) int {
+	boost := 0
+	if pinned {
+		boost += 15
+	}
+	if locked {
+		boost += 10
+	}
+	if readCount > 0 {
+		pop := int(math.Round(math.Log2(float64(readCount+1)) * 3.0))
+		if pop > 12 {
+			pop = 12
+		}
+		boost += pop
+	}
+	if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(updatedAt)); err == nil {
+		days := time.Since(ts).Hours() / 24
+		switch {
+		case days <= 7:
+			boost += 8
+		case days <= 30:
+			boost += 4
+		}
+	}
+	return boost
+}
+
+// vaultFTSBuildOrMatch 从多词或含短词查询中抽取所有 ≥3 rune 的去重词，构造 FTS5 OR 降级表达式。
+func vaultFTSBuildOrMatch(query string) (string, bool) {
+	words := strings.Fields(query)
+	if len(words) == 0 {
+		return "", false
+	}
+	seen := make(map[string]bool, len(words))
+	parts := make([]string, 0, len(words))
+	for _, w := range words {
+		lw := strings.ToLower(w)
+		if utf8.RuneCountInString(w) < vaultFTSMinQueryRunes || seen[lw] {
+			continue
+		}
+		seen[lw] = true
+		parts = append(parts, `"`+strings.ReplaceAll(w, `"`, `""`)+`"`)
+	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	return strings.Join(parts, " OR "), true
+}
+
+// searchMemoriesHybrid 记忆渐进降级检索统一入口：
+// 1) FTS5 严格 AND（高精度） -> 2) 命中不足且多词/含短词时 FTS5 OR 降级（扣分补齐） ->
+// 3) 仍不足或纯短词查询时，按词元覆盖率 + 复合权重做内存子串保底，大幅降低 0 命中盲区。
 func (s *VaultStore) searchMemoriesHybrid(q, tag string, limit int) []VaultSearchHit {
 	if limit <= 0 {
 		limit = 10
 	}
-	if q != "" && s.vaultFTSSearchable() {
-		if matchExpr, ok := vaultFTSBuildMatch(q); ok {
-			hits, err := s.SearchMemoriesFTS(matchExpr, tag, limit)
-			if err == nil {
-				return hits
+	qTrim := strings.TrimSpace(q)
+	if qTrim == "" {
+		return s.searchMemoriesLegacy(q, tag)
+	}
+
+	merged := make([]VaultSearchHit, 0, limit)
+	seen := make(map[string]bool, limit)
+	appendUnique := func(list []VaultSearchHit) {
+		for _, h := range list {
+			if seen[h.ID] {
+				continue
 			}
-			log.Printf("VAULT FTS 检索失败，回退包含匹配: %v", err)
+			seen[h.ID] = true
+			merged = append(merged, h)
 		}
 	}
-	return s.searchMemoriesLegacy(q, tag)
+
+	words := strings.Fields(qTrim)
+	if s.vaultFTSSearchable() {
+		if matchExpr, ok := vaultFTSBuildMatch(qTrim); ok {
+			hits, err := s.searchMemoriesFTSWithMode(matchExpr, qTrim, tag, limit, "fts_and", 0)
+			if err == nil {
+				appendUnique(hits)
+			} else {
+				log.Printf("VAULT FTS AND 检索失败，尝试降级: %v", err)
+			}
+		}
+		// 阶段 2：多词查询命中不足，或存在 <3 rune 短词跳过 AND 时，用 ≥3 rune 词做 FTS5 OR 降级补齐
+		if len(merged) < limit && len(words) > 1 {
+			if orExpr, ok := vaultFTSBuildOrMatch(qTrim); ok {
+				orHits, err := s.searchMemoriesFTSWithMode(orExpr, qTrim, tag, limit, "fts_or", 22)
+				if err == nil {
+					appendUnique(orHits)
+				}
+			}
+		}
+	}
+
+	// 阶段 3：仍不足（含纯短词如 "go db" / "密钥 备份" 或 FTS 未命中）时走词元覆盖保底检索
+	if len(merged) == 0 || (len(merged) < limit && len(words) > 1) {
+		fb := s.searchMemoriesTokenFallback(qTrim, tag, limit)
+		appendUnique(fb)
+	}
+
+	sort.SliceStable(merged, func(i, j int) bool {
+		if merged[i].Score != merged[j].Score {
+			return merged[i].Score > merged[j].Score
+		}
+		return merged[i].UpdatedAt > merged[j].UpdatedAt
+	})
+	if len(merged) > limit {
+		merged = merged[:limit]
+	}
+	return merged
 }
 
 // vaultFTSBuildMatch 把用户查询转为 FTS5 MATCH 表达式：按空白拆词、每词独立短语并用 AND 连接
@@ -411,15 +509,19 @@ func vaultFTSBuildMatch(query string) (string, bool) {
 	return strings.Join(parts, " AND "), true
 }
 
-// SearchMemoriesFTS FTS5 全文检索记忆（matchExpr 由 vaultFTSBuildMatch 生成）。
-// 排序：bm25 越小越相关，pinned 与 30 天内不衰减的新鲜度作为权重减免；返回带【】高亮片段。
-// tag 过滤经 json_each 下推到 SQL，保证 LIMIT 之前完成（先截断后过滤会导致结果残缺）。
+// SearchMemoriesFTS FTS5 全文检索记忆（保持对外签名兼容，默认走 fts_and 模式）。
 func (s *VaultStore) SearchMemoriesFTS(matchExpr, tag string, limit int) ([]VaultSearchHit, error) {
+	return s.searchMemoriesFTSWithMode(matchExpr, "", tag, limit, "fts_and", 0)
+}
+
+// searchMemoriesFTSWithMode FTS5 检索 + 权威度/热度/新鲜度复合重排。
+func (s *VaultStore) searchMemoriesFTSWithMode(matchExpr, rawQuery, tag string, limit int, mode string, scorePenalty int) ([]VaultSearchHit, error) {
 	if limit <= 0 {
 		limit = 10
 	}
 	sqlStr := `
-		SELECT m.id, m.slug, m.title, m.category, m.tags_json, m.summary, m.content, m.pinned, m.updated_at,
+		SELECT m.id, m.slug, m.title, m.category, m.tags_json, m.aliases_json, m.summary, m.content,
+		       m.pinned, m.locked, m.read_count, m.updated_at,
 		       snippet(vault_memories_fts, 5, '【', '】', '…', 24) AS frag,
 		       bm25(vault_memories_fts) AS penalty
 		FROM vault_memories_fts
@@ -433,6 +535,7 @@ func (s *VaultStore) SearchMemoriesFTS(matchExpr, tag string, limit int) ([]Vaul
 	sqlStr += `
 		ORDER BY penalty
 		         + (CASE WHEN m.pinned THEN -0.8 ELSE 0 END)
+		         + (CASE WHEN m.locked THEN -0.4 ELSE 0 END)
 		         + max(0, (julianday('now') - julianday(m.updated_at) - 30)) * 0.01
 		LIMIT ?`
 	args = append(args, limit)
@@ -442,31 +545,154 @@ func (s *VaultStore) SearchMemoriesFTS(matchExpr, tag string, limit int) ([]Vaul
 	}
 	defer rows.Close()
 
+	rawLower := strings.ToLower(strings.TrimSpace(rawQuery))
 	hits := make([]VaultSearchHit, 0, limit)
 	for rows.Next() {
 		var h VaultSearchHit
-		var tagsJSON, content string
-		var pinned int
+		var tagsJSON, aliasesJSON, content string
+		var pinned, locked, readCount int
 		var penalty float64
-		if err := rows.Scan(&h.ID, &h.Key, &h.Title, &h.Category, &tagsJSON, &h.Summary, &content, &pinned, &h.UpdatedAt, &h.Snippet, &penalty); err != nil {
+		if err := rows.Scan(&h.ID, &h.Key, &h.Title, &h.Category, &tagsJSON, &aliasesJSON, &h.Summary, &content, &pinned, &locked, &readCount, &h.UpdatedAt, &h.Snippet, &penalty); err != nil {
 			return nil, err
 		}
 		h.Tags = vaultUnmarshalStringSlice(tagsJSON)
+		aliases := vaultUnmarshalStringSlice(aliasesJSON)
 		h.Type = "memory"
+		h.MatchMode = mode
 		if tok := vaultExtractSnippetToken(h.Snippet); tok != "" {
 			h.Section = vaultFindSectionHeadingForQuery(content, tok)
+		} else if rawLower != "" {
+			h.Section = vaultFindSectionHeadingForQuery(content, rawLower)
 		}
 		if h.Summary == "" && h.Snippet != "" {
 			h.Summary = h.Snippet
 		}
-		// bm25 惩罚值转正分（越小越相关），与其他类型的内存打分口径可比
-		h.Score = 60 - int(penalty*10)
-		if pinned != 0 {
-			h.Score += 15
+		h.Score = 60 - int(penalty*10) - scorePenalty + vaultSearchCompositeBoost(pinned != 0, locked != 0, readCount, h.UpdatedAt)
+		if rawLower != "" {
+			if strings.ToLower(h.Key) == rawLower {
+				h.Score += 45
+			} else if vaultHasTag(aliases, rawLower) {
+				h.Score += 35
+			} else if strings.Contains(strings.ToLower(h.Title), rawLower) {
+				h.Score += 18
+			}
 		}
 		hits = append(hits, h)
 	}
 	return hits, rows.Err()
+}
+
+// searchMemoriesTokenFallback 按词元拆分做多字段覆盖匹配，专治短词（如 go/db/密钥）与跨词组合 0 命中问题。
+func (s *VaultStore) searchMemoriesTokenFallback(q, tag string, limit int) []VaultSearchHit {
+	memories, err := s.ListMemories("", tag, "", 0)
+	if err != nil {
+		log.Printf("VAULT 记忆保底检索失败: %v", err)
+		return nil
+	}
+	qLower := strings.ToLower(strings.TrimSpace(q))
+	words := strings.Fields(qLower)
+	if len(words) == 0 {
+		return nil
+	}
+	hits := make([]VaultSearchHit, 0, limit)
+	for _, m := range memories {
+		slugL := strings.ToLower(m.Slug)
+		titleL := strings.ToLower(m.Title)
+		summaryL := strings.ToLower(m.Summary)
+		contentL := strings.ToLower(m.Content)
+		aliasesL := strings.ToLower(strings.Join(m.Aliases, " "))
+		tagsL := strings.ToLower(strings.Join(m.Tags, " "))
+
+		matched := 0
+		fieldScore := 0
+		firstMatchedTok := ""
+		for _, w := range words {
+			if w == "" {
+				continue
+			}
+			hitThis := false
+			if slugL == w || strings.Contains(slugL, w) {
+				fieldScore += 30
+				hitThis = true
+			}
+			if strings.Contains(aliasesL, w) {
+				fieldScore += 28
+				hitThis = true
+			}
+			if strings.Contains(titleL, w) {
+				fieldScore += 24
+				hitThis = true
+			}
+			if strings.Contains(tagsL, w) {
+				fieldScore += 18
+				hitThis = true
+			}
+			if strings.Contains(summaryL, w) {
+				fieldScore += 14
+				hitThis = true
+			}
+			if strings.Contains(contentL, w) {
+				fieldScore += 10
+				hitThis = true
+			}
+			if hitThis {
+				matched++
+				if firstMatchedTok == "" {
+					firstMatchedTok = w
+				}
+			}
+		}
+		if matched == 0 {
+			continue
+		}
+		// 全部词元都命中给予高分；部分命中按覆盖率折算，确保排在 FTS AND 之后但能稳定召回
+		coverage := (matched * 100) / len(words)
+		score := (coverage * 35 / 100) + fieldScore/len(words) + vaultSearchCompositeBoost(m.Pinned, m.Locked, m.ReadCount, m.UpdatedAt)
+		if matched == len(words) {
+			score += 20
+		}
+		if slugL == qLower {
+			score += 70
+		} else if vaultHasTag(m.Aliases, qLower) {
+			score += 55
+		}
+
+		summary := m.Summary
+		if summary == "" {
+			summary = vaultFTSSnippetFor(m.Content, firstMatchedTok, 60)
+		}
+		if summary == "" {
+			runes := []rune(strings.TrimSpace(m.Content))
+			if len(runes) > 120 {
+				summary = string(runes[:120]) + "..."
+			} else {
+				summary = string(runes)
+			}
+		}
+		hits = append(hits, VaultSearchHit{
+			Type:      "memory",
+			ID:        m.ID,
+			Key:       m.Slug,
+			Title:     m.Title,
+			Category:  m.Category,
+			Summary:   summary,
+			Section:   vaultFindSectionHeadingForQuery(m.Content, firstMatchedTok),
+			MatchMode: "token_fallback",
+			Tags:      m.Tags,
+			UpdatedAt: m.UpdatedAt,
+			Score:     score,
+		})
+	}
+	sort.SliceStable(hits, func(i, j int) bool {
+		if hits[i].Score != hits[j].Score {
+			return hits[i].Score > hits[j].Score
+		}
+		return hits[i].UpdatedAt > hits[j].UpdatedAt
+	})
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+	return hits
 }
 
 // searchMemoriesLegacy 旧检索路径：全量拉取 + Go 包含匹配打分（短查询与 FTS 回退共用）
@@ -540,10 +766,26 @@ func (s *VaultStore) searchHandoffsHybrid(q, tag string, limit int) []VaultSearc
 	if q != "" && s.vaultFTSSearchable() {
 		if matchExpr, ok := vaultFTSBuildMatch(q); ok {
 			hits, err := s.SearchHandoffsFTS(matchExpr, limit)
-			if err == nil {
+			if err == nil && len(hits) > 0 {
+				for i := range hits {
+					hits[i].MatchMode = "fts_and"
+				}
 				return hits
 			}
-			log.Printf("VAULT FTS 接力棒检索失败，回退包含匹配: %v", err)
+			if err != nil {
+				log.Printf("VAULT FTS 接力棒检索失败，回退包含匹配: %v", err)
+			}
+		}
+		if len(strings.Fields(q)) > 1 {
+			if orExpr, ok := vaultFTSBuildOrMatch(q); ok {
+				if hits, err := s.SearchHandoffsFTS(orExpr, limit); err == nil && len(hits) > 0 {
+					for i := range hits {
+						hits[i].Score -= 18
+						hits[i].MatchMode = "fts_or"
+					}
+					return hits
+				}
+			}
 		}
 	}
 	return s.searchHandoffsLegacy(q, tag)
@@ -639,10 +881,26 @@ func (s *VaultStore) searchPromptsHybrid(q, tag string, enabledOnly bool, limit 
 	if q != "" && s.vaultFTSSearchable() {
 		if matchExpr, ok := vaultFTSBuildMatch(q); ok {
 			hits, err := s.SearchPromptsFTS(matchExpr, tag, enabledOnly, limit)
-			if err == nil {
+			if err == nil && len(hits) > 0 {
+				for i := range hits {
+					hits[i].MatchMode = "fts_and"
+				}
 				return hits
 			}
-			log.Printf("VAULT FTS Prompt 检索失败，回退包含匹配: %v", err)
+			if err != nil {
+				log.Printf("VAULT FTS Prompt 检索失败，回退包含匹配: %v", err)
+			}
+		}
+		if len(strings.Fields(q)) > 1 {
+			if orExpr, ok := vaultFTSBuildOrMatch(q); ok {
+				if hits, err := s.SearchPromptsFTS(orExpr, tag, enabledOnly, limit); err == nil && len(hits) > 0 {
+					for i := range hits {
+						hits[i].Score -= 18
+						hits[i].MatchMode = "fts_or"
+					}
+					return hits
+				}
+			}
 		}
 	}
 	return s.searchPromptsLegacy(q, tag, enabledOnly)

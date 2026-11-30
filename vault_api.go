@@ -43,6 +43,7 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/vault/memories", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListMemoriesHandler))))
 	mux.HandleFunc("GET /api/vault/memories/audit", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultAuditMemoriesHandler))))
 	mux.HandleFunc("GET /api/vault/memories/{id}", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultGetMemoryHandler))))
+	mux.HandleFunc("GET /api/vault/memories/{id}/links", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultGetMemoryLinksHandler))))
 	mux.HandleFunc("POST /api/vault/memories", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultCreateMemoryHandler))))
 	mux.HandleFunc("PUT /api/vault/memories/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpdateMemoryHandler))))
 	mux.HandleFunc("DELETE /api/vault/memories/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteMemoryHandler))))
@@ -103,6 +104,13 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/vault/tokens/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpdateTokenHandler))))
 	mux.HandleFunc("POST /api/vault/tokens/{id}/revoke", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultRevokeTokenHandler))))
 	mux.HandleFunc("DELETE /api/vault/tokens/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteTokenHandler))))
+
+	// 待提炼会话收件箱（Capture Inbox）：Web 端管理 + Agent Bearer Token 零 token Hook 上报
+	mux.HandleFunc("GET /api/vault/inbox", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListInboxHandler))))
+	mux.HandleFunc("POST /api/vault/inbox/{id}/promote", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultPromoteInboxHandler))))
+	mux.HandleFunc("POST /api/vault/inbox/{id}/dismiss", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDismissInboxHandler))))
+	mux.HandleFunc("DELETE /api/vault/inbox/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteInboxHandler))))
+	mux.HandleFunc("POST /api/vault/inbox/capture", vaultMCPMiddleware(vaultAgentCaptureInboxHandler))
 
 	// MCP Streamable HTTP 端点（独立中间件，不走浏览器反爬头校验）
 	mux.HandleFunc("POST /mcp", vaultMCPMiddleware(vaultMCPPostHandler))
@@ -1107,4 +1115,206 @@ func vaultRulesBundleHandler(w http.ResponseWriter, r *http.Request) {
 		"markdown": buildVaultRulesMarkdown(vaultStore),
 		"mcp_url":  vaultMCPPublicURL(r),
 	})
+}
+
+
+// ==================== 功能 4：记忆双向链接 API ====================
+
+func vaultGetMemoryLinksHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	item, err := vaultStore.GetMemoryBySlugOrID(r.PathValue("id"))
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	linksOut, backlinks := vaultStore.GetMemoryGraphLinks(item.ID, item.Slug)
+	if linksOut == nil {
+		linksOut = []VaultMemoryLink{}
+	}
+	if backlinks == nil {
+		backlinks = []VaultMemoryLink{}
+	}
+	writeJSON(w, http.StatusOK, "ok", map[string]interface{}{
+		"slug":      item.Slug,
+		"links_out": linksOut,
+		"backlinks": backlinks,
+	})
+}
+
+// ==================== 功能 5：待提炼会话收件箱（Capture Inbox）API ====================
+
+// vaultAgentCaptureInboxHandler 供本机 `server-status hook-capture` 通过 Agent Bearer Token 上报会话线索
+func vaultAgentCaptureInboxHandler(w http.ResponseWriter, r *http.Request) {
+	if !vaultRequireStore(w) {
+		return
+	}
+	tok := vaultTokenFromContext(r.Context())
+	if tok == nil {
+		writeJSONError(w, http.StatusUnauthorized, "缺少有效 Agent 令牌")
+		return
+	}
+	ip := getClientIP(r)
+	if !tok.HasScope("memory:write") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, ip, "inbox.capture", "inbox", "", "deny", "missing_scope_memory_write", true)
+		writeJSONError(w, http.StatusForbidden, "当前令牌缺少 memory:write 权限")
+		return
+	}
+	var in VaultCaptureInboxItem
+	if !vaultDecodeJSON(w, r, &in) {
+		return
+	}
+	if strings.TrimSpace(in.SourceAgent) == "" {
+		in.SourceAgent = tok.Name
+	}
+	item, err := vaultStore.CreateCaptureInboxItem(in)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, ip, "inbox.capture", "inbox", item.Project, "allow", item.HookEvent, false)
+	writeJSON(w, http.StatusOK, "已入待提炼收件箱", item)
+}
+
+func vaultListInboxHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	status := r.URL.Query().Get("status")
+	if status == "" {
+		status = "pending"
+	}
+	project := r.URL.Query().Get("project")
+	limit := 50
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	items, err := vaultStore.ListCaptureInbox(status, project, limit)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", map[string]interface{}{
+		"count": len(items),
+		"items": items,
+	})
+}
+
+func vaultPromoteInboxHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	id := r.PathValue("id")
+	inboxItem, err := vaultStore.GetCaptureInboxItem(id)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	var req struct {
+		Slug       string   `json:"slug"`
+		Title      string   `json:"title"`
+		Category   string   `json:"category"`
+		Tags       []string `json:"tags"`
+		Summary    string   `json:"summary"`
+		Content    string   `json:"content"`
+		AppendMode bool     `json:"append_mode"`
+		Note       string   `json:"note"`
+	}
+	if !vaultDecodeJSON(w, r, &req) {
+		return
+	}
+	user, ip := vaultWebActor(r)
+	promotedMemID := ""
+	if slug := strings.TrimSpace(req.Slug); slug != "" {
+		content := strings.TrimSpace(req.Content)
+		if content == "" {
+			content = inboxItem.Summary
+		}
+		title := strings.TrimSpace(req.Title)
+		if title == "" {
+			title = slug
+		}
+		cat := strings.TrimSpace(req.Category)
+		if cat == "" {
+			cat = "note"
+		}
+		if exist, gerr := vaultStore.GetMemoryBySlugOrID(slug); gerr == nil && exist != nil {
+			updated := *exist
+			if req.AppendMode {
+				updated.Content = strings.TrimRight(updated.Content, "\n") + "\n\n" + content
+			} else {
+				updated.Content = content
+			}
+			if req.Summary != "" {
+				updated.Summary = req.Summary
+			}
+			m, uerr := vaultStore.UpdateMemoryWithActor(exist.ID, updated, "web_user", user, "inbox.promote:"+inboxItem.ID)
+			if uerr != nil {
+				vaultWriteStoreError(w, uerr)
+				return
+			}
+			promotedMemID = m.ID
+		} else {
+			m, cerr := vaultStore.CreateMemoryWithActor(VaultMemory{
+				Slug:     slug,
+				Title:    title,
+				Category: cat,
+				Tags:     req.Tags,
+				Summary:  req.Summary,
+				Content:  content,
+			}, "web_user", user)
+			if cerr != nil {
+				vaultWriteStoreError(w, cerr)
+				return
+			}
+			promotedMemID = m.ID
+		}
+	}
+	resolved, rerr := vaultStore.ResolveCaptureInboxItem(id, "promoted", promotedMemID, user, req.Note)
+	if rerr != nil {
+		vaultWriteStoreError(w, rerr)
+		return
+	}
+	vaultStore.RecordAccessLog("web_user", user, ip, "inbox.promote", "inbox", resolved.ID, "allow", promotedMemID, true)
+	writeJSON(w, http.StatusOK, "已转正并归档", resolved)
+}
+
+func vaultDismissInboxHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var req struct {
+		Note string `json:"note"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
+	user, ip := vaultWebActor(r)
+	resolved, err := vaultStore.ResolveCaptureInboxItem(r.PathValue("id"), "dismissed", "", user, req.Note)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	vaultStore.RecordAccessLog("web_user", user, ip, "inbox.dismiss", "inbox", resolved.ID, "allow", req.Note, false)
+	writeJSON(w, http.StatusOK, "已忽略", resolved)
+}
+
+func vaultDeleteInboxHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	id := r.PathValue("id")
+	if err := vaultStore.DeleteCaptureInboxItem(id); err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "inbox.delete", "inbox", id, "allow", "", false)
+	writeJSON(w, http.StatusOK, "已删除", map[string]string{"id": id})
 }

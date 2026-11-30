@@ -340,12 +340,40 @@ type VaultSearchHit struct {
 	Region        string   `json:"region,omitempty"`
 	Summary       string   `json:"summary,omitempty"`
 	Snippet       string   `json:"snippet,omitempty"` // FTS5 高亮片段（【】标记关键词）
-	Section       string   `json:"section,omitempty"` // 命中所处的 Markdown 小节标题（便于 get_memory 按节读取）
+	Section       string   `json:"section,omitempty"`    // 命中所处的 Markdown 小节标题（便于 get_memory 按节读取）
+	MatchMode     string   `json:"match_mode,omitempty"` // 检索命中阶段（fts_and / fts_or / token_fallback）
 	MaskedPreview string   `json:"masked_preview,omitempty"`
 	AgentReadable *bool    `json:"agent_readable,omitempty"`
 	Tags          []string `json:"tags"`
 	UpdatedAt     string   `json:"updated_at"`
 	Score         int      `json:"-"`
+}
+
+// VaultMemoryLink 共享记忆 [[slug]] 双向关联项（一跳图谱展开，低 token 消耗）
+type VaultMemoryLink struct {
+	Slug     string `json:"slug"`
+	Title    string `json:"title,omitempty"`
+	Category string `json:"category,omitempty"`
+	Exists   bool   `json:"exists"`
+}
+
+// VaultCaptureInboxItem 会话结束 Hook 自动捕获的待提炼线索（零污染候选收件箱）
+type VaultCaptureInboxItem struct {
+	ID               string `json:"id"`
+	SourceAgent      string `json:"source_agent"`
+	Project          string `json:"project"`
+	CWD              string `json:"cwd"`
+	SessionID        string `json:"session_id"`
+	TranscriptPath   string `json:"transcript_path"`
+	HookEvent        string `json:"hook_event"`
+	Summary          string `json:"summary"`
+	RawPayload       string `json:"raw_payload,omitempty"`
+	Status           string `json:"status"` // pending / promoted / dismissed
+	PromotedMemoryID string `json:"promoted_memory_id,omitempty"`
+	ResolvedBy       string `json:"resolved_by,omitempty"`
+	ResolveNote      string `json:"resolve_note,omitempty"`
+	CreatedAt        string `json:"created_at"`
+	UpdatedAt        string `json:"updated_at"`
 }
 
 // ==================== 存储引擎 ====================
@@ -662,6 +690,41 @@ func (s *VaultStore) migrate() error {
 		    updated_by      = COALESCE((SELECT r.actor_name FROM vault_memory_revisions r WHERE r.memory_id = vault_memories.id ORDER BY r.version DESC LIMIT 1), '')
 		WHERE updated_by = '' AND EXISTS (SELECT 1 FROM vault_memory_revisions r WHERE r.memory_id = vault_memories.id)
 	`)
+	// 功能 4：[[slug]] 双向链接索引表 + 首次空表自动回填
+	for _, ddl := range []string{
+		`CREATE TABLE IF NOT EXISTS vault_memory_links (
+			from_id TEXT NOT NULL,
+			from_slug TEXT NOT NULL,
+			to_slug TEXT NOT NULL,
+			PRIMARY KEY (from_id, to_slug)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_memory_links_to ON vault_memory_links(to_slug);`,
+		// 功能 5：会话结束自动捕获待提炼收件箱（Hook 零 token 落队，人工/Agent 审核转正）
+		`CREATE TABLE IF NOT EXISTS vault_capture_inbox (
+			id TEXT PRIMARY KEY,
+			source_agent TEXT NOT NULL DEFAULT '',
+			project TEXT NOT NULL DEFAULT '',
+			cwd TEXT NOT NULL DEFAULT '',
+			session_id TEXT NOT NULL DEFAULT '',
+			transcript_path TEXT NOT NULL DEFAULT '',
+			hook_event TEXT NOT NULL DEFAULT 'FinalStop',
+			summary TEXT NOT NULL DEFAULT '',
+			raw_payload TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'pending',
+			promoted_memory_id TEXT NOT NULL DEFAULT '',
+			resolved_by TEXT NOT NULL DEFAULT '',
+			resolve_note TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_capture_inbox_status ON vault_capture_inbox(status, created_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_capture_inbox_project ON vault_capture_inbox(project, created_at DESC);`,
+	} {
+		if _, err := s.db.Exec(ddl); err != nil {
+			return err
+		}
+	}
+	s.backfillMemoryLinksIfEmpty()
 	s.seedBuiltinPrompts()
 	// FTS5 全文检索虚表 + 触发器 + 重建（失败仅告警，检索自动回退包含匹配）
 	migrateVaultFTS(s)
@@ -1474,6 +1537,7 @@ func (s *VaultStore) CreateMemoryWithActor(in VaultMemory, actorType, actorName 
 		}
 		return nil, err
 	}
+	s.syncMemoryLinksExec(s.db, in.ID, in.Slug, in.Content)
 	// 返回前补派生标记：创建路径不经 scanVaultMemory，不补会漏掉 AI 写入待复核标记
 	vaultApplyReviewState(&in)
 	return &in, nil
@@ -1592,6 +1656,7 @@ func (s *VaultStore) updateMemoryWithExistingLocked(existing *VaultMemory, in Va
 		_, _ = tx.Exec(`UPDATE vault_memory_flags SET slug = ? WHERE memory_id = ?`, in.Slug, existing.ID)
 		_, _ = tx.Exec(`UPDATE vault_memory_archives SET slug = ? WHERE memory_id = ?`, in.Slug, existing.ID)
 	}
+	s.syncMemoryLinksExec(tx, existing.ID, in.Slug, in.Content)
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -2702,6 +2767,7 @@ func (s *VaultStore) DeleteMemory(id string) (*VaultMemory, error) {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, vaultErrNotFound
 	}
+	_, _ = s.db.Exec(`DELETE FROM vault_memory_links WHERE from_id = ?`, existing.ID)
 	return existing, nil
 }
 
@@ -4248,4 +4314,377 @@ func (s *VaultStore) GetVaultInsights(days int) (*VaultInsightsReport, error) {
 	})
 
 	return rep, nil
+}
+
+
+// ==================== 功能 4：[[slug]] 双向链接与一跳图谱 ====================
+
+type vaultSQLExecer interface {
+	Exec(query string, args ...interface{}) (sql.Result, error)
+}
+
+// parseVaultWikiLinks 从 Markdown 正文解析 [[slug]] 或 [[slug|显示名]]，自动跳过代码围栏与行内反引号。
+func parseVaultWikiLinks(content string) []string {
+	if !strings.Contains(content, "[[") {
+		return nil
+	}
+	seen := make(map[string]bool)
+	out := make([]string, 0, 8)
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+	for _, rawLine := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(strings.TrimRight(rawLine, "\r"))
+		if !inFence {
+			if len(trimmed) >= 3 && (trimmed[0] == '`' || trimmed[0] == '~') {
+				ch := trimmed[0]
+				n := 0
+				for n < len(trimmed) && trimmed[n] == ch {
+					n++
+				}
+				if n >= 3 && (ch != '`' || !strings.Contains(trimmed[n:], "`")) {
+					inFence = true
+					fenceChar = ch
+					fenceLen = n
+					continue
+				}
+			}
+		} else {
+			if len(trimmed) >= fenceLen && trimmed[0] == fenceChar {
+				n := 0
+				for n < len(trimmed) && trimmed[n] == fenceChar {
+					n++
+				}
+				if n >= fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
+					inFence = false
+				}
+			}
+			continue
+		}
+		// 扫描非行内代码区域的 [[...]]
+		inInlineCode := false
+		for i := 0; i < len(rawLine); i++ {
+			if rawLine[i] == '`' {
+				inInlineCode = !inInlineCode
+				continue
+			}
+			if inInlineCode || i+1 >= len(rawLine) || rawLine[i] != '[' || rawLine[i+1] != '[' {
+				continue
+			}
+			end := strings.Index(rawLine[i+2:], "]]")
+			if end <= 0 {
+				continue
+			}
+			inner := strings.TrimSpace(rawLine[i+2 : i+2+end])
+			i = i + 2 + end + 1
+			if bar := strings.IndexByte(inner, '|'); bar >= 0 {
+				inner = strings.TrimSpace(inner[:bar])
+			}
+			if hash := strings.IndexByte(inner, '#'); hash >= 0 {
+				inner = strings.TrimSpace(inner[:hash])
+			}
+			slug := strings.ToLower(strings.TrimSpace(inner))
+			if slug == "" || len(slug) > 120 || seen[slug] {
+				continue
+			}
+			valid := true
+			for _, r := range slug {
+				if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+					valid = false
+					break
+				}
+			}
+			if !valid {
+				continue
+			}
+			seen[slug] = true
+			out = append(out, slug)
+		}
+	}
+	return out
+}
+
+func (s *VaultStore) syncMemoryLinksExec(ex vaultSQLExecer, memoryID, fromSlug, content string) {
+	if ex == nil || memoryID == "" {
+		return
+	}
+	_, _ = ex.Exec(`DELETE FROM vault_memory_links WHERE from_id = ?`, memoryID)
+	links := parseVaultWikiLinks(content)
+	fromLower := strings.ToLower(strings.TrimSpace(fromSlug))
+	for _, toSlug := range links {
+		if toSlug == fromLower {
+			continue
+		}
+		_, _ = ex.Exec(
+			`INSERT OR IGNORE INTO vault_memory_links (from_id, from_slug, to_slug) VALUES (?, ?, ?)`,
+			memoryID, fromSlug, toSlug,
+		)
+	}
+}
+
+func (s *VaultStore) backfillMemoryLinksIfEmpty() {
+	var cnt int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memory_links`).Scan(&cnt)
+	if cnt > 0 {
+		return
+	}
+	rows, err := s.db.Query(`SELECT id, slug, content FROM vault_memories WHERE content LIKE '%[[%'`)
+	if err != nil {
+		return
+	}
+	type rec struct{ id, slug, content string }
+	var list []rec
+	for rows.Next() {
+		var r rec
+		if err := rows.Scan(&r.id, &r.slug, &r.content); err == nil {
+			list = append(list, r)
+		}
+	}
+	rows.Close()
+	for _, r := range list {
+		s.syncMemoryLinksExec(s.db, r.id, r.slug, r.content)
+	}
+}
+
+// GetMemoryGraphLinks 返回某条记忆的一跳出链（links_out）与反向入链（backlinks）。
+func (s *VaultStore) GetMemoryGraphLinks(memoryID, slug string) ([]VaultMemoryLink, []VaultMemoryLink) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	var outLinks []VaultMemoryLink
+	if rows, err := s.db.Query(`
+		SELECT l.to_slug, COALESCE(m.title, ''), COALESCE(m.category, ''), CASE WHEN m.id IS NOT NULL THEN 1 ELSE 0 END
+		FROM vault_memory_links l
+		LEFT JOIN vault_memories m ON lower(m.slug) = lower(l.to_slug)
+		WHERE l.from_id = ?
+		ORDER BY l.to_slug ASC
+		LIMIT 30`, memoryID); err == nil {
+		for rows.Next() {
+			var lk VaultMemoryLink
+			var ex int
+			if rows.Scan(&lk.Slug, &lk.Title, &lk.Category, &ex) == nil {
+				lk.Exists = ex != 0
+				outLinks = append(outLinks, lk)
+			}
+		}
+		rows.Close()
+	}
+
+	var backLinks []VaultMemoryLink
+	if rows, err := s.db.Query(`
+		SELECT m.slug, m.title, m.category
+		FROM vault_memory_links l
+		JOIN vault_memories m ON m.id = l.from_id
+		WHERE lower(l.to_slug) = lower(?) AND l.from_id != ?
+		ORDER BY m.pinned DESC, m.updated_at DESC
+		LIMIT 30`, slug, memoryID); err == nil {
+		for rows.Next() {
+			var lk VaultMemoryLink
+			if rows.Scan(&lk.Slug, &lk.Title, &lk.Category) == nil {
+				lk.Exists = true
+				backLinks = append(backLinks, lk)
+			}
+		}
+		rows.Close()
+	}
+	return outLinks, backLinks
+}
+
+// ==================== 功能 5：待提炼会话收件箱（Capture Inbox） ====================
+
+func vaultInferProjectFromCWD(cwd string) string {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return ""
+	}
+	cwd = strings.ReplaceAll(cwd, "\\", "/")
+	cwd = strings.TrimRight(cwd, "/")
+	if idx := strings.LastIndexByte(cwd, '/'); idx >= 0 && idx+1 < len(cwd) {
+		return strings.TrimSpace(cwd[idx+1:])
+	}
+	return cwd
+}
+
+func vaultTruncateRunes(s string, max int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= max {
+		return string(r)
+	}
+	return string(r[:max]) + "…"
+}
+
+func (s *VaultStore) CreateCaptureInboxItem(in VaultCaptureInboxItem) (*VaultCaptureInboxItem, error) {
+	in.SourceAgent = vaultTruncateRunes(in.SourceAgent, 80)
+	in.CWD = vaultTruncateRunes(in.CWD, 500)
+	in.Project = vaultTruncateRunes(in.Project, 120)
+	if in.Project == "" {
+		in.Project = vaultTruncateRunes(vaultInferProjectFromCWD(in.CWD), 120)
+	}
+	in.SessionID = vaultTruncateRunes(in.SessionID, 128)
+	in.TranscriptPath = vaultTruncateRunes(in.TranscriptPath, 500)
+	in.HookEvent = vaultTruncateRunes(in.HookEvent, 64)
+	if in.HookEvent == "" {
+		in.HookEvent = "FinalStop"
+	}
+	in.Summary = vaultTruncateRunes(in.Summary, 4000)
+	in.RawPayload = vaultTruncateRunes(in.RawPayload, 16000)
+	if in.Summary == "" && in.TranscriptPath == "" && in.SessionID == "" {
+		return nil, fmt.Errorf("%w: summary、session_id 或 transcript_path 至少需提供一项", vaultErrInvalidArg)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := vaultNowUTC()
+	// 同 session_id + hook_event 且仍处于 pending 时幂等更新，避免重复触发 Hook 刷屏
+	if in.SessionID != "" {
+		var existID string
+		err := s.db.QueryRow(
+			`SELECT id FROM vault_capture_inbox WHERE session_id = ? AND hook_event = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 1`,
+			in.SessionID, in.HookEvent,
+		).Scan(&existID)
+		if err == nil && existID != "" {
+			_, uerr := s.db.Exec(`
+				UPDATE vault_capture_inbox
+				SET source_agent = CASE WHEN ? != '' THEN ? ELSE source_agent END,
+				    project = CASE WHEN ? != '' THEN ? ELSE project END,
+				    cwd = CASE WHEN ? != '' THEN ? ELSE cwd END,
+				    transcript_path = CASE WHEN ? != '' THEN ? ELSE transcript_path END,
+				    summary = CASE WHEN ? != '' THEN ? ELSE summary END,
+				    raw_payload = CASE WHEN ? != '' THEN ? ELSE raw_payload END,
+				    updated_at = ?
+				WHERE id = ?`,
+				in.SourceAgent, in.SourceAgent,
+				in.Project, in.Project,
+				in.CWD, in.CWD,
+				in.TranscriptPath, in.TranscriptPath,
+				in.Summary, in.Summary,
+				in.RawPayload, in.RawPayload,
+				now, existID,
+			)
+			if uerr != nil {
+				return nil, uerr
+			}
+			return s.getCaptureInboxItemLocked(existID)
+		}
+	}
+
+	in.ID = vaultRandomID("inb")
+	in.Status = "pending"
+	in.CreatedAt = now
+	in.UpdatedAt = now
+	_, err := s.db.Exec(`
+		INSERT INTO vault_capture_inbox (
+			id, source_agent, project, cwd, session_id, transcript_path, hook_event,
+			summary, raw_payload, status, promoted_memory_id, resolved_by, resolve_note, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', ?, ?)`,
+		in.ID, in.SourceAgent, in.Project, in.CWD, in.SessionID, in.TranscriptPath, in.HookEvent,
+		in.Summary, in.RawPayload, in.Status, in.CreatedAt, in.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &in, nil
+}
+
+func (s *VaultStore) getCaptureInboxItemLocked(id string) (*VaultCaptureInboxItem, error) {
+	var it VaultCaptureInboxItem
+	err := s.db.QueryRow(`
+		SELECT id, source_agent, project, cwd, session_id, transcript_path, hook_event,
+		       summary, raw_payload, status, promoted_memory_id, resolved_by, resolve_note, created_at, updated_at
+		FROM vault_capture_inbox WHERE id = ?`, id).Scan(
+		&it.ID, &it.SourceAgent, &it.Project, &it.CWD, &it.SessionID, &it.TranscriptPath, &it.HookEvent,
+		&it.Summary, &it.RawPayload, &it.Status, &it.PromotedMemoryID, &it.ResolvedBy, &it.ResolveNote, &it.CreatedAt, &it.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, vaultErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &it, nil
+}
+
+func (s *VaultStore) GetCaptureInboxItem(id string) (*VaultCaptureInboxItem, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.getCaptureInboxItemLocked(strings.TrimSpace(id))
+}
+
+func (s *VaultStore) ListCaptureInbox(status, project string, limit int) ([]VaultCaptureInboxItem, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	sqlStr := `
+		SELECT id, source_agent, project, cwd, session_id, transcript_path, hook_event,
+		       summary, status, promoted_memory_id, resolved_by, resolve_note, created_at, updated_at
+		FROM vault_capture_inbox WHERE 1=1`
+	var args []interface{}
+	if st := strings.ToLower(strings.TrimSpace(status)); st != "" && st != "all" {
+		sqlStr += ` AND status = ?`
+		args = append(args, st)
+	}
+	if pr := strings.TrimSpace(project); pr != "" {
+		sqlStr += ` AND lower(project) = lower(?)`
+		args = append(args, pr)
+	}
+	sqlStr += ` ORDER BY updated_at DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.Query(sqlStr, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]VaultCaptureInboxItem, 0, limit)
+	for rows.Next() {
+		var it VaultCaptureInboxItem
+		if err := rows.Scan(
+			&it.ID, &it.SourceAgent, &it.Project, &it.CWD, &it.SessionID, &it.TranscriptPath, &it.HookEvent,
+			&it.Summary, &it.Status, &it.PromotedMemoryID, &it.ResolvedBy, &it.ResolveNote, &it.CreatedAt, &it.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+func (s *VaultStore) ResolveCaptureInboxItem(id, status, promotedMemoryID, resolvedBy, note string) (*VaultCaptureInboxItem, error) {
+	status = strings.ToLower(strings.TrimSpace(status))
+	if status != "promoted" && status != "dismissed" && status != "pending" {
+		return nil, fmt.Errorf("%w: status 仅支持 promoted / dismissed / pending", vaultErrInvalidArg)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := vaultNowUTC()
+	res, err := s.db.Exec(`
+		UPDATE vault_capture_inbox
+		SET status = ?, promoted_memory_id = ?, resolved_by = ?, resolve_note = ?, updated_at = ?
+		WHERE id = ?`,
+		status, strings.TrimSpace(promotedMemoryID), vaultTruncateRunes(resolvedBy, 80), vaultTruncateRunes(note, 500), now, strings.TrimSpace(id),
+	)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, vaultErrNotFound
+	}
+	return s.getCaptureInboxItemLocked(strings.TrimSpace(id))
+}
+
+func (s *VaultStore) DeleteCaptureInboxItem(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(`DELETE FROM vault_capture_inbox WHERE id = ?`, strings.TrimSpace(id))
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return vaultErrNotFound
+	}
+	return nil
 }

@@ -323,10 +323,42 @@ type mcpRPCError struct {
 	Data    interface{} `json:"data,omitempty"`
 }
 
+// mcpToolAnnotations MCP 2025-03-26 工具行为注解（帮助客户端识别只读免确认、是否幂等、是否具破坏性）
+type mcpToolAnnotations struct {
+	Title           string `json:"title,omitempty"`
+	ReadOnlyHint    *bool  `json:"readOnlyHint,omitempty"`
+	DestructiveHint *bool  `json:"destructiveHint,omitempty"`
+	IdempotentHint  *bool  `json:"idempotentHint,omitempty"`
+	OpenWorldHint   *bool  `json:"openWorldHint,omitempty"`
+}
+
+func mcpBoolPtr(v bool) *bool { return &v }
+
+func mcpReadOnlyAnn(title string) *mcpToolAnnotations {
+	return &mcpToolAnnotations{
+		Title:           title,
+		ReadOnlyHint:    mcpBoolPtr(true),
+		DestructiveHint: mcpBoolPtr(false),
+		IdempotentHint:  mcpBoolPtr(true),
+		OpenWorldHint:   mcpBoolPtr(false),
+	}
+}
+
+func mcpWriteAnn(title string, idempotent bool) *mcpToolAnnotations {
+	return &mcpToolAnnotations{
+		Title:           title,
+		ReadOnlyHint:    mcpBoolPtr(false),
+		DestructiveHint: mcpBoolPtr(false),
+		IdempotentHint:  mcpBoolPtr(idempotent),
+		OpenWorldHint:   mcpBoolPtr(false),
+	}
+}
+
 type mcpToolDef struct {
 	Name        string                 `json:"name"`
 	Description string                 `json:"description"`
 	InputSchema map[string]interface{} `json:"inputSchema"`
+	Annotations *mcpToolAnnotations    `json:"annotations,omitempty"`
 }
 
 type mcpToolContent struct {
@@ -589,6 +621,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 	if tok.HasScope("server:read") || tok.HasScope("memory:read") || tok.HasScope("secret:read") {
 		tools = append(tools, mcpToolDef{
 			Name:        "vault_search",
+			Annotations: mcpReadOnlyAnn("跨类型检索知识库"),
 			Description: "跨服务器资产、共享记忆、任务接力棒、Prompt 模板与授权密钥元数据联合检索。密钥条目仅返回名称、环境、说明与脱敏预览，不返回明文。",
 			InputSchema: map[string]interface{}{
 				"type": "object",
@@ -607,6 +640,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 		tools = append(tools,
 			mcpToolDef{
 				Name:        "list_servers",
+			Annotations: mcpReadOnlyAnn("列出服务器资产"),
 				Description: "列出用户登记的服务器资产摘要（别名、地址、端口、SSH 用户、跳板机、区域、标签）。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -618,6 +652,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "get_server",
+			Annotations: mcpReadOnlyAnn("查看服务器详情"),
 				Description: "按别名（alias）或 ID 获取单台服务器的完整档案，包含 SSH 连接信息、运行服务/端口/目录及运维备注。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -634,6 +669,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 		tools = append(tools,
 			mcpToolDef{
 				Name:        "session_bootstrap",
+			Annotations: mcpReadOnlyAnn("一键开工打包上下文"),
 				Description: "一键开工上下文打包工具（新会话启动或长对话压缩后优先调用）：单次返回项目最新接力棒（含刚标 done 的记录与最近 5 次更新简史）、置顶总纲与按场景匹配的子规范，以及该项目相关记忆摘要，省去多轮检索并防止前后失忆。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -646,6 +682,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "list_memories",
+			Annotations: mcpReadOnlyAnn("列出共享记忆"),
 				Description: "列出跨 Agent 共享记忆条目摘要（含锁定状态、最后修改来源与未解决存疑数，不含长正文，节省上下文）。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -661,6 +698,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "get_memory",
+			Annotations: mcpReadOnlyAnn("读取共享记忆"),
 				Description: "按标识（slug）或 ID 读取单条共享记忆的 Markdown 正文、修改来源、锁定状态与未解决存疑标记；也支持传 slugs 数组（最多 5 条）一次性批量拉取总纲与对应子规范；长文档可先用 outline_only=true 查看标题大纲（不计入被读次数），再用 section 按小节按需读取；include_archive=true 时附带历史归档段落。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -675,6 +713,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "flag_memory",
+			Annotations: mcpWriteAnn("标记记忆存疑", false),
 				Description: "对发现错误、过时、自相矛盾或已锁定核心记忆提交存疑吹哨标记（仅需 memory:read，不直接篡改正文）。后续 Agent 读取该记忆时会收到存疑警告，管理员可在面板一键复核处理。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -689,6 +728,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "audit_memories",
+			Annotations: mcpReadOnlyAnn("体检记忆库健康度"),
 				Description: "对共享记忆库执行零成本静态体检：扫描异常控制字符/转义污染、未解决存疑标记、重复标题、空摘要、Append 堆叠膨胀、超期未核验及疑似密钥漏网，输出结构化质检清单。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -699,6 +739,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "list_handoffs",
+			Annotations: mcpReadOnlyAnn("列出任务接力棒"),
 				Description: "列出跨 Agent 共享的项目任务接力棒摘要（阻塞/进行中/待验收优先），便于换 Agent 时立即接手上下文。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -711,6 +752,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "get_handoff",
+			Annotations: mcpReadOnlyAnn("查看任务接力棒"),
 				Description: "按项目标识（project）或 ID 读取完整任务接力棒，包括当前分支、已完成项、下一步清单、阻塞点、改动文件与交接备注。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -722,6 +764,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "list_prompts",
+			Annotations: mcpReadOnlyAnn("列出团队 Prompt 模板"),
 				Description: "列出跨 Agent 共享的可复用 Prompt / 审查模板（与 MCP 原生 prompts/list 同源，方便未开放原生 Prompt 菜单的客户端直接调用）。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -733,6 +776,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "get_prompt",
+			Annotations: mcpReadOnlyAnn("获取 Prompt 模板"),
 				Description: "按模板名获取并按传入 arguments 渲染单条共享 Prompt 模板（与 MCP 原生 prompts/get 同源）。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -746,10 +790,41 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 		)
 	}
 
+	if tok.HasScope("memory:read") {
+		tools = append(tools, mcpToolDef{
+			Name:        "list_inbox",
+			Annotations: mcpReadOnlyAnn("查看待提炼会话收件箱"),
+			Description: "查看由本机 FinalStop Hook 自动捕获的待提炼会话线索（Inbox），便于按日审阅后提炼为正式记忆或忽略噪声。",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"status":  map[string]interface{}{"type": "string", "enum": []string{"pending", "promoted", "dismissed", "all"}, "description": "状态过滤，默认 pending"},
+					"project": map[string]interface{}{"type": "string", "description": "按项目名过滤"},
+					"limit":   map[string]interface{}{"type": "integer", "description": "返回数量上限，默认 20，最大 100"},
+				},
+			},
+		})
+	}
 	if tok.HasScope("memory:write") {
 		tools = append(tools,
 			mcpToolDef{
+				Name:        "resolve_inbox",
+				Annotations: mcpWriteAnn("处理待提炼收件箱条目", true),
+				Description: "将待提炼收件箱（Inbox）中的会话线索标记为 promoted（已提炼转正，关联目标 memory_slug）或 dismissed（忽略噪声）。",
+				InputSchema: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"id":          map[string]interface{}{"type": "string", "description": "收件箱条目 ID（inb_...）"},
+						"status":      map[string]interface{}{"type": "string", "enum": []string{"promoted", "dismissed"}, "description": "处理结果：promoted 或 dismissed"},
+						"memory_slug": map[string]interface{}{"type": "string", "description": "当 status=promoted 时，关联已写入的正式记忆 slug（可选）"},
+						"note":        map[string]interface{}{"type": "string", "description": "处理备注（可选）"},
+					},
+					"required": []string{"id", "status"},
+				},
+			},
+			mcpToolDef{
 				Name:        "upsert_memory",
+			Annotations: mcpWriteAnn("写入或更新共享记忆", true),
 				Description: "新增、更新或追加一条跨 Agent 共享记忆（如新项目架构、排障结论、部署约定、个人偏好）。对已有条目增量补充时优先传 append=true 并在 reason 标明验证依据；若目标条目已锁定（locked=true）将被拒绝，此时请改用 flag_memory 提纠错建议；严禁写入任何密码、API Key、Token 或私钥。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -771,6 +846,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "save_handoff",
+			Annotations: mcpWriteAnn("保存任务接力棒", true),
 				Description: "创建或更新一个项目的跨 Agent 任务接力棒（按 project 唯一）。更新已有接力棒时未传的字段自动保留原值，可只更新状态或清单；严禁写入密钥或私钥。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -797,6 +873,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 		tools = append(tools,
 			mcpToolDef{
 				Name:        "list_secrets",
+			Annotations: mcpReadOnlyAnn("列出已授权密钥元信息"),
 				Description: "列出当前令牌有权访问且允许 Agent 读取的密钥清单（仅元数据与脱敏预览，绝不返回明文）。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -810,6 +887,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "get_secret",
+			Annotations: mcpReadOnlyAnn("读取已授权密钥明文"),
 				Description: "按唯一名称读取单条已授权密钥的明文值。仅在确需使用该凭证时调用，且调用会写入全量审计日志。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -874,6 +952,10 @@ func handleMCPToolCall(ctx context.Context, req *mcpRequest, tok *VaultToken, cl
 		result = execMCPFlagMemory(ctx, params.Arguments, tok, clientIP)
 	case "audit_memories":
 		result = execMCPAuditMemories(ctx, params.Arguments, tok, clientIP)
+	case "list_inbox":
+		result = execMCPListInbox(ctx, params.Arguments, tok, clientIP)
+	case "resolve_inbox":
+		result = execMCPResolveInbox(ctx, params.Arguments, tok, clientIP)
 	case "upsert_memory":
 		result = execMCPUpsertMemory(ctx, params.Arguments, tok, clientIP)
 	case "list_handoffs":
@@ -1288,6 +1370,8 @@ type mcpMemoryGetPayload struct {
 	MatchedSection   string                 `json:"matched_section,omitempty"`
 	TotalChars       int                    `json:"total_chars,omitempty"`
 	Archives         []VaultMemoryArchive   `json:"archives,omitempty"`
+	LinksOut         []VaultMemoryLink      `json:"links_out,omitempty"`
+	Backlinks        []VaultMemoryLink      `json:"backlinks,omitempty"`
 }
 
 func buildMCPMemoryPayload(slug string, outlineOnly bool, secQuery string, includeArchive bool, tok *VaultToken, clientIP string) (*mcpMemoryGetPayload, map[string]interface{}, bool) {
@@ -1375,6 +1459,7 @@ func buildMCPMemoryPayload(slug string, outlineOnly bool, secQuery string, inclu
 			}
 		}
 	}
+	linksOut, backlinks := vaultStore.GetMemoryGraphLinks(m.ID, m.Slug)
 	return &mcpMemoryGetPayload{
 		VaultMemory:      m,
 		GovernanceNotice: notice,
@@ -1384,6 +1469,8 @@ func buildMCPMemoryPayload(slug string, outlineOnly bool, secQuery string, inclu
 		MatchedSection:   matchedSection,
 		TotalChars:       totalChars,
 		Archives:         archives,
+		LinksOut:         linksOut,
+		Backlinks:        backlinks,
 	}, nil, false
 }
 
@@ -2477,4 +2564,75 @@ func buildVaultRulesMarkdown(st *VaultStore) string {
 		}
 	}
 	return b.String()
+}
+
+
+// ==================== 功能 5：MCP 收件箱工具 ====================
+
+func execMCPListInbox(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("memory:read") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_inbox", "inbox", "", "deny", "missing_scope_memory_read", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
+	}
+	var args struct {
+		Status  string `json:"status"`
+		Project string `json:"project"`
+		Limit   int    `json:"limit"`
+	}
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
+	if strings.TrimSpace(args.Status) == "" {
+		args.Status = "pending"
+	}
+	if args.Limit <= 0 {
+		args.Limit = 20
+	}
+	if args.Limit > 100 {
+		args.Limit = 100
+	}
+	items, err := vaultStore.ListCaptureInbox(args.Status, args.Project, args.Limit)
+	if err != nil {
+		return mcpToolJSON(map[string]string{"error": err.Error()}, true)
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.list_inbox", "inbox", args.Project, "allow", fmt.Sprintf("status=%s count=%d", args.Status, len(items)), false)
+	return mcpToolJSON(map[string]interface{}{
+		"status": args.Status,
+		"count":  len(items),
+		"items":  items,
+	}, false)
+}
+
+func execMCPResolveInbox(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	if !tok.HasScope("memory:write") {
+		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.resolve_inbox", "inbox", "", "deny", "missing_scope_memory_write", true)
+		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:write 权限"}, true)
+	}
+	var args struct {
+		ID         string `json:"id"`
+		Status     string `json:"status"`
+		MemorySlug string `json:"memory_slug"`
+		Note       string `json:"note"`
+	}
+	if perr := parseMCPArgs(raw, &args); perr != nil {
+		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
+	}
+	id := strings.TrimSpace(args.ID)
+	if id == "" {
+		return mcpToolJSON(map[string]string{"error": "id 参数不能为空"}, true)
+	}
+	promotedID := ""
+	if slug := strings.TrimSpace(args.MemorySlug); slug != "" {
+		if m, err := vaultStore.GetMemoryBySlugOrID(slug); err == nil && m != nil {
+			promotedID = m.ID
+		} else {
+			promotedID = slug
+		}
+	}
+	item, err := vaultStore.ResolveCaptureInboxItem(id, args.Status, promotedID, tok.Name, args.Note)
+	if err != nil {
+		return mcpToolJSON(map[string]string{"error": err.Error()}, true)
+	}
+	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.resolve_inbox", "inbox", item.ID, "allow", "status="+item.Status, false)
+	return mcpToolJSON(item, false)
 }

@@ -1014,3 +1014,229 @@ func runVaultEnvSync(args []string) int {
 		len(keys), outPath, fetched.FetchedCount, strings.Join(keys, ", "))
 	return 0
 }
+
+
+// ==================== 4. `server-status hook-capture` 会话结束零 token 捕获 ====================
+
+// PostJSONToPath 复用多地址故障转移 + 局域网 IP SNI 证书校验，向同源 REST 路径发送 JSON POST。
+func (c *vaultFailoverClient) PostJSONToPath(ctx context.Context, apiPath string, payload []byte) ([]byte, int, error) {
+	order, _ := c.candidateOrder()
+	var lastErr error
+	for _, idx := range order {
+		rawEp := c.endpoints[idx]
+		u, err := url.Parse(rawEp)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		u.Path = apiPath
+		u.RawQuery = ""
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(payload))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if c.token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.token)
+		}
+		resp, err := c.clients[idx].Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		if resp.StatusCode >= 500 {
+			lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			continue
+		}
+		return body, resp.StatusCode, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no available vault endpoint")
+	}
+	return nil, 0, lastErr
+}
+
+// runVaultHookCapture 供 WorkBuddy / Claude Code 的 FinalStop / Stop Hook 调用：
+// 零 LLM token 读取 stdin Hook JSON，提取 session_id / transcript_path / cwd / 最后回复摘要，
+// 快速推送至 /api/vault/inbox/capture；远端暂不可达时自动落本地 fallback jsonl 且默认静默返回 0，绝不卡死编辑器。
+func runVaultHookCapture(args []string) int {
+	fs := flag.NewFlagSet("hook-capture", flag.ContinueOnError)
+	var (
+		cfgPath       string
+		urlOverride   string
+		project       string
+		agentName     string
+		summary       string
+		cwdFlag       string
+		sessionID     string
+		transcript    string
+		hookEvent     string
+		fallbackJSONL string
+		printConfig   bool
+		strict        bool
+	)
+	fs.StringVar(&cfgPath, "config", "", "本地 CLI 配置文件路径（默认 ~/.home-vault/cli.json）")
+	fs.StringVar(&urlOverride, "url", "", "覆盖 VAULT_MCP_URL（逗号分隔多地址）")
+	fs.StringVar(&project, "project", "", "显式指定项目名（默认按 cwd 末级目录推断）")
+	fs.StringVar(&agentName, "agent", "", "来源客户端名（默认复用令牌名）")
+	fs.StringVar(&summary, "summary", "", "手工摘要（可选，默认从 Hook stdin 提取）")
+	fs.StringVar(&cwdFlag, "cwd", "", "工作目录（可选，默认从 Hook stdin 或当前目录获取）")
+	fs.StringVar(&sessionID, "session-id", "", "会话 ID（可选）")
+	fs.StringVar(&transcript, "transcript", "", "会话记录文件路径（可选）")
+	fs.StringVar(&hookEvent, "event", "", "Hook 事件名（默认 FinalStop）")
+	fs.StringVar(&fallbackJSONL, "fallback-jsonl", "", "远端不可达时的本地兜底队列文件（默认 ~/.home-vault/inbox-fallback.jsonl）")
+	fs.BoolVar(&printConfig, "print-config", false, "打印可直接贴入 WorkBuddy / Claude Code settings.json 的 Hook 配置示例")
+	fs.BoolVar(&strict, "strict", false, "上报失败时返回非 0 退出码（默认静默兜底返回 0，避免阻塞 IDE）")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if printConfig {
+		exePath, _ := os.Executable()
+		if exePath == "" {
+			exePath = "server-status"
+		}
+		snippet := map[string]interface{}{
+			"hooks": map[string]interface{}{
+				"FinalStop": []map[string]interface{}{
+					{
+						"hooks": []map[string]interface{}{
+							{
+								"type":    "command",
+								"command": fmt.Sprintf("%q hook-capture", exePath),
+								"timeout": 5,
+							},
+						},
+					},
+				},
+			},
+		}
+		b, _ := json.MarshalIndent(snippet, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+
+	// 读取 stdin（仅当标准输入为管道/文件时读取，避免交互终端挂起）
+	var rawStdin []byte
+	if fi, err := os.Stdin.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) == 0 {
+		rawStdin, _ = io.ReadAll(io.LimitReader(os.Stdin, 256*1024))
+	}
+
+	var hookIn struct {
+		SessionID            string `json:"session_id"`
+		TranscriptPath       string `json:"transcript_path"`
+		CWD                  string `json:"cwd"`
+		HookEventName        string `json:"hook_event_name"`
+		FinalStopReason      string `json:"final_stop_reason"`
+		LastAssistantMessage string `json:"last_assistant_message"`
+		Summary              string `json:"summary"`
+		Project              string `json:"project"`
+	}
+	if len(bytes.TrimSpace(rawStdin)) > 0 {
+		_ = json.Unmarshal(rawStdin, &hookIn)
+	}
+
+	if sessionID == "" {
+		sessionID = hookIn.SessionID
+	}
+	if transcript == "" {
+		transcript = hookIn.TranscriptPath
+	}
+	if cwdFlag == "" {
+		cwdFlag = hookIn.CWD
+	}
+	if cwdFlag == "" {
+		cwdFlag, _ = os.Getwd()
+	}
+	if project == "" {
+		project = hookIn.Project
+	}
+	if hookEvent == "" {
+		hookEvent = hookIn.HookEventName
+	}
+	if hookEvent == "" {
+		hookEvent = "FinalStop"
+	}
+	if summary == "" {
+		summary = strings.TrimSpace(hookIn.Summary)
+	}
+	if summary == "" {
+		summary = strings.TrimSpace(hookIn.LastAssistantMessage)
+	}
+	if summary == "" && hookIn.FinalStopReason != "" {
+		summary = "session ended: " + hookIn.FinalStopReason
+	}
+
+	reqObj := VaultCaptureInboxItem{
+		SourceAgent:    agentName,
+		Project:        project,
+		CWD:            cwdFlag,
+		SessionID:      sessionID,
+		TranscriptPath: transcript,
+		HookEvent:      hookEvent,
+		Summary:        summary,
+		RawPayload:     strings.TrimSpace(string(rawStdin)),
+	}
+	bodyBytes, _ := json.Marshal(reqObj)
+
+	appendFallback := func(reason string) {
+		fb := strings.TrimSpace(fallbackJSONL)
+		if fb == "" {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				fb = filepath.Join(home, ".home-vault", "inbox-fallback.jsonl")
+			}
+		}
+		if fb == "" {
+			return
+		}
+		_ = os.MkdirAll(filepath.Dir(fb), 0700)
+		f, err := os.OpenFile(fb, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		line, _ := json.Marshal(map[string]interface{}{
+			"captured_at": time.Now().UTC().Format(time.RFC3339),
+			"error":       reason,
+			"item":        reqObj,
+		})
+		_, _ = f.Write(append(line, '\n'))
+	}
+
+	cfg, err := loadVaultClientConfig(cfgPath, urlOverride)
+	if err != nil {
+		appendFallback(err.Error())
+		if strict {
+			fmt.Fprintf(os.Stderr, "hook-capture config error: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	client := newVaultFailoverClient(cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	respBody, statusCode, perr := client.PostJSONToPath(ctx, "/api/vault/inbox/capture", bodyBytes)
+	if perr != nil || statusCode < 200 || statusCode >= 300 {
+		reason := ""
+		if perr != nil {
+			reason = perr.Error()
+		} else {
+			reason = fmt.Sprintf("HTTP %d: %s", statusCode, strings.TrimSpace(string(respBody)))
+		}
+		appendFallback(reason)
+		if strict {
+			fmt.Fprintf(os.Stderr, "hook-capture failed: %s\n", reason)
+			return 1
+		}
+		return 0
+	}
+	return 0
+}

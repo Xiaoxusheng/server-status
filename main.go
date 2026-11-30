@@ -6053,6 +6053,8 @@ func main() {
 			os.Exit(runVaultEnvRun(os.Args[2:]))
 		case "env-sync":
 			os.Exit(runVaultEnvSync(os.Args[2:]))
+		case "hook-capture":
+			os.Exit(runVaultHookCapture(os.Args[2:]))
 		case "vault-cli":
 			os.Exit(runVaultCLI(os.Args[2:]))
 		}

@@ -107,6 +107,7 @@ func buildMCPOpsToolsForToken(tok *VaultToken) []mcpToolDef {
 	return []mcpToolDef{
 		{
 			Name:        "server_health",
+			Annotations: mcpReadOnlyAnn("查看宿主机健康摘要"),
 			Description: "查看本机实时运行健康摘要：CPU、内存、磁盘、系统负载、运行时长、Docker 引擎状态与活跃告警计数（只读）。",
 			InputSchema: map[string]interface{}{
 				"type":       "object",
@@ -115,6 +116,7 @@ func buildMCPOpsToolsForToken(tok *VaultToken) []mcpToolDef {
 		},
 		{
 			Name:        "docker_status",
+			Annotations: mcpReadOnlyAnn("查看 Docker 容器状态"),
 			Description: "查看本机 Docker 容器实时状态、端口映射、资源占用与异常标记；指定精确容器名且 include_logs=true 时可附带脱敏后的末尾日志（只读）。",
 			InputSchema: map[string]interface{}{
 				"type": "object",
@@ -128,6 +130,7 @@ func buildMCPOpsToolsForToken(tok *VaultToken) []mcpToolDef {
 		},
 		{
 			Name:        "ports_and_services",
+			Annotations: mcpReadOnlyAnn("查看监听端口与服务"),
 			Description: "查询本机当前监听端口（含暴露面/进程/关联服务）与 systemd 服务状态，适合排查服务宕机或规划新项目端口避免冲突（只读）。",
 			InputSchema: map[string]interface{}{
 				"type": "object",
@@ -141,6 +144,7 @@ func buildMCPOpsToolsForToken(tok *VaultToken) []mcpToolDef {
 		},
 		{
 			Name:        "recent_alerts",
+			Annotations: mcpReadOnlyAnn("查看近期告警与风险"),
 			Description: "查看告警中心最近触发事件以及安全中心未解决（open）的风险发现（只读）。",
 			InputSchema: map[string]interface{}{
 				"type": "object",
