@@ -37,12 +37,12 @@ func registerQuickAction(t *testing.T) {
 // quickAction 立即成功的测试动作
 type quickAction struct{}
 
-func (a *quickAction) ID() string               { return "quick_ok" }
-func (a *quickAction) Name() string             { return "快速动作" }
-func (a *quickAction) Description() string      { return "测试用" }
-func (a *quickAction) RiskLevel() string        { return "low" }
-func (a *quickAction) AllowAuto() bool          { return true }
-func (a *quickAction) ParamSpec() []ActionParam { return nil }
+func (a *quickAction) ID() string                           { return "quick_ok" }
+func (a *quickAction) Name() string                         { return "快速动作" }
+func (a *quickAction) Description() string                  { return "测试用" }
+func (a *quickAction) RiskLevel() string                    { return "low" }
+func (a *quickAction) AllowAuto() bool                      { return true }
+func (a *quickAction) ParamSpec() []ActionParam             { return nil }
 func (a *quickAction) Validate(params map[string]any) error { return nil }
 func (a *quickAction) Preview(ctx context.Context, params map[string]any) (*ActionPreview, error) {
 	return &ActionPreview{Title: "预览"}, nil
@@ -159,8 +159,19 @@ func TestSchedulerOnceTaskFiresAndDisables(t *testing.T) {
 	if got.NextRunAt != nil {
 		t.Fatal("一次性任务触发后 next_run 应清空")
 	}
-	execs, total, _ := store.ListTaskExecutions(TaskExecutionFilter{TaskID: task.ID, Limit: 10})
-	if total != 1 || execs[0].Status != "success" {
+	// 一次性任务在“派发瞬间”就被置为停用并清空 next_run，而执行记录要等动作跑完才落 success。
+	// 两者存在时序差（CI 机器慢时更明显），这里必须继续轮询执行记录，否则会读到仍在 running 的行。
+	var execs []TaskExecution
+	var total int
+	execDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(execDeadline) {
+		execs, total, _ = store.ListTaskExecutions(TaskExecutionFilter{TaskID: task.ID, Limit: 10})
+		if total == 1 && len(execs) == 1 && execs[0].Status == "success" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if total != 1 || len(execs) == 0 || execs[0].Status != "success" {
 		t.Fatalf("一次性任务应执行一次成功: %+v", execs)
 	}
 }
