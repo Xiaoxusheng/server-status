@@ -626,10 +626,11 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
-					"query": map[string]interface{}{"type": "string", "description": "搜索关键词（支持别名、标题、标签、摘要、项目名、模板名、服务名等）"},
-					"type":  map[string]interface{}{"type": "string", "enum": []string{"all", "server", "memory", "handoff", "prompt", "secret"}, "description": "限定检索类型，默认 all"},
-					"tag":   map[string]interface{}{"type": "string", "description": "按标签精确过滤"},
-					"limit": map[string]interface{}{"type": "integer", "description": "返回条数上限（1~30，默认 10）"},
+					"query":            map[string]interface{}{"type": "string", "description": "搜索关键词（支持中英文混合分词、全局同义词扩展、别名、标题、标签、摘要、项目名、模板名、服务名等）"},
+					"type":             map[string]interface{}{"type": "string", "enum": []string{"all", "server", "memory", "handoff", "prompt", "secret"}, "description": "限定检索类型，默认 all"},
+					"tag":              map[string]interface{}{"type": "string", "description": "按标签精确过滤"},
+					"limit":            map[string]interface{}{"type": "integer", "description": "返回条数上限（1~30，默认 10）"},
+					"include_archived": map[string]interface{}{"type": "boolean", "description": "是否包含已归档/已替代的记忆条目（默认 false，仅检索活跃条目并自动重定向 superseded）"},
 				},
 				"required": []string{"query"},
 			},
@@ -640,7 +641,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 		tools = append(tools,
 			mcpToolDef{
 				Name:        "list_servers",
-			Annotations: mcpReadOnlyAnn("列出服务器资产"),
+				Annotations: mcpReadOnlyAnn("列出服务器资产"),
 				Description: "列出用户登记的服务器资产摘要（别名、地址、端口、SSH 用户、跳板机、区域、标签）。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -652,7 +653,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "get_server",
-			Annotations: mcpReadOnlyAnn("查看服务器详情"),
+				Annotations: mcpReadOnlyAnn("查看服务器详情"),
 				Description: "按别名（alias）或 ID 获取单台服务器的完整档案，包含 SSH 连接信息、运行服务/端口/目录及运维备注。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -669,7 +670,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 		tools = append(tools,
 			mcpToolDef{
 				Name:        "session_bootstrap",
-			Annotations: mcpReadOnlyAnn("一键开工打包上下文"),
+				Annotations: mcpReadOnlyAnn("一键开工打包上下文"),
 				Description: "一键开工上下文打包工具（新会话启动或长对话压缩后优先调用）：单次返回项目最新接力棒（含刚标 done 的记录与最近 5 次更新简史）、置顶总纲与按场景匹配的子规范，以及该项目相关记忆摘要，省去多轮检索并防止前后失忆。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -682,7 +683,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "list_memories",
-			Annotations: mcpReadOnlyAnn("列出共享记忆"),
+				Annotations: mcpReadOnlyAnn("列出共享记忆"),
 				Description: "列出跨 Agent 共享记忆条目摘要（含锁定状态、最后修改来源与未解决存疑数，不含长正文，节省上下文）。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -692,14 +693,15 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 						"query":        map[string]interface{}{"type": "string", "description": "关键词过滤"},
 						"flagged_only": map[string]interface{}{"type": "boolean", "description": "为 true 时仅返回存在未处理存疑标记的记忆"},
 						"locked_only":  map[string]interface{}{"type": "boolean", "description": "为 true 时仅返回已锁定的核心记忆"},
+						"status":       map[string]interface{}{"type": "string", "enum": []string{"active", "superseded", "archived", "all"}, "description": "按生命周期状态过滤（默认 active，仅列出活跃记忆）"},
 						"limit":        map[string]interface{}{"type": "integer", "description": "返回上限（默认 50，最大 100）"},
 					},
 				},
 			},
 			mcpToolDef{
 				Name:        "get_memory",
-			Annotations: mcpReadOnlyAnn("读取共享记忆"),
-				Description: "按标识（slug）或 ID 读取单条共享记忆的 Markdown 正文、修改来源、锁定状态与未解决存疑标记；也支持传 slugs 数组（最多 5 条）一次性批量拉取总纲与对应子规范；长文档可先用 outline_only=true 查看标题大纲（不计入被读次数），再用 section 按小节按需读取；include_archive=true 时附带历史归档段落。",
+				Annotations: mcpReadOnlyAnn("读取共享记忆"),
+				Description: "按标识（slug）或 ID 读取单条共享记忆的 Markdown 正文、修改来源、锁定状态、双向链接与未解决存疑标记；支持 slugs 数组（最多 5 条）批量拉取；对超长记忆（>12KB）默认触发大纲护栏并返回标题目录与前段预览（传 section 按节读取，或传 full=true 获取全文）；命中 status=superseded 条目默认自动重定向至最新替代条目。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
@@ -707,13 +709,15 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 						"slugs":           map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "批量读取的记忆 slug/ID 列表（最多 5 条），适合一次拉取总纲与对应场景子规范"},
 						"outline_only":    map[string]interface{}{"type": "boolean", "description": "为 true 时仅返回标题大纲（sections 列表，含层级与字数）而不返回完整正文，不计入被读次数"},
 						"section":         map[string]interface{}{"type": "string", "description": "按 Markdown 标题关键字只返回匹配的小节正文（单条读取生效，不区分大小写）"},
+						"full":            map[string]interface{}{"type": "boolean", "description": "为 true 时跳过超长记忆（>12KB）自动大纲护栏，返回完整正文"},
+						"no_redirect":     map[string]interface{}{"type": "boolean", "description": "为 true 时不自动重定向 status=superseded 记忆，直接查看旧条目原始内容"},
 						"include_archive": map[string]interface{}{"type": "boolean", "description": "为 true 时附带该记忆的历史归档段落（默认 false）"},
 					},
 				},
 			},
 			mcpToolDef{
 				Name:        "flag_memory",
-			Annotations: mcpWriteAnn("标记记忆存疑", false),
+				Annotations: mcpWriteAnn("标记记忆存疑", false),
 				Description: "对发现错误、过时、自相矛盾或已锁定核心记忆提交存疑吹哨标记（仅需 memory:read，不直接篡改正文）。后续 Agent 读取该记忆时会收到存疑警告，管理员可在面板一键复核处理。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -728,7 +732,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "audit_memories",
-			Annotations: mcpReadOnlyAnn("体检记忆库健康度"),
+				Annotations: mcpReadOnlyAnn("体检记忆库健康度"),
 				Description: "对共享记忆库执行零成本静态体检：扫描异常控制字符/转义污染、未解决存疑标记、重复标题、空摘要、Append 堆叠膨胀、超期未核验及疑似密钥漏网，输出结构化质检清单。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -739,7 +743,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "list_handoffs",
-			Annotations: mcpReadOnlyAnn("列出任务接力棒"),
+				Annotations: mcpReadOnlyAnn("列出任务接力棒"),
 				Description: "列出跨 Agent 共享的项目任务接力棒摘要（阻塞/进行中/待验收优先），便于换 Agent 时立即接手上下文。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -752,7 +756,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "get_handoff",
-			Annotations: mcpReadOnlyAnn("查看任务接力棒"),
+				Annotations: mcpReadOnlyAnn("查看任务接力棒"),
 				Description: "按项目标识（project）或 ID 读取完整任务接力棒，包括当前分支、已完成项、下一步清单、阻塞点、改动文件与交接备注。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -764,7 +768,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "list_prompts",
-			Annotations: mcpReadOnlyAnn("列出团队 Prompt 模板"),
+				Annotations: mcpReadOnlyAnn("列出团队 Prompt 模板"),
 				Description: "列出跨 Agent 共享的可复用 Prompt / 审查模板（与 MCP 原生 prompts/list 同源，方便未开放原生 Prompt 菜单的客户端直接调用）。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -776,7 +780,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "get_prompt",
-			Annotations: mcpReadOnlyAnn("获取 Prompt 模板"),
+				Annotations: mcpReadOnlyAnn("获取 Prompt 模板"),
 				Description: "按模板名获取并按传入 arguments 渲染单条共享 Prompt 模板（与 MCP 原生 prompts/get 同源）。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -824,29 +828,31 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "upsert_memory",
-			Annotations: mcpWriteAnn("写入或更新共享记忆", true),
+				Annotations: mcpWriteAnn("写入或更新共享记忆", true),
 				Description: "新增、更新或追加一条跨 Agent 共享记忆（如新项目架构、排障结论、部署约定、个人偏好）。对已有条目增量补充时优先传 append=true 并在 reason 标明验证依据；若目标条目已锁定（locked=true）将被拒绝，此时请改用 flag_memory 提纠错建议；严禁写入任何密码、API Key、Token 或私钥。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
-						"slug":     map[string]interface{}{"type": "string", "description": "唯一标识（仅字母/数字/._:/-，如 project-xxx 或 ops-nginx-fix）"},
-						"title":    map[string]interface{}{"type": "string", "description": "标题（新建时建议填写；更新/追加已有条目时留空则保留原标题）"},
-						"category": map[string]interface{}{"type": "string", "enum": []string{"server", "project", "network", "account", "command", "preference", "note"}, "description": "分类（默认 note，更新时留空保留原分类）"},
-						"tags":     map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "标签列表（append=true 时与原标签合并去重）"},
-						"aliases":  map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "中英文检索别名/同义词（如 k8s、反代、nginx，写入 FTS5 与短词检索）"},
-						"ttl_days": map[string]interface{}{"type": "integer", "description": "内容保质期天数（0 表示不限；到期后 get_memory 与体检会提示重新实测核验）"},
-						"verified": map[string]interface{}{"type": "boolean", "description": "为 true 时将 verified_at 刷新为当前 UTC 时间（表示刚经实机/代码核验）"},
-						"summary":  map[string]interface{}{"type": "string", "description": "一句话摘要（供其他 Agent 快速检索命中）"},
-						"content":  map[string]interface{}{"type": "string", "description": "Markdown 正文内容（严禁包含密钥/私钥或异常控制字符）"},
-						"append":   map[string]interface{}{"type": "boolean", "description": "为 true 时追加到已有记忆末尾而非整篇覆盖（推荐用于增量补充）"},
-						"reason":   map[string]interface{}{"type": "string", "description": "说明本次写入来源与实测依据（如 commit hash / 命令输出，写入审计与日报）"},
+						"slug":          map[string]interface{}{"type": "string", "description": "唯一标识（仅字母/数字/._:/-，如 project-xxx 或 ops-nginx-fix）"},
+						"title":         map[string]interface{}{"type": "string", "description": "标题（新建时建议填写；更新/追加已有条目时留空则保留原标题）"},
+						"category":      map[string]interface{}{"type": "string", "enum": []string{"server", "project", "network", "account", "command", "preference", "note"}, "description": "分类（默认 note，更新时留空保留原分类）"},
+						"tags":          map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "标签列表（append=true 时与原标签合并去重）"},
+						"aliases":       map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "中英文检索别名/同义词（如 k8s、反代、nginx，写入 FTS5 与短词检索）"},
+						"status":        map[string]interface{}{"type": "string", "enum": []string{"active", "superseded", "archived"}, "description": "记忆生命周期状态（默认 active；结案或合并后可标 archived 或 superseded）"},
+						"superseded_by": map[string]interface{}{"type": "string", "description": "当 status=superseded 时指向替代的新记忆 slug（后续检索与读取将自动重定向）"},
+						"ttl_days":      map[string]interface{}{"type": "integer", "description": "内容保质期天数（0 表示不限；到期后 get_memory 与体检会提示重新实测核验）"},
+						"verified":      map[string]interface{}{"type": "boolean", "description": "为 true 时将 verified_at 刷新为当前 UTC 时间（表示刚经实机/代码核验）"},
+						"summary":       map[string]interface{}{"type": "string", "description": "一句话摘要（供其他 Agent 快速检索命中）"},
+						"content":       map[string]interface{}{"type": "string", "description": "Markdown 正文内容（严禁包含密钥/私钥或异常控制字符）"},
+						"append":        map[string]interface{}{"type": "boolean", "description": "为 true 时追加到已有记忆末尾而非整篇覆盖（推荐用于增量补充）"},
+						"reason":        map[string]interface{}{"type": "string", "description": "说明本次写入来源与实测依据（如 commit hash / 命令输出，写入审计与日报）"},
 					},
 					"required": []string{"slug", "content"},
 				},
 			},
 			mcpToolDef{
 				Name:        "save_handoff",
-			Annotations: mcpWriteAnn("保存任务接力棒", true),
+				Annotations: mcpWriteAnn("保存任务接力棒", true),
 				Description: "创建或更新一个项目的跨 Agent 任务接力棒（按 project 唯一）。更新已有接力棒时未传的字段自动保留原值，可只更新状态或清单；严禁写入密钥或私钥。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -873,7 +879,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 		tools = append(tools,
 			mcpToolDef{
 				Name:        "list_secrets",
-			Annotations: mcpReadOnlyAnn("列出已授权密钥元信息"),
+				Annotations: mcpReadOnlyAnn("列出已授权密钥元信息"),
 				Description: "列出当前令牌有权访问且允许 Agent 读取的密钥清单（仅元数据与脱敏预览，绝不返回明文）。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -887,7 +893,7 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "get_secret",
-			Annotations: mcpReadOnlyAnn("读取已授权密钥明文"),
+				Annotations: mcpReadOnlyAnn("读取已授权密钥明文"),
 				Description: "按唯一名称读取单条已授权密钥的明文值。仅在确需使用该凭证时调用，且调用会写入全量审计日志。",
 				InputSchema: map[string]interface{}{
 					"type": "object",
@@ -1161,34 +1167,111 @@ func buildSessionBootstrapData(project, scene string, includeFull, recordRead bo
 		resp["other_pinned"] = otherPinned
 	}
 
-	// 3. 与当前项目相关的最近记忆摘要（去重已返回的标准条目）
+	// 3. 与当前项目相关的最近记忆摘要 + 一跳图谱关联 + 服务器资产 + 授权密钥元数据 + 收件箱/存疑提示
 	if project != "" {
 		var hits []VaultSearchHit
 		if tok != nil {
-			hits, _ = vaultStore.Search(tok, project, "memory", "", 8)
+			hits, _ = vaultStore.SearchWithOptions(tok, project, "memory", "", 8, false)
 		} else {
-			webHits, _ := vaultStore.SearchAllForWeb(project, 12)
-			for _, h := range webHits {
-				if h.Type == "memory" {
-					hits = append(hits, h)
+			hits = vaultStore.searchMemoriesHybridWithOptions(project, "", 8, false)
+		}
+		var projHits []VaultSearchHit
+		projSlugSet := make(map[string]bool, 8)
+		for _, h := range hits {
+			if selectedSlugs[h.Key] {
+				continue
+			}
+			projHits = append(projHits, h)
+			projSlugSet[h.Key] = true
+			totalChars += len([]rune(h.Summary))
+			if len(projHits) >= 5 {
+				break
+			}
+		}
+		if len(projHits) > 0 {
+			resp["project_memories"] = projHits
+		}
+
+		// 3b. 一跳 [[slug]] 关联记忆展开（轻量标题+摘要，避免重复打包已入选记忆）
+		type relatedBrief struct {
+			Slug     string `json:"slug"`
+			Title    string `json:"title"`
+			Category string `json:"category"`
+			Summary  string `json:"summary,omitempty"`
+		}
+		var related []relatedBrief
+		seenRel := make(map[string]bool, 8)
+		for _, h := range projHits {
+			for _, relSlug := range h.RelatedSlugs {
+				if selectedSlugs[relSlug] || projSlugSet[relSlug] || seenRel[relSlug] {
+					continue
+				}
+				seenRel[relSlug] = true
+				if rm, rerr := vaultStore.GetMemoryBySlugOrID(relSlug); rerr == nil && rm != nil && (rm.Status == "" || rm.Status == "active") {
+					related = append(related, relatedBrief{
+						Slug: rm.Slug, Title: rm.Title, Category: rm.Category, Summary: rm.Summary,
+					})
+					totalChars += len([]rune(rm.Summary)) + len([]rune(rm.Title))
+					if len(related) >= 5 {
+						break
+					}
+				}
+			}
+			if len(related) >= 5 {
+				break
+			}
+		}
+		if len(related) > 0 {
+			resp["related_memories"] = related
+		}
+
+		// 3c. 与当前项目相关的服务器资产摘要（按服务名/目录/备注/标签命中）
+		if tok == nil || tok.HasScope("server:read") {
+			if svHits := vaultStore.searchServersHybrid(project, "", 4); len(svHits) > 0 {
+				resp["project_servers"] = svHits
+				for _, sv := range svHits {
+					totalChars += len([]rune(sv.Summary))
 				}
 			}
 		}
-		if len(hits) > 0 {
-			projHits := make([]VaultSearchHit, 0, 5)
-			for _, h := range hits {
-				if selectedSlugs[h.Key] {
-					continue
-				}
-				projHits = append(projHits, h)
-				totalChars += len([]rune(h.Summary))
-				if len(projHits) >= 5 {
-					break
-				}
+
+		// 3d. 与当前项目相关的授权密钥元数据清单（仅名称/环境/脱敏预览，绝不返回明文）
+		if tok != nil && tok.HasScope("secret:read") {
+			if secHits := vaultStore.searchSecretsHybrid(tok, project, "", 6); len(secHits) > 0 {
+				resp["project_secrets"] = secHits
 			}
-			if len(projHits) > 0 {
-				resp["project_memories"] = projHits
+		}
+
+		// 3e. 该项目待提炼收件箱线索提醒
+		if inboxItems, ierr := vaultStore.ListCaptureInbox("pending", project, 3); ierr == nil && len(inboxItems) > 0 {
+			type inboxBrief struct {
+				ID        string `json:"id"`
+				Summary   string `json:"summary"`
+				UpdatedAt string `json:"updated_at"`
 			}
+			briefs := make([]inboxBrief, 0, len(inboxItems))
+			for _, it := range inboxItems {
+				briefs = append(briefs, inboxBrief{
+					ID: it.ID, Summary: vaultTruncateRunes(it.Summary, 120), UpdatedAt: it.UpdatedAt,
+				})
+			}
+			resp["pending_inbox_count"] = len(inboxItems)
+			resp["pending_inbox_brief"] = briefs
+		}
+
+		// 3f. 该项目关联记忆的未解决存疑吹哨提醒
+		var flagAlerts []map[string]interface{}
+		for _, h := range projHits {
+			if m, merr := vaultStore.GetMemoryBySlugOrID(h.ID); merr == nil && m != nil && m.OpenFlagsCount > 0 {
+				flagAlerts = append(flagAlerts, map[string]interface{}{
+					"slug":             m.Slug,
+					"title":            m.Title,
+					"open_flags_count": m.OpenFlagsCount,
+				})
+			}
+		}
+		if len(flagAlerts) > 0 {
+			resp["open_flags_alerts"] = flagAlerts
 		}
 	}
 
@@ -1225,23 +1308,30 @@ func execMCPSessionBootstrap(ctx context.Context, raw json.RawMessage, tok *Vaul
 
 func execMCPVaultSearch(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	var args struct {
-		Query string `json:"query"`
-		Type  string `json:"type"`
-		Tag   string `json:"tag"`
-		Limit int    `json:"limit"`
+		Query           string `json:"query"`
+		Type            string `json:"type"`
+		Tag             string `json:"tag"`
+		Limit           int    `json:"limit"`
+		IncludeArchived bool   `json:"include_archived"`
 	}
 	if perr := parseMCPArgs(raw, &args); perr != nil {
 		return mcpToolJSON(map[string]string{"error": perr.Error()}, true)
 	}
-	hits, err := vaultStore.Search(tok, args.Query, args.Type, args.Tag, args.Limit)
+	hits, err := vaultStore.SearchWithOptions(tok, args.Query, args.Type, args.Tag, args.Limit, args.IncludeArchived)
 	if err != nil {
 		return mcpToolJSON(map[string]string{"error": "检索失败"}, true)
 	}
 	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.search", "vault", strings.TrimSpace(args.Query), "allow", fmt.Sprintf("type=%s hits=%d", args.Type, len(hits)), false)
-	return mcpToolJSON(map[string]interface{}{
+	payload := map[string]interface{}{
 		"count": len(hits),
 		"items": hits,
-	}, false)
+	}
+	if len(hits) == 0 && strings.TrimSpace(args.Query) != "" {
+		if sugg := vaultStore.SuggestSearchAlternatives(tok, args.Query); sugg != nil {
+			payload["suggestions"] = sugg
+		}
+	}
+	return mcpToolJSON(payload, false)
 }
 
 func execMCPListServers(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
@@ -1317,6 +1407,7 @@ func execMCPListMemories(ctx context.Context, raw json.RawMessage, tok *VaultTok
 		Query       string `json:"query"`
 		FlaggedOnly bool   `json:"flagged_only"`
 		LockedOnly  bool   `json:"locked_only"`
+		Status      string `json:"status"`
 		Limit       int    `json:"limit"`
 	}
 	if perr := parseMCPArgs(raw, &args); perr != nil {
@@ -1328,7 +1419,19 @@ func execMCPListMemories(ctx context.Context, raw json.RawMessage, tok *VaultTok
 	if args.Limit > 100 {
 		args.Limit = 100
 	}
-	items, err := vaultStore.ListMemoriesFiltered(args.Category, args.Tag, args.Query, args.FlaggedOnly, args.LockedOnly, "", args.Limit)
+	stFilter := strings.ToLower(strings.TrimSpace(args.Status))
+	if stFilter == "" {
+		stFilter = "active"
+	}
+	items, err := vaultStore.ListMemoriesByOptions(VaultMemoryListOpts{
+		Category:    args.Category,
+		Tag:         args.Tag,
+		Query:       args.Query,
+		FlaggedOnly: args.FlaggedOnly,
+		LockedOnly:  args.LockedOnly,
+		Status:      stFilter,
+		Limit:       args.Limit,
+	})
 	if err != nil {
 		return mcpToolJSON(map[string]string{"error": "查询记忆列表失败"}, true)
 	}
@@ -1336,6 +1439,8 @@ func execMCPListMemories(ctx context.Context, raw json.RawMessage, tok *VaultTok
 		Slug           string   `json:"slug"`
 		Title          string   `json:"title"`
 		Category       string   `json:"category"`
+		Status         string   `json:"status,omitempty"`
+		SupersededBy   string   `json:"superseded_by,omitempty"`
 		Tags           []string `json:"tags"`
 		Summary        string   `json:"summary,omitempty"`
 		Pinned         bool     `json:"pinned"`
@@ -1350,7 +1455,7 @@ func execMCPListMemories(ctx context.Context, raw json.RawMessage, tok *VaultTok
 	briefs := make([]memoryBrief, 0, len(items))
 	for _, m := range items {
 		briefs = append(briefs, memoryBrief{
-			Slug: m.Slug, Title: m.Title, Category: m.Category,
+			Slug: m.Slug, Title: m.Title, Category: m.Category, Status: m.Status, SupersededBy: m.SupersededBy,
 			Tags: m.Tags, Summary: m.Summary, Pinned: m.Pinned, Locked: m.Locked,
 			UpdatedByType: m.UpdatedByType, UpdatedBy: m.UpdatedBy,
 			OpenFlagsCount: m.OpenFlagsCount, ReadCount: m.ReadCount, LastReadAt: m.LastReadAt,
@@ -1361,11 +1466,15 @@ func execMCPListMemories(ctx context.Context, raw json.RawMessage, tok *VaultTok
 	return mcpToolJSON(map[string]interface{}{"count": len(briefs), "memories": briefs}, false)
 }
 
+const vaultMemoryAutoGuardBytes = 12 * 1024
+
 type mcpMemoryGetPayload struct {
 	*VaultMemory
 	GovernanceNotice string                 `json:"governance_notice,omitempty"`
 	VerifiedAgeDays  *int                   `json:"verified_age_days,omitempty"`
 	TTLExpired       bool                   `json:"ttl_expired,omitempty"`
+	TruncatedGuard   bool                   `json:"truncated_guard,omitempty"`
+	RedirectedFrom   string                 `json:"redirected_from,omitempty"`
 	Sections         []VaultMarkdownSection `json:"sections,omitempty"`
 	MatchedSection   string                 `json:"matched_section,omitempty"`
 	TotalChars       int                    `json:"total_chars,omitempty"`
@@ -1374,15 +1483,23 @@ type mcpMemoryGetPayload struct {
 	Backlinks        []VaultMemoryLink      `json:"backlinks,omitempty"`
 }
 
-func buildMCPMemoryPayload(slug string, outlineOnly bool, secQuery string, includeArchive bool, tok *VaultToken, clientIP string) (*mcpMemoryGetPayload, map[string]interface{}, bool) {
+func buildMCPMemoryPayload(slug string, outlineOnly bool, secQuery string, includeArchive, forceFull, noRedirect bool, tok *VaultToken, clientIP string) (*mcpMemoryGetPayload, map[string]interface{}, bool) {
 	m, err := vaultStore.GetMemoryBySlugOrID(slug)
 	if err != nil {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", slug, "deny", "not_found", false)
 		return nil, map[string]interface{}{"error": "未找到对应记忆条目: " + slug}, true
 	}
+	redirectedFrom := ""
+	if !noRedirect && m.Status == "superseded" && m.SupersededBy != "" {
+		if target := vaultStore.resolveSupersededMemoryTarget(m.SupersededBy); target != nil {
+			redirectedFrom = m.Slug
+			m = target
+		}
+	}
 	var sections []VaultMarkdownSection
 	matchedSection := ""
 	totalChars := 0
+	truncatedGuard := false
 	modeReason := ""
 	if outlineOnly {
 		sections = parseVaultMarkdownSections(m.Content)
@@ -1406,6 +1523,13 @@ func buildMCPMemoryPayload(slug string, outlineOnly bool, secQuery string, inclu
 		m.Content = strings.TrimSpace(m.Content[matched.Start:matched.End])
 		matchedSection = matched.Heading
 		modeReason = "section=" + matched.Heading
+	} else if !forceFull && len(m.Content) > vaultMemoryAutoGuardBytes {
+		// 超长记忆自动护栏：默认先返标题大纲 + 前 2000 字预览，防止单次 get_memory 撑爆上下文
+		sections = parseVaultMarkdownSections(m.Content)
+		totalChars = len([]rune(m.Content))
+		m.Content = vaultTruncateRunes(m.Content, 2000)
+		truncatedGuard = true
+		modeReason = "auto_guard"
 	}
 
 	// outline_only 仅预览目录结构，不计入正式被读次数（避免先看大纲再读小节导致 read_count 翻倍）
@@ -1434,6 +1558,22 @@ func buildMCPMemoryPayload(slug string, outlineOnly bool, secQuery string, inclu
 			who = "unknown-agent"
 		}
 		notice = fmt.Sprintf("提示：该记忆最近由 Agent (%s) 写入，涉及源码/端口/配置等事实请以当前真实环境为准；如有误可修正或调用 flag_memory。", who)
+	}
+	if redirectedFrom != "" {
+		rMsg := fmt.Sprintf("↪️ 原条目 %s 已标记为 superseded，已自动重定向至最新替代条目 %s（如需查看旧内容请传 no_redirect=true）。", redirectedFrom, m.Slug)
+		if notice == "" {
+			notice = rMsg
+		} else {
+			notice = rMsg + " " + notice
+		}
+	}
+	if truncatedGuard {
+		gMsg := fmt.Sprintf("📏 该记忆正文共 %d 字符（>12KB），已自动启用上下文护栏，仅返回标题大纲（sections）与前 2000 字预览；请按需调用 get_memory(slug=%q, section=\"<小节标题>\") 分节读取，或传 full=true 获取全文。", totalChars, m.Slug)
+		if notice == "" {
+			notice = gMsg
+		} else {
+			notice = gMsg + " " + notice
+		}
 	}
 	var verifiedAge *int
 	ttlExpired := false
@@ -1465,6 +1605,8 @@ func buildMCPMemoryPayload(slug string, outlineOnly bool, secQuery string, inclu
 		GovernanceNotice: notice,
 		VerifiedAgeDays:  verifiedAge,
 		TTLExpired:       ttlExpired,
+		TruncatedGuard:   truncatedGuard,
+		RedirectedFrom:   redirectedFrom,
 		Sections:         sections,
 		MatchedSection:   matchedSection,
 		TotalChars:       totalChars,
@@ -1484,6 +1626,8 @@ func execMCPGetMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 		Slugs          []string `json:"slugs"`
 		OutlineOnly    bool     `json:"outline_only"`
 		Section        string   `json:"section"`
+		Full           bool     `json:"full"`
+		NoRedirect     bool     `json:"no_redirect"`
 		IncludeArchive bool     `json:"include_archive"`
 	}
 	if perr := parseMCPArgs(raw, &args); perr != nil {
@@ -1511,7 +1655,7 @@ func execMCPGetMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 		memories := make([]mcpMemoryGetPayload, 0, len(uniq))
 		notFound := make([]string, 0)
 		for _, s := range uniq {
-			payload, _, missing := buildMCPMemoryPayload(s, args.OutlineOnly, "", args.IncludeArchive, tok, clientIP)
+			payload, _, missing := buildMCPMemoryPayload(s, args.OutlineOnly, "", args.IncludeArchive, args.Full, args.NoRedirect, tok, clientIP)
 			if missing || payload == nil {
 				notFound = append(notFound, s)
 				continue
@@ -1531,7 +1675,7 @@ func execMCPGetMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 	if strings.TrimSpace(args.Slug) == "" {
 		return mcpToolJSON(map[string]string{"error": "slug 或 slugs 参数不能为空"}, true)
 	}
-	payload, errObj, _ := buildMCPMemoryPayload(args.Slug, args.OutlineOnly, strings.TrimSpace(args.Section), args.IncludeArchive, tok, clientIP)
+	payload, errObj, _ := buildMCPMemoryPayload(args.Slug, args.OutlineOnly, strings.TrimSpace(args.Section), args.IncludeArchive, args.Full, args.NoRedirect, tok, clientIP)
 	if errObj != nil {
 		return mcpToolJSON(errObj, true)
 	}
@@ -1607,17 +1751,19 @@ func execMCPAuditMemories(ctx context.Context, raw json.RawMessage, tok *VaultTo
 
 func execMCPUpsertMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	var args struct {
-		Slug     string   `json:"slug"`
-		Title    string   `json:"title"`
-		Category string   `json:"category"`
-		Tags     []string `json:"tags"`
-		Aliases  []string `json:"aliases"`
-		TTLDays  int      `json:"ttl_days"`
-		Verified bool     `json:"verified"`
-		Summary  string   `json:"summary"`
-		Content  string   `json:"content"`
-		Append   bool     `json:"append"`
-		Reason   string   `json:"reason"`
+		Slug         string   `json:"slug"`
+		Title        string   `json:"title"`
+		Category     string   `json:"category"`
+		Tags         []string `json:"tags"`
+		Aliases      []string `json:"aliases"`
+		Status       string   `json:"status"`
+		SupersededBy string   `json:"superseded_by"`
+		TTLDays      int      `json:"ttl_days"`
+		Verified     bool     `json:"verified"`
+		Summary      string   `json:"summary"`
+		Content      string   `json:"content"`
+		Append       bool     `json:"append"`
+		Reason       string   `json:"reason"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return mcpToolJSON(map[string]string{"error": "参数 JSON 格式无效"}, true)
@@ -1642,15 +1788,17 @@ func execMCPUpsertMemory(ctx context.Context, raw json.RawMessage, tok *VaultTok
 		verifiedAt = vaultNowUTC()
 	}
 	mem, op, err := vaultStore.UpsertMemoryByAgent(VaultMemory{
-		Slug:       slug,
-		Title:      args.Title,
-		Category:   args.Category,
-		Tags:       args.Tags,
-		Aliases:    args.Aliases,
-		TTLDays:    args.TTLDays,
-		VerifiedAt: verifiedAt,
-		Summary:    args.Summary,
-		Content:    args.Content,
+		Slug:         slug,
+		Title:        args.Title,
+		Category:     args.Category,
+		Tags:         args.Tags,
+		Aliases:      args.Aliases,
+		Status:       args.Status,
+		SupersededBy: args.SupersededBy,
+		TTLDays:      args.TTLDays,
+		VerifiedAt:   verifiedAt,
+		Summary:      args.Summary,
+		Content:      args.Content,
 	}, args.Append, tok.Name, reasonNote)
 	if err != nil {
 		if errors.Is(err, vaultErrLocked) {
@@ -1671,12 +1819,14 @@ func execMCPUpsertMemory(ctx context.Context, raw json.RawMessage, tok *VaultTok
 		auditDetail += " purpose=" + reasonNote
 	}
 	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.upsert_memory", "memory", mem.Slug, "allow", auditDetail, true)
-	return mcpToolJSON(map[string]interface{}{
+	resp := map[string]interface{}{
 		"operation":       op,
 		"id":              mem.ID,
 		"slug":            mem.Slug,
 		"title":           mem.Title,
 		"category":        mem.Category,
+		"status":          mem.Status,
+		"superseded_by":   mem.SupersededBy,
 		"tags":            mem.Tags,
 		"pinned":          mem.Pinned,
 		"locked":          mem.Locked,
@@ -1684,7 +1834,15 @@ func execMCPUpsertMemory(ctx context.Context, raw json.RawMessage, tok *VaultTok
 		"updated_by":      mem.UpdatedBy,
 		"updated_at":      mem.UpdatedAt,
 		"message":         "已同步到家庭服务器共享记忆（旧版本已自动留存快照，并记录修改来源），所有接入 home-vault 的 Agent 立即可见",
-	}, false)
+	}
+	// 新建条目时自动执行写入查重，若与已有活跃条目高度相似则附带提醒，避免同类内容裂变重复
+	if op == "create" {
+		if sims := vaultStore.FindSimilarMemories(mem.Slug, mem.Title, mem.Summary, mem.Tags, 3); len(sims) > 0 {
+			resp["similar_existing"] = sims
+			resp["dedup_hint"] = "检测到与已有记忆主题高度相似；如属同一主题，建议改为 append=true 合并到既有条目，并将重复条目标记 status=superseded + superseded_by。"
+		}
+	}
+	return mcpToolJSON(resp, false)
 }
 
 func execMCPListHandoffs(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
@@ -2125,8 +2283,12 @@ func execMCPGetSecret(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 
 func runVaultCLI(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: server-status vault-cli <token-create|token-temp|sync-rules|server-upsert|memory-upsert|memory-lock|memory-audit|prompt-upsert|secret-unused|memory-cold|audit-archive-stats|backup|backup-list|backup-restore> ...")
+		fmt.Fprintln(os.Stderr, "用法: server-status vault-cli <doctor|token-create|token-temp|sync-rules|server-upsert|memory-upsert|memory-lock|memory-audit|prompt-upsert|secret-unused|memory-cold|audit-archive-stats|backup|backup-list|backup-restore> ...")
 		return 2
+	}
+	// doctor 为纯客户端/远端巡检命令，无需打开本机 agent_vault.db
+	if args[0] == "doctor" {
+		return runVaultDoctor(args[1:])
 	}
 	st, err := NewVaultStore(dataRoot() + string(os.PathSeparator) + "agent_vault.db")
 	if err != nil {
@@ -2565,7 +2727,6 @@ func buildVaultRulesMarkdown(st *VaultStore) string {
 	}
 	return b.String()
 }
-
 
 // ==================== 功能 5：MCP 收件箱工具 ====================
 

@@ -6,6 +6,7 @@ package main
 // 明文密钥仅可通过显式 POST /api/vault/secrets/{id}/reveal 获取，列表接口永不返回明文。
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const vaultMaxWebBodyBytes = 512 << 10 // 512KB
@@ -25,6 +27,8 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	// 页面路由（需登录 + vault:view 或 vault:manage 权限）
 	mux.HandleFunc("GET /vault", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultPageHandler))))
 	mux.HandleFunc("GET /vault.html", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultPageHandler))))
+	// 移动端 / 浏览器书签随手记快捷页（一键丢线索进 Capture Inbox）
+	mux.HandleFunc("GET /vault-quick", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultQuickCapturePageHandler))))
 
 	// 概览、全局搜索与审计
 	mux.HandleFunc("GET /api/vault/summary", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultSummaryHandler))))
@@ -41,9 +45,11 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/vault/servers/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpdateServerHandler))))
 	mux.HandleFunc("DELETE /api/vault/servers/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteServerHandler))))
 
-	// 跨 Agent 共享记忆 CRUD、锁定保护、存疑吹哨标记、历史版本回滚与静态体检
+	// 跨 Agent 共享记忆 CRUD、锁定保护、存疑吹哨标记、历史版本回滚、批量治理、合并与静态体检
 	mux.HandleFunc("GET /api/vault/memories", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListMemoriesHandler))))
 	mux.HandleFunc("GET /api/vault/memories/audit", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultAuditMemoriesHandler))))
+	mux.HandleFunc("POST /api/vault/memories/batch", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultBatchMemoriesHandler))))
+	mux.HandleFunc("POST /api/vault/memories/merge", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultMergeMemoriesHandler))))
 	mux.HandleFunc("GET /api/vault/memories/{id}", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultGetMemoryHandler))))
 	mux.HandleFunc("GET /api/vault/memories/{id}/links", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultGetMemoryLinksHandler))))
 	mux.HandleFunc("POST /api/vault/memories", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultCreateMemoryHandler))))
@@ -63,10 +69,21 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/vault/memories/{id}/archives", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListMemoryArchivesHandler))))
 	mux.HandleFunc("GET /api/vault/memories/{id}/archives/{aid}", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultGetMemoryArchiveHandler))))
 
-	// Agent 记忆变更每日 Diff 日报
+	// Agent 记忆变更每日 Diff 日报、检索洞察、同义词词典、轻量语义向量与实机漂移巡检
 	mux.HandleFunc("GET /api/vault/digest/preview", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultDigestPreviewHandler))))
 	mux.HandleFunc("GET /api/vault/bootstrap/preview", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultBootstrapPreviewHandler))))
 	mux.HandleFunc("GET /api/vault/insights", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultInsightsHandler))))
+	mux.HandleFunc("POST /api/vault/insights/bind-alias", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultBindAliasHandler))))
+	mux.HandleFunc("POST /api/vault/insights/ignore-query", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultIgnoreZeroHitHandler))))
+	mux.HandleFunc("DELETE /api/vault/insights/ignore-query", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUnignoreZeroHitHandler))))
+	mux.HandleFunc("GET /api/vault/synonyms", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListSynonymsHandler))))
+	mux.HandleFunc("POST /api/vault/synonyms", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultCreateSynonymHandler))))
+	mux.HandleFunc("PUT /api/vault/synonyms/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultUpdateSynonymHandler))))
+	mux.HandleFunc("DELETE /api/vault/synonyms/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteSynonymHandler))))
+	mux.HandleFunc("GET /api/vault/embedding/config", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultGetEmbeddingConfigHandler))))
+	mux.HandleFunc("PUT /api/vault/embedding/config", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultSaveEmbeddingConfigHandler))))
+	mux.HandleFunc("POST /api/vault/embedding/reindex", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultReindexEmbeddingHandler))))
+	mux.HandleFunc("POST /api/vault/drift/scan", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDriftScanHandler))))
 	mux.HandleFunc("GET /api/vault/rules-bundle", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultRulesBundleHandler))))
 	mux.HandleFunc("PUT /api/vault/digest/config", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDigestConfigHandler))))
 	mux.HandleFunc("POST /api/vault/digest/send", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDigestSendHandler))))
@@ -113,6 +130,7 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/vault/inbox/{id}/promote", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultPromoteInboxHandler))))
 	mux.HandleFunc("POST /api/vault/inbox/{id}/dismiss", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDismissInboxHandler))))
 	mux.HandleFunc("DELETE /api/vault/inbox/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteInboxHandler))))
+	mux.HandleFunc("POST /api/vault/inbox/quick", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultQuickCaptureInboxHandler))))
 	mux.HandleFunc("POST /api/vault/inbox/capture", vaultMCPMiddleware(vaultAgentCaptureInboxHandler))
 
 	// MCP Streamable HTTP 端点（独立中间件，不走浏览器反爬头校验）
@@ -343,7 +361,22 @@ func vaultListMemoriesHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	flaggedOnly := q.Get("flagged") == "1" || strings.EqualFold(q.Get("flagged"), "true")
 	lockedOnly := q.Get("locked") == "1" || strings.EqualFold(q.Get("locked"), "true")
-	items, err := vaultStore.ListMemoriesFiltered(q.Get("category"), q.Get("tag"), q.Get("q"), flaggedOnly, lockedOnly, q.Get("updated_by_type"), limit)
+	needsReview := q.Get("needs_review") == "1" || strings.EqualFold(q.Get("needs_review"), "true")
+	status := strings.TrimSpace(q.Get("status"))
+	if status == "" {
+		status = "all"
+	}
+	items, err := vaultStore.ListMemoriesByOptions(VaultMemoryListOpts{
+		Category:      q.Get("category"),
+		Tag:           q.Get("tag"),
+		Query:         q.Get("q"),
+		FlaggedOnly:   flaggedOnly,
+		LockedOnly:    lockedOnly,
+		NeedsReview:   needsReview,
+		UpdatedByType: q.Get("updated_by_type"),
+		Status:        status,
+		Limit:         limit,
+	})
 	if err != nil {
 		vaultWriteStoreError(w, err)
 		return
@@ -1334,3 +1367,404 @@ func vaultDeleteInboxHandler(w http.ResponseWriter, r *http.Request) {
 	vaultStore.RecordAccessLog("web_user", user, ip, "inbox.delete", "inbox", id, "allow", "", false)
 	writeJSON(w, http.StatusOK, "已删除", map[string]string{"id": id})
 }
+
+// ==================== 全局同义词 / 0 命中闭环 / 批量治理 / 记忆合并 ====================
+
+func vaultListSynonymsHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	items, err := vaultStore.ListSynonyms()
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", items)
+}
+
+func vaultCreateSynonymHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var req struct {
+		GroupName string   `json:"group_name"`
+		Terms     []string `json:"terms"`
+		Enabled   *bool    `json:"enabled"`
+	}
+	if !vaultDecodeJSON(w, r, &req) {
+		return
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	item, err := vaultStore.CreateSynonymGroup(req.GroupName, req.Terms, enabled)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "synonym.create", "synonym", item.GroupName, "allow", strings.Join(item.Terms, ","), true)
+	writeJSON(w, http.StatusOK, "创建同义词组成功", item)
+}
+
+func vaultUpdateSynonymHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var req struct {
+		GroupName string   `json:"group_name"`
+		Terms     []string `json:"terms"`
+		Enabled   bool     `json:"enabled"`
+	}
+	if !vaultDecodeJSON(w, r, &req) {
+		return
+	}
+	item, err := vaultStore.UpdateSynonymGroup(r.PathValue("id"), req.GroupName, req.Terms, req.Enabled)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "synonym.update", "synonym", item.GroupName, "allow", strings.Join(item.Terms, ","), true)
+	writeJSON(w, http.StatusOK, "更新同义词组成功", item)
+}
+
+func vaultDeleteSynonymHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	id := r.PathValue("id")
+	if err := vaultStore.DeleteSynonymGroup(id); err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "synonym.delete", "synonym", id, "allow", "", false)
+	writeJSON(w, http.StatusOK, "已删除同义词组", map[string]string{"id": id})
+}
+
+func vaultBindAliasHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var req struct {
+		MemoryID string `json:"memory_id"`
+		Slug     string `json:"slug"`
+		Alias    string `json:"alias"`
+	}
+	if !vaultDecodeJSON(w, r, &req) {
+		return
+	}
+	target := strings.TrimSpace(req.MemoryID)
+	if target == "" {
+		target = strings.TrimSpace(req.Slug)
+	}
+	user, ip := vaultWebActor(r)
+	mem, err := vaultStore.AppendMemoryAlias(target, req.Alias, "web_user", user)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	vaultStore.RecordAccessLog("web_user", user, ip, "insights.bind_alias", "memory", mem.Slug, "allow", strings.TrimSpace(req.Alias), true)
+	writeJSON(w, http.StatusOK, "已将检索词绑定到记忆别名", mem)
+}
+
+func vaultIgnoreZeroHitHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var req struct {
+		Query string `json:"query"`
+		Note  string `json:"note"`
+	}
+	if !vaultDecodeJSON(w, r, &req) {
+		return
+	}
+	item, err := vaultStore.IgnoreZeroHitQuery(req.Query, req.Note)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "insights.ignore_zero_hit", "insights", item.QueryRaw, "allow", item.Note, false)
+	writeJSON(w, http.StatusOK, "已忽略该噪声搜索词", item)
+}
+
+func vaultUnignoreZeroHitHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("query"))
+	if q == "" {
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
+		q = strings.TrimSpace(req.Query)
+	}
+	if err := vaultStore.UnignoreZeroHitQuery(q); err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "insights.unignore_zero_hit", "insights", q, "allow", "", false)
+	writeJSON(w, http.StatusOK, "已恢复关注该搜索词", map[string]string{"query": q})
+}
+
+func vaultBatchMemoriesHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var req struct {
+		IDs    []string `json:"ids"`
+		Action string   `json:"action"` // verify / lock / unlock / archive / activate / add_tag
+		Tag    string   `json:"tag"`
+	}
+	if !vaultDecodeJSON(w, r, &req) {
+		return
+	}
+	user, ip := vaultWebActor(r)
+	res, err := vaultStore.BatchUpdateMemories(req.IDs, req.Action, req.Tag, "web_user", user)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	vaultStore.RecordAccessLog("web_user", user, ip, "memory.batch_"+res.Action, "memory", fmt.Sprintf("%d items", res.Updated), "allow", fmt.Sprintf("updated=%d skipped=%d", res.Updated, res.Skipped), true)
+	writeJSON(w, http.StatusOK, fmt.Sprintf("批量操作完成：成功 %d 条", res.Updated), res)
+}
+
+func vaultMergeMemoriesHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var req struct {
+		SourceID string `json:"source_id"`
+		TargetID string `json:"target_id"`
+	}
+	if !vaultDecodeJSON(w, r, &req) {
+		return
+	}
+	user, ip := vaultWebActor(r)
+	res, err := vaultStore.MergeMemories(req.SourceID, req.TargetID, "web_user", user)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	vaultStore.RecordAccessLog("web_user", user, ip, "memory.merge", "memory", res.Source.Slug+"->"+res.Target.Slug, "allow", "superseded", true)
+	writeJSON(w, http.StatusOK, fmt.Sprintf("已将 %s 合并至 %s 并建立自动重定向", res.Source.Slug, res.Target.Slug), res)
+}
+
+// ==================== 轻量本地向量检索配置 & 重建 ====================
+
+func vaultGetEmbeddingConfigHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	writeJSON(w, http.StatusOK, "ok", vaultStore.GetEmbeddingConfig())
+}
+
+func vaultSaveEmbeddingConfigHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var req VaultEmbeddingConfigInput
+	if !vaultDecodeJSON(w, r, &req) {
+		return
+	}
+	cfg, err := vaultStore.SaveEmbeddingConfig(req)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "embedding.config", "embedding", cfg.Model, "allow", fmt.Sprintf("enabled=%v", cfg.Enabled), true)
+	writeJSON(w, http.StatusOK, "已保存语义向量检索配置", cfg)
+}
+
+func vaultReindexEmbeddingHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+	res, err := vaultStore.ReindexAllMemoryEmbeddings(ctx)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "embedding.reindex", "embedding", res.Model, "allow", fmt.Sprintf("indexed=%d skipped=%d failed=%d", res.Indexed, res.Skipped, res.Failed), true)
+	writeJSON(w, http.StatusOK, fmt.Sprintf("向量索引同步完成：新增/更新 %d，跳过 %d，失败 %d", res.Indexed, res.Skipped, res.Failed), res)
+}
+
+// ==================== 实机端口漂移巡检 ====================
+
+func vaultDriftScanHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var req struct {
+		AutoFlag bool `json:"auto_flag"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
+	rep, err := vaultStore.ScanLocalPortDrift(req.AutoFlag)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "drift.scan", "server", fmt.Sprintf("drifts=%d", len(rep.Drifts)), "allow", fmt.Sprintf("auto_flag=%v flagged=%d", req.AutoFlag, rep.AutoFlaggedCount), req.AutoFlag && rep.AutoFlaggedCount > 0)
+	writeJSON(w, http.StatusOK, fmt.Sprintf("巡检完成：发现 %d 项端口漂移（自动吹哨 %d 条）", len(rep.Drifts), rep.AutoFlaggedCount), rep)
+}
+
+// ==================== 移动端 / 浏览器书签随手记快捷入口 ====================
+
+func vaultQuickCaptureInboxHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var req struct {
+		Project string `json:"project"`
+		Title   string `json:"title"`
+		URL     string `json:"url"`
+		Summary string `json:"summary"`
+	}
+	if !vaultDecodeJSON(w, r, &req) {
+		return
+	}
+	var parts []string
+	if t := strings.TrimSpace(req.Title); t != "" {
+		parts = append(parts, "标题："+t)
+	}
+	if u := strings.TrimSpace(req.URL); u != "" {
+		parts = append(parts, "来源："+u)
+	}
+	if s := strings.TrimSpace(req.Summary); s != "" {
+		parts = append(parts, s)
+	}
+	body := strings.Join(parts, "\n")
+	if strings.TrimSpace(body) == "" {
+		writeJSONError(w, http.StatusBadRequest, "请填写随手记内容或标题")
+		return
+	}
+	user, ip := vaultWebActor(r)
+	item, err := vaultStore.CreateCaptureInboxItem(VaultCaptureInboxItem{
+		SourceAgent: "quick-capture:" + user,
+		Project:     strings.TrimSpace(req.Project),
+		HookEvent:   "QuickCapture",
+		Summary:     body,
+	})
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	vaultStore.RecordAccessLog("web_user", user, ip, "inbox.quick_capture", "inbox", item.Project, "allow", item.ID, false)
+	writeJSON(w, http.StatusOK, "已收进待提炼收件箱", item)
+}
+
+func vaultQuickCapturePageHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write([]byte(vaultQuickCaptureHTML))
+}
+
+const vaultQuickCaptureHTML = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Home-Vault 随手记</title>
+<style>
+  :root { --bg:#f8fafc; --card:#ffffff; --fg:#0f172a; --muted:#64748b; --bd:#e2e8f0; --accent:#2563eb; --ok:#16a34a; --err:#dc2626; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0b1120; --card:#111827; --fg:#f1f5f9; --muted:#94a3b8; --bd:#1e293b; --accent:#3b82f6; --ok:#22c55e; --err:#f87171; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:16px; background:var(--bg); color:var(--fg); font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+  .wrap { max-width:560px; margin:0 auto; background:var(--card); border:1px solid var(--bd); border-radius:8px; padding:18px; }
+  .hd { display:flex; align-items:center; justify-content:space-between; margin-bottom:14px; }
+  .hd h1 { margin:0; font-size:16px; font-weight:600; }
+  .hd a { color:var(--accent); text-decoration:none; font-size:12px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+  input, textarea { width:100%; padding:9px 10px; border:1px solid var(--bd); border-radius:6px; background:transparent; color:var(--fg); font:inherit; }
+  textarea { min-height:140px; resize:vertical; }
+  .row { display:flex; gap:8px; margin-top:14px; align-items:center; }
+  button { padding:9px 16px; border:none; border-radius:6px; background:var(--accent); color:#fff; font:inherit; font-weight:500; cursor:pointer; }
+  button:disabled { opacity:.6; cursor:not-allowed; }
+  #msg { font-size:12px; margin-left:4px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hd">
+    <h1>Home-Vault 随手记 → 收件箱</h1>
+    <a href="/vault.html#inbox">打开知识库</a>
+  </div>
+  <form id="f">
+    <label for="project">关联项目 / 分类（可选）</label>
+    <input id="project" placeholder="如 server-status / vps / 灵感">
+    <label for="title">标题（可选）</label>
+    <input id="title" placeholder="一句话概括">
+    <label for="url">来源链接（可选）</label>
+    <input id="url" placeholder="https://...">
+    <label for="summary">内容 / 线索（必填）</label>
+    <textarea id="summary" placeholder="粘贴踩坑记录、VPS 续费信息、文章摘录或想法，晚上让 Agent 一键提炼进记忆库..." required></textarea>
+    <div class="row">
+      <button id="btn" type="submit">收入收件箱</button>
+      <span id="msg"></span>
+    </div>
+  </form>
+</div>
+<script>
+(function(){
+  var p = new URLSearchParams(location.search);
+  if (p.get('project')) document.getElementById('project').value = p.get('project');
+  if (p.get('title')) document.getElementById('title').value = p.get('title');
+  if (p.get('url')) document.getElementById('url').value = p.get('url');
+  if (p.get('text')) document.getElementById('summary').value = p.get('text');
+  function csrf(){ var m = document.cookie.match(/(?:^|; )csrf_token=([^;]*)/); return m ? decodeURIComponent(m[1]) : ''; }
+  document.getElementById('f').addEventListener('submit', function(e){
+    e.preventDefault();
+    var btn = document.getElementById('btn'), msg = document.getElementById('msg');
+    btn.disabled = true; msg.textContent = '提交中...'; msg.style.color = 'var(--muted)';
+    var hdr = { 'Content-Type': 'application/json' };
+    var tok = csrf(); if (tok) hdr['X-CSRF-Token'] = tok;
+    fetch('/api/vault/inbox/quick', {
+      method: 'POST', credentials: 'include', headers: hdr,
+      body: JSON.stringify({
+        project: document.getElementById('project').value,
+        title: document.getElementById('title').value,
+        url: document.getElementById('url').value,
+        summary: document.getElementById('summary').value
+      })
+    }).then(function(r){ return r.json().then(function(d){ return {ok:r.ok, d:d}; }); })
+      .then(function(res){
+        if (!res.ok || !res.d || res.d.code !== 200) throw new Error((res.d && res.d.message) || '提交失败');
+        msg.textContent = '已收入收件箱 ✓'; msg.style.color = 'var(--ok)';
+        document.getElementById('title').value = '';
+        document.getElementById('url').value = '';
+        document.getElementById('summary').value = '';
+      })
+      .catch(function(err){ msg.textContent = err.message || '提交失败'; msg.style.color = 'var(--err)'; })
+      .finally(function(){ btn.disabled = false; });
+  });
+})();
+</script>
+</body>
+</html>`

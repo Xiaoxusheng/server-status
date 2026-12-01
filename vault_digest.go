@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"html"
 	"log"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -37,6 +38,27 @@ var vaultPortNumberRe = regexp.MustCompile(`\d{2,5}`)
 func vaultIsLocalServerHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	return h == "" || h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+// vaultServerIsLocal 判断服务器档案是否对应当前宿主机（支持 localhost、本机域名/主机名或带 home/local/vault 角色标签）
+func vaultServerIsLocal(sv *VaultServer) bool {
+	if sv == nil {
+		return false
+	}
+	if vaultIsLocalServerHost(sv.Host) {
+		return true
+	}
+	h := strings.ToLower(strings.TrimSpace(sv.Host))
+	if domain := strings.ToLower(strings.TrimSpace(os.Getenv("SERVER_STATUS_DOMAIN"))); domain != "" && h == domain {
+		return true
+	}
+	if hn, err := os.Hostname(); err == nil && strings.TrimSpace(hn) != "" && strings.EqualFold(h, strings.TrimSpace(hn)) {
+		return true
+	}
+	if vaultHasTag(sv.RoleTags, "home") || vaultHasTag(sv.RoleTags, "local") || vaultHasTag(sv.RoleTags, "vault") {
+		return true
+	}
+	return false
 }
 
 func vaultParseServicePorts(spec string) []int {
@@ -173,6 +195,8 @@ func (s *VaultStore) RunMemoryAudit(staleDays int) (*VaultMemoryAuditReport, err
 		heatReady = now.Sub(ht) >= vaultHeatObserveDays*24*time.Hour
 	}
 
+	brokenLinksByID, linkedIDs, _ := s.GetMemoryAuditLinkStats()
+
 	for _, m := range memories {
 		if m.Locked {
 			report.LockedCount++
@@ -183,10 +207,13 @@ func (s *VaultStore) RunMemoryAudit(staleDays int) (*VaultMemoryAuditReport, err
 		if m.UpdatedByType == "agent_token" {
 			report.AgentUpdatedCount++
 		}
+		isInactive := m.Status == "archived" || m.Status == "superseded"
 
-		normTitle := strings.ToLower(strings.TrimSpace(m.Title))
-		if normTitle != "" {
-			titleGroups[normTitle] = append(titleGroups[normTitle], m)
+		if !isInactive {
+			normTitle := strings.ToLower(strings.TrimSpace(m.Title))
+			if normTitle != "" {
+				titleGroups[normTitle] = append(titleGroups[normTitle], m)
+			}
 		}
 
 		// 1. 异常控制字符 / 转义污染
@@ -238,7 +265,10 @@ func (s *VaultStore) RunMemoryAudit(staleDays int) (*VaultMemoryAuditReport, err
 			})
 		}
 
-		// 4. 空正文
+		// 4. 空正文（已归档/已替代条目跳过后续低优体检，避免噪音）
+		if isInactive {
+			continue
+		}
 		if strings.TrimSpace(m.Content) == "" {
 			addFinding(VaultMemoryAuditFinding{
 				Severity:   "medium",
@@ -342,6 +372,46 @@ func (s *VaultStore) RunMemoryAudit(staleDays int) (*VaultMemoryAuditReport, err
 				})
 			}
 		}
+
+		// 8b. [[slug]] 死链检测
+		if broken := brokenLinksByID[m.ID]; len(broken) > 0 {
+			sort.Strings(broken)
+			addFinding(VaultMemoryAuditFinding{
+				Severity:   "medium",
+				Check:      "broken_wikilinks",
+				MemoryID:   m.ID,
+				Slug:       m.Slug,
+				Title:      m.Title,
+				Message:    fmt.Sprintf("正文中存在 %d 处指向不存在记忆的 [[slug]] 死链：%s", len(broken), strings.Join(broken, ", ")),
+				Suggestion: "修正拼写错误的 [[slug]] 引用，或补建对应记忆条目",
+			})
+		}
+
+		// 8c. 高频或置顶记忆缺检索别名提醒（有助于提升中英文混合检索命中率）
+		if (m.Pinned || m.ReadCount >= 3) && len(m.Aliases) == 0 {
+			addFinding(VaultMemoryAuditFinding{
+				Severity:   "low",
+				Check:      "missing_aliases",
+				MemoryID:   m.ID,
+				Slug:       m.Slug,
+				Title:      m.Title,
+				Message:    fmt.Sprintf("核心/高频记忆（被读 %d 次）尚未配置中英文检索别名 aliases，可能降低不同问法下的召回率", m.ReadCount),
+				Suggestion: "补充 2~5 个常用中英文简称或别名（也可在洞察面板一键绑定 0 命中词）",
+			})
+		}
+
+		// 8d. 孤岛记忆提醒（仅当库中已启用 [[slug]] 互链图谱且条目超过 7 天仍无出链无入链时提示）
+		if len(linkedIDs) > 0 && !m.Pinned && !linkedIDs[m.ID] && vaultAgeDaysRFC3339(m.CreatedAt) >= 7 {
+			addFinding(VaultMemoryAuditFinding{
+				Severity:   "low",
+				Check:      "orphan_memory",
+				MemoryID:   m.ID,
+				Slug:       m.Slug,
+				Title:      m.Title,
+				Message:    "该记忆尚未与任何其他记忆建立 [[slug]] 双向链接，属于孤岛条目",
+				Suggestion: "可在相关项目总览或关联记忆中用 [[slug]] 建立互链，提升开工打包与一跳召回",
+			})
+		}
 	}
 
 	// 9. 重复标题检测
@@ -415,37 +485,17 @@ func (s *VaultStore) RunMemoryAudit(staleDays int) (*VaultMemoryAuditReport, err
 	}
 
 	// 12. 本地服务器配置漂移检测：对照 servers 档案登记的本机服务端口与宿主机实际监听端口
-	if servers, sverr := s.ListServers("", "", ""); sverr == nil && len(servers) > 0 && vaultAuditPortScanner != nil {
-		var localServers []VaultServer
-		for _, sv := range servers {
-			if vaultIsLocalServerHost(sv.Host) && len(sv.Services) > 0 {
-				localServers = append(localServers, sv)
-			}
-		}
-		if len(localServers) > 0 {
-			if listening, perr := vaultAuditPortScanner(); perr == nil && len(listening) > 0 {
-				activePorts := make(map[int]bool, len(listening))
-				for _, p := range listening {
-					activePorts[int(p.Port)] = true
-				}
-				for _, sv := range localServers {
-					for _, svc := range sv.Services {
-						for _, port := range vaultParseServicePorts(svc.Port) {
-							if !activePorts[port] {
-								addFinding(VaultMemoryAuditFinding{
-									Severity:   "medium",
-									Check:      "config_drift",
-									MemoryID:   sv.ID,
-									Slug:       sv.Alias,
-									Title:      sv.Name,
-									Message:    fmt.Sprintf("服务器档案 %s 登记的本机服务 %s（端口 %d）当前未在宿主机监听", sv.Alias, svc.Name, port),
-									Suggestion: "确认服务是否异常退出，或更新服务器资产档案中已迁移/下线的端口记录",
-								})
-							}
-						}
-					}
-				}
-			}
+	if driftRep, derr := s.ScanLocalPortDrift(false); derr == nil && driftRep != nil {
+		for _, item := range driftRep.Drifts {
+			addFinding(VaultMemoryAuditFinding{
+				Severity:   "medium",
+				Check:      "config_drift",
+				MemoryID:   item.ServerID,
+				Slug:       item.ServerAlias,
+				Title:      item.ServerName,
+				Message:    item.Message,
+				Suggestion: "确认服务是否异常退出，或更新服务器资产档案与关联记忆中已迁移/下线的端口记录",
+			})
 		}
 	}
 
@@ -461,6 +511,112 @@ func (s *VaultStore) RunMemoryAudit(staleDays int) (*VaultMemoryAuditReport, err
 	})
 
 	return report, nil
+}
+
+// ==================== 实机端口漂移扫描与自动吹哨 ====================
+
+// VaultDriftItem 单条服务器端口漂移记录
+type VaultDriftItem struct {
+	ServerID        string   `json:"server_id"`
+	ServerAlias     string   `json:"server_alias"`
+	ServerName      string   `json:"server_name"`
+	ServiceName     string   `json:"service_name"`
+	Port            int      `json:"port"`
+	Message         string   `json:"message"`
+	MatchedMemories []string `json:"matched_memories,omitempty"`
+	FlaggedMemories []string `json:"flagged_memories,omitempty"`
+}
+
+// VaultDriftScanReport 实机漂移扫描报告
+type VaultDriftScanReport struct {
+	ScannedAt        string           `json:"scanned_at"`
+	LocalServers     int              `json:"local_servers"`
+	ActivePortsCount int              `json:"active_ports_count"`
+	Drifts           []VaultDriftItem `json:"drifts"`
+	AutoFlaggedCount int              `json:"auto_flagged_count"`
+}
+
+// ScanLocalPortDrift 扫描登记的本机服务器服务端口与宿主机实际监听端口的漂移情况；
+// 当 autoFlag=true 时，自动给匹配到的活跃记忆挂一条去重的 [auto_drift] 存疑吹哨标记，实现知识库自我保鲜。
+func (s *VaultStore) ScanLocalPortDrift(autoFlag bool) (*VaultDriftScanReport, error) {
+	rep := &VaultDriftScanReport{
+		ScannedAt: vaultNowUTC(),
+		Drifts:    []VaultDriftItem{},
+	}
+	if s == nil || s.db == nil || vaultAuditPortScanner == nil {
+		return rep, nil
+	}
+	servers, err := s.ListServers("", "", "")
+	if err != nil || len(servers) == 0 {
+		return rep, err
+	}
+	var localServers []VaultServer
+	for i := range servers {
+		if vaultServerIsLocal(&servers[i]) && len(servers[i].Services) > 0 {
+			localServers = append(localServers, servers[i])
+		}
+	}
+	rep.LocalServers = len(localServers)
+	if len(localServers) == 0 {
+		return rep, nil
+	}
+	listening, err := vaultAuditPortScanner()
+	if err != nil || len(listening) == 0 {
+		return rep, nil
+	}
+	activePorts := make(map[int]bool, len(listening))
+	for _, p := range listening {
+		activePorts[int(p.Port)] = true
+	}
+	rep.ActivePortsCount = len(activePorts)
+
+	var activeMems []VaultMemory
+	if autoFlag {
+		activeMems, _ = s.ListMemoriesByOptions(VaultMemoryListOpts{Status: "active"})
+	}
+
+	for _, sv := range localServers {
+		for _, svc := range sv.Services {
+			for _, port := range vaultParseServicePorts(svc.Port) {
+				if activePorts[port] {
+					continue
+				}
+				msg := fmt.Sprintf("服务器档案 %s 登记的本机服务 %s（端口 %d）当前未在宿主机监听", sv.Alias, svc.Name, port)
+				item := VaultDriftItem{
+					ServerID:    sv.ID,
+					ServerAlias: sv.Alias,
+					ServerName:  sv.Name,
+					ServiceName: svc.Name,
+					Port:        port,
+					Message:     msg,
+				}
+				if autoFlag && len(activeMems) > 0 {
+					portStr := strconv.Itoa(port)
+					svcLower := strings.ToLower(strings.TrimSpace(svc.Name))
+					aliasLower := strings.ToLower(strings.TrimSpace(sv.Alias))
+					for _, m := range activeMems {
+						hay := strings.ToLower(m.Slug + " " + m.Title + " " + m.Summary + " " + m.Content)
+						// 必须同时包含端口号且包含服务名或服务器别名，避免泛端口号误伤无关记忆
+						if !strings.Contains(hay, portStr) {
+							continue
+						}
+						if (svcLower != "" && strings.Contains(hay, svcLower)) || (aliasLower != "" && strings.Contains(hay, aliasLower)) {
+							item.MatchedMemories = append(item.MatchedMemories, m.Slug)
+							flagReason := fmt.Sprintf("[auto_drift] 实机未检测到端口 %d（%s / %s）监听", port, sv.Alias, svc.Name)
+							evidence := fmt.Sprintf("drift-scanner 于 %s 扫描宿主机监听端口共 %d 个，未发现 %s:%d", rep.ScannedAt, rep.ActivePortsCount, sv.Alias, port)
+							fix := fmt.Sprintf("核实 %s 服务是否已停服或更换端口；如已变更请同步更新服务器档案与本记忆，或确认后关闭本存疑标记", svc.Name)
+							if _, created, ferr := s.CreateMemoryFlag(m.ID, flagReason, evidence, fix, "system", "drift-scanner"); ferr == nil && created {
+								item.FlaggedMemories = append(item.FlaggedMemories, m.Slug)
+								rep.AutoFlaggedCount++
+							}
+						}
+					}
+				}
+				rep.Drifts = append(rep.Drifts, item)
+			}
+		}
+	}
+	return rep, nil
 }
 
 // ==================== 行级 Diff 计算（纯 Go、有界防大文本 OOM）====================
@@ -1223,6 +1379,12 @@ func (d *vaultDigestScheduler) SendNow(st *VaultStore, hours int, force bool) (*
 func (d *vaultDigestScheduler) sendInternal(st *VaultStore, hours int, force, includeWeeklyAudit bool, today string, isScheduled bool) (*VaultDigestSendResult, error) {
 	d.sendMu.Lock()
 	defer d.sendMu.Unlock()
+	if isScheduled {
+		// 定时日报前自动执行一次实机端口漂移巡检，将新发现的漂移自动吹哨并纳入今日日报
+		if _, derr := st.ScanLocalPortDrift(true); derr != nil {
+			log.Printf("VAULT 定时实机漂移巡检失败: %v", derr)
+		}
+	}
 	digest, err := st.BuildAgentMemoryDigest(hours)
 	if err != nil {
 		return nil, err

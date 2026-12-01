@@ -7,6 +7,7 @@ package main
 // 密钥明文通过领域隔离的 AES-256-GCM（AAD 绑定记录 ID）加密落盘，列表与检索接口永不解密。
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -77,6 +78,7 @@ var (
 	vaultValidScope       = map[string]bool{"server:read": true, "memory:read": true, "memory:write": true, "secret:read": true, "ops:read": true}
 	vaultValidHandoffStat = map[string]bool{"in_progress": true, "blocked": true, "ready_for_review": true, "done": true, "archived": true}
 	vaultValidFlagStat    = map[string]bool{"open": true, "resolved": true, "dismissed": true}
+	vaultValidMemStatus   = map[string]bool{"active": true, "superseded": true, "archived": true}
 	vaultPrivateKeyRe     = regexp.MustCompile(`(?i)-----\s*BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY\s*-----`)
 	vaultDefaultEncrypt   = "server_status_user_data_encryption_key_2024"
 )
@@ -122,6 +124,8 @@ type VaultMemory struct {
 	Content        string            `json:"content"`
 	Pinned         bool              `json:"pinned"`
 	Locked         bool              `json:"locked"`
+	Status         string            `json:"status,omitempty"`        // active / superseded / archived
+	SupersededBy   string            `json:"superseded_by,omitempty"` // status=superseded 时指向替代目标 slug
 	UpdatedByType  string            `json:"updated_by_type,omitempty"`
 	UpdatedBy      string            `json:"updated_by,omitempty"`
 	ReadCount      int               `json:"read_count"`
@@ -323,6 +327,10 @@ type VaultSummary struct {
 	ExpiringSecretsCount      int    `json:"expiring_secrets_count"`
 	ActiveTokensCount         int    `json:"active_tokens_count"`
 	RecentDenyCount           int    `json:"recent_deny_count"`
+	SynonymsCount             int    `json:"synonyms_count"`
+	ArchivedMemoriesCount     int    `json:"archived_memories_count"`
+	EmbeddingEnabled          bool   `json:"embedding_enabled"`
+	EmbeddingIndexedCount     int    `json:"embedding_indexed_count"`
 	EncryptKeyConfigured      bool   `json:"encrypt_key_configured"`
 	AlertEmailConfigured      bool   `json:"alert_email_configured"`
 	DailyDigestEnabled        bool   `json:"daily_digest_enabled"`
@@ -331,22 +339,87 @@ type VaultSummary struct {
 
 // VaultSearchHit 跨类型检索命中结果（绝不包含密钥明文）
 type VaultSearchHit struct {
-	Type          string   `json:"type"` // server / memory / secret / handoff / prompt
-	ID            string   `json:"id"`
-	Key           string   `json:"key"` // alias / slug / name
-	Title         string   `json:"title"`
-	Category      string   `json:"category,omitempty"`
-	Env           string   `json:"env,omitempty"`
-	Region        string   `json:"region,omitempty"`
-	Summary       string   `json:"summary,omitempty"`
-	Snippet       string   `json:"snippet,omitempty"`    // FTS5 高亮片段（【】标记关键词）
-	Section       string   `json:"section,omitempty"`    // 命中所处的 Markdown 小节标题（便于 get_memory 按节读取）
-	MatchMode     string   `json:"match_mode,omitempty"` // 检索命中阶段（fts_and / fts_or / token_fallback）
-	MaskedPreview string   `json:"masked_preview,omitempty"`
-	AgentReadable *bool    `json:"agent_readable,omitempty"`
-	Tags          []string `json:"tags"`
-	UpdatedAt     string   `json:"updated_at"`
-	Score         int      `json:"-"`
+	Type           string   `json:"type"` // server / memory / secret / handoff / prompt
+	ID             string   `json:"id"`
+	Key            string   `json:"key"` // alias / slug / name
+	Title          string   `json:"title"`
+	Category       string   `json:"category,omitempty"`
+	Env            string   `json:"env,omitempty"`
+	Region         string   `json:"region,omitempty"`
+	Summary        string   `json:"summary,omitempty"`
+	Snippet        string   `json:"snippet,omitempty"`         // FTS5 高亮片段（【】标记关键词）
+	Section        string   `json:"section,omitempty"`         // 命中所处的 Markdown 小节标题（便于 get_memory 按节读取）
+	MatchMode      string   `json:"match_mode,omitempty"`      // 检索命中阶段（fts_and / fts_or / token_fallback / semantic_rrf）
+	RelatedSlugs   []string `json:"related_slugs,omitempty"`   // 一跳 [[slug]] 关联记忆提示
+	RedirectedFrom string   `json:"redirected_from,omitempty"` // 命中 superseded 条目并自动重定向时记录原 slug
+	MaskedPreview  string   `json:"masked_preview,omitempty"`
+	AgentReadable  *bool    `json:"agent_readable,omitempty"`
+	Tags           []string `json:"tags"`
+	UpdatedAt      string   `json:"updated_at"`
+	Score          int      `json:"-"`
+}
+
+// VaultSynonymGroup 全局同义词组（组内词在检索阶段自动双向扩展）
+type VaultSynonymGroup struct {
+	ID        string   `json:"id"`
+	GroupName string   `json:"group_name"`
+	Terms     []string `json:"terms"`
+	Enabled   bool     `json:"enabled"`
+	CreatedAt string   `json:"created_at"`
+	UpdatedAt string   `json:"updated_at"`
+}
+
+// VaultIgnoredZeroHit 被忽略的 0 命中噪声搜索词
+type VaultIgnoredZeroHit struct {
+	QueryLower string `json:"query_lower"`
+	QueryRaw   string `json:"query_raw"`
+	Note       string `json:"note,omitempty"`
+	CreatedAt  string `json:"created_at"`
+}
+
+// VaultSearchSuggestions 0 命中检索智能纠错建议
+type VaultSearchSuggestions struct {
+	SuggestedTags     []string `json:"suggested_tags,omitempty"`
+	SuggestedSlugs    []string `json:"suggested_slugs,omitempty"`
+	SuggestedProjects []string `json:"suggested_projects,omitempty"`
+	Hint              string   `json:"hint,omitempty"`
+}
+
+// VaultSimilarMemory 写入查重命中的疑似重复记忆
+type VaultSimilarMemory struct {
+	ID       string `json:"id"`
+	Slug     string `json:"slug"`
+	Title    string `json:"title"`
+	Category string `json:"category"`
+	Score    int    `json:"score"`
+	Reason   string `json:"reason"`
+}
+
+// VaultMemoryListOpts 记忆列表多维过滤选项
+type VaultMemoryListOpts struct {
+	Category      string
+	Tag           string
+	Query         string
+	FlaggedOnly   bool
+	LockedOnly    bool
+	NeedsReview   bool
+	UpdatedByType string
+	Status        string // active / superseded / archived / all（空默认 all 以兼容旧列表调用）
+	Limit         int
+}
+
+// VaultMemoryBatchResult 批量治理操作结果
+type VaultMemoryBatchResult struct {
+	Action  string   `json:"action"`
+	Updated int      `json:"updated"`
+	Skipped int      `json:"skipped"`
+	Slugs   []string `json:"slugs"`
+}
+
+// VaultMemoryMergeResult 记忆合并结果
+type VaultMemoryMergeResult struct {
+	Source *VaultMemory `json:"source"`
+	Target *VaultMemory `json:"target"`
 }
 
 // VaultMemoryLink 共享记忆 [[slug]] 双向关联项（一跳图谱展开，低 token 消耗）
@@ -380,10 +453,21 @@ type VaultCaptureInboxItem struct {
 
 // VaultStore Agent 记忆与密钥库存储
 type VaultStore struct {
-	mu          sync.Mutex
-	db          *sql.DB
-	path        string
-	auditWrites int
+	mu            sync.Mutex
+	db            *sql.DB
+	path          string
+	auditWrites   int
+	synonymMu     sync.RWMutex
+	synonymCache  []VaultSynonymGroup
+	synonymLoaded bool
+	embedMu       sync.RWMutex
+	embedCache    map[string][]float32
+	embedModel    string
+	embedLoaded   bool
+	embedCtx      context.Context
+	embedCancel   context.CancelFunc
+	embedCh       chan string
+	embedWG       sync.WaitGroup
 }
 
 var vaultStore *VaultStore
@@ -426,19 +510,32 @@ func NewVaultStore(path string) (*VaultStore, error) {
 		return nil, fmt.Errorf("配置 SQLite PRAGMA 失败: %w", err)
 	}
 
-	s := &VaultStore{db: db, path: path}
+	embedCtx, embedCancel := context.WithCancel(context.Background())
+	s := &VaultStore{
+		db:          db,
+		path:        path,
+		embedCtx:    embedCtx,
+		embedCancel: embedCancel,
+		embedCh:     make(chan string, 128),
+	}
 	if err := s.migrate(); err != nil {
+		embedCancel()
 		db.Close()
 		return nil, fmt.Errorf("数据库迁移失败: %w", err)
 	}
+	s.startEmbeddingWorker()
 	// Linux 下收紧数据库文件权限为 0600，防止同机非 root 用户读取
 	_ = os.Chmod(path, 0600)
 	return s, nil
 }
 
-// Close 释放数据库连接
+// Close 释放数据库连接（先优雅停止后台向量同步协程，避免 Close 后访问已关连接）
 func (s *VaultStore) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
+		return nil
+	}
+	s.stopEmbeddingWorker()
+	if s.db == nil {
 		return nil
 	}
 	return s.db.Close()
@@ -668,6 +765,8 @@ func (s *VaultStore) migrate() error {
 		{"aliases_json", `ALTER TABLE vault_memories ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'`},
 		{"verified_at", `ALTER TABLE vault_memories ADD COLUMN verified_at TEXT NOT NULL DEFAULT ''`},
 		{"ttl_days", `ALTER TABLE vault_memories ADD COLUMN ttl_days INTEGER NOT NULL DEFAULT 0`},
+		{"status", `ALTER TABLE vault_memories ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`},
+		{"superseded_by", `ALTER TABLE vault_memories ADD COLUMN superseded_by TEXT NOT NULL DEFAULT ''`},
 	} {
 		if err := s.ensureColumn("vault_memories", col.name, col.ddl); err != nil {
 			return err
@@ -719,12 +818,40 @@ func (s *VaultStore) migrate() error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_vault_capture_inbox_status ON vault_capture_inbox(status, created_at DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_vault_capture_inbox_project ON vault_capture_inbox(project, created_at DESC);`,
+		// 全局同义词词典表（支持检索自动双向扩展）
+		`CREATE TABLE IF NOT EXISTS vault_synonyms (
+			id TEXT PRIMARY KEY,
+			group_name TEXT NOT NULL DEFAULT '',
+			terms_json TEXT NOT NULL DEFAULT '[]',
+			enabled INTEGER NOT NULL DEFAULT 1,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		// 洞察 0 命中盲区忽略噪声词表
+		`CREATE TABLE IF NOT EXISTS vault_ignored_zero_hits (
+			query_lower TEXT PRIMARY KEY,
+			query_raw TEXT NOT NULL DEFAULT '',
+			note TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		// SQLite 轻量本地向量表（float32 小端序 BLOB，纯 Go 内存余弦检索 + RRF 融合）
+		`CREATE TABLE IF NOT EXISTS vault_memory_embeddings (
+			memory_id TEXT PRIMARY KEY,
+			model TEXT NOT NULL DEFAULT '',
+			dim INTEGER NOT NULL DEFAULT 0,
+			content_hash TEXT NOT NULL DEFAULT '',
+			vec_blob BLOB NOT NULL,
+			updated_at TEXT NOT NULL,
+			FOREIGN KEY(memory_id) REFERENCES vault_memories(id) ON DELETE CASCADE
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_memories_status ON vault_memories(status, updated_at DESC);`,
 	} {
 		if _, err := s.db.Exec(ddl); err != nil {
 			return err
 		}
 	}
 	s.backfillMemoryLinksIfEmpty()
+	s.seedDefaultSynonyms()
 	// 历史数据清理：把浏览器 new Date().toISOString() 写入的带毫秒 verified_at 规范为无毫秒 RFC3339，修复 SQL 字符串比较误判待复核
 	_, _ = s.db.Exec(`
 		UPDATE vault_memories
@@ -760,16 +887,6 @@ func (s *VaultStore) seedBuiltinPrompts() {
 	if s == nil || s.db == nil {
 		return
 	}
-	var exists int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM vault_prompts WHERE name = ?`, "memory-quality-audit").Scan(&exists); err != nil || exists > 0 {
-		return
-	}
-	now := vaultNowUTC()
-	argsJSON := vaultMarshalJSON([]VaultPromptArg{
-		{Name: "scope", Description: "本次重点巡检范围（如 all / server-status / 某分类，留空默认全库）", Required: false},
-		{Name: "stale_days", Description: "判定长期未核验记忆的天数阈值（默认 60）", Required: false},
-	}, "[]")
-	tagsJSON := vaultMarshalJSON([]string{"memory", "audit", "quality", "home-vault"}, "[]")
 	tmpl := `你现在担任 home-vault 共享记忆库的质检审计师。请按以下流程对共享记忆库执行一次严谨的交叉对账与质检，重点巡检范围：` + "`" + `{{scope}}` + "`" + `（留空则全库巡检），超期未核验阈值：` + "`" + `{{stale_days}}` + "`" + ` 天（留空默认 60 天）。
 
 ## 核心铁律（不可违背）
@@ -793,17 +910,84 @@ func (s *VaultStore) seedBuiltinPrompts() {
 4. **核心条目锁定保护建议**（建议设为 ` + "`" + `locked=true` + "`" + ` 防止被 Agent 误覆写的核心规范与拓扑条目）
 
 最后询问用户确认哪些提案需要立即落地，等待确认后再执行具体修订。`
+	s.seedOneBuiltinPrompt(
+		"memory-quality-audit",
+		"共享记忆库全量质检与实机交叉对账",
+		"ops",
+		"定期交叉核验 home-vault 共享记忆与仓库源码/线上实机状态，输出结构化修订提案（只提建议，不盲目覆写锁定核心条目）",
+		[]string{"memory", "audit", "quality", "home-vault"},
+		[]VaultPromptArg{
+			{Name: "scope", Description: "本次重点巡检范围（如 all / server-status / 某分类，留空默认全库）", Required: false},
+			{Name: "stale_days", Description: "判定长期未核验记忆的天数阈值（默认 60）", Required: false},
+		},
+		tmpl,
+	)
+	s.seedOneBuiltinPrompt(
+		"inbox-daily-distill",
+		"待提炼收件箱批量蒸馏与去重入库",
+		"ops",
+		"批量审阅 Hook 自动捕获的待提炼收件箱（Inbox），过滤空噪声、合并去重到已有项目记忆或新建精炼条目，并回写处理结果",
+		[]string{"inbox", "distill", "memory", "home-vault"},
+		[]VaultPromptArg{
+			{Name: "project", Description: "限定项目名（留空处理全部 pending 条目）", Required: false},
+			{Name: "limit", Description: "单次处理上限（默认 20）", Required: false},
+		},
+		`你现在负责整理 home-vault 的待提炼会话收件箱（Capture Inbox）。限定项目：`+"`"+`{{project}}`+"`"+`（留空处理全部），单次上限：`+"`"+`{{limit}}`+"`"+`。
+
+## 执行步骤
+1. 调用 `+"`"+`list_inbox(status="pending", project="{{project}}")`+"`"+` 拉取待处理线索。
+2. 逐条判别价值：
+   - **纯噪声**（如无实质进展的 `+"`"+`session ended`+"`"+`、一次性闲聊、未验证猜测）：调用 `+"`"+`resolve_inbox(id, status="dismissed", note="原因")`+"`"+` 直接忽略。
+   - **已有记忆的增量补充**：先用 `+"`"+`vault_search`+"`"+` 确认目标记忆 slug，调用 `+"`"+`upsert_memory(slug, content, append=true, reason="distill from inbox")`+"`"+` 合并精炼结论，再 `+"`"+`resolve_inbox(id, status="promoted", memory_slug=slug)`+"`"+`。
+   - **全新独立知识/踩坑**：按清晰规范 slug 新建记忆并补充中英文 `+"`"+`aliases`+"`"+` 与一句话 `+"`"+`summary`+"`"+`，随后标记 `+"`"+`promoted`+"`"+`。
+3. 严禁写入密码、Token、私钥；涉及已锁定条目改用 `+"`"+`flag_memory`+"`"+`。
+4. 最后用表格汇总：已转正条数（含目标 slug）、已忽略噪声条数、需人工确认项。`,
+	)
+	s.seedOneBuiltinPrompt(
+		"memory-compact-split",
+		"超长膨胀记忆按主题拆篇瘦身与图谱重构",
+		"ops",
+		"将超过 12KB 或多次 Append 堆叠的膨胀记忆蒸馏为「精炼总览 + 按主题原子子记忆 + [[slug]] 互链」，消除新旧结论冲突并降低 Token 消耗",
+		[]string{"memory", "compact", "split", "wikilink", "home-vault"},
+		[]VaultPromptArg{
+			{Name: "slug", Description: "需要瘦身或拆篇的目标记忆 slug", Required: true},
+		},
+		`请对 home-vault 中的超长记忆 `+"`"+`{{slug}}`+"`"+` 执行「蒸馏瘦身与主题拆篇」。
+
+## 铁律
+- 严禁丢失任何当前仍在生效的端口、路径、配置、排障结论或避坑要点。
+- 严禁把已被推翻的旧结论混入最新正文（过时过程可归入摘要历史或交由系统版本快照保留）。
+- 如目标记忆已锁定（`+"`"+`locked=true`+"`"+`），只输出拆篇提案，不要尝试直接覆写。
+
+## 执行步骤
+1. 调用 `+"`"+`get_memory(slug="{{slug}}", full=true)`+"`"+` 读取全文与已有出链/入链。
+2. 识别可独立检索的主题块，先向用户展示《拆篇瘦身方案》：
+   - 主索引条保留：当前最新状态总览 + 核心速查表 + 用 `+"`"+`[[子记忆slug]]`+"`"+` 链接各专题子条；
+   - 专题子条清单：每条拟定的 `+"`"+`slug`+"`"+`、`+"`"+`title`+"`"+`、中英文 `+"`"+`aliases`+"`"+`、`+"`"+`summary`+"`"+` 及预计字数（单条控制在 4KB 内）。
+3. 经用户确认后执行写入，并为合并废弃的旧重复条目设置 `+"`"+`status="superseded"`+"`"+` 与 `+"`"+`superseded_by`+"`"+`。`,
+	)
+}
+
+func (s *VaultStore) seedOneBuiltinPrompt(name, title, category, description string, tags []string, args []VaultPromptArg, tmpl string) {
+	if s == nil || s.db == nil {
+		return
+	}
+	var exists int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM vault_prompts WHERE name = ?`, name).Scan(&exists); err != nil || exists > 0 {
+		return
+	}
+	now := vaultNowUTC()
 	_, _ = s.db.Exec(`
 		INSERT OR IGNORE INTO vault_prompts (
 			id, name, title, category, description, tags_json, arguments_json, template, enabled, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
 		vaultRandomID("prm"),
-		"memory-quality-audit",
-		"共享记忆库全量质检与实机交叉对账",
-		"ops",
-		"定期交叉核验 home-vault 共享记忆与仓库源码/线上实机状态，输出结构化修订提案（只提建议，不盲目覆写锁定核心条目）",
-		tagsJSON,
-		argsJSON,
+		name,
+		title,
+		category,
+		description,
+		vaultMarshalJSON(tags, "[]"),
+		vaultMarshalJSON(args, "[]"),
 		tmpl,
 		now,
 		now,
@@ -1342,6 +1526,29 @@ func normalizeVaultMemory(in *VaultMemory) error {
 	}
 	in.Tags = vaultNormalizeTags(in.Tags)
 	in.Aliases = vaultNormalizeTags(in.Aliases)
+	in.Status = strings.ToLower(strings.TrimSpace(in.Status))
+	if in.Status == "" {
+		in.Status = "active"
+	}
+	if !vaultValidMemStatus[in.Status] {
+		return fmt.Errorf("%w: 不支持的记忆状态（可选 active/superseded/archived）", vaultErrInvalidArg)
+	}
+	in.SupersededBy = strings.TrimSpace(in.SupersededBy)
+	if in.SupersededBy != "" {
+		if target, verr := vaultValidateIdentifier(in.SupersededBy, "替代目标 superseded_by"); verr != nil {
+			return verr
+		} else if strings.EqualFold(target, in.Slug) {
+			return fmt.Errorf("%w: superseded_by 不能指向自身", vaultErrInvalidArg)
+		} else {
+			in.SupersededBy = target
+		}
+		if in.Status == "active" {
+			in.Status = "superseded"
+		}
+	}
+	if in.Status != "superseded" {
+		in.SupersededBy = ""
+	}
 	if in.TTLDays < 0 {
 		in.TTLDays = 0
 	} else if in.TTLDays > 3650 {
@@ -1380,7 +1587,7 @@ func scanVaultMemory(scan func(dest ...interface{}) error) (*VaultMemory, error)
 	var pinned, locked int
 	if err := scan(
 		&m.ID, &m.Slug, &m.Title, &m.Category, &tagsJSON, &aliasesJSON,
-		&m.Summary, &m.Content, &pinned, &locked,
+		&m.Summary, &m.Content, &pinned, &locked, &m.Status, &m.SupersededBy,
 		&m.UpdatedByType, &m.UpdatedBy,
 		&m.ReadCount, &m.LastReadAt, &m.VerifiedAt, &m.TTLDays,
 		&m.OpenFlagsCount, &m.CreatedAt, &m.UpdatedAt,
@@ -1391,6 +1598,9 @@ func scanVaultMemory(scan func(dest ...interface{}) error) (*VaultMemory, error)
 	m.Aliases = vaultUnmarshalStringSlice(aliasesJSON)
 	m.Pinned = pinned != 0
 	m.Locked = locked != 0
+	if strings.TrimSpace(m.Status) == "" {
+		m.Status = "active"
+	}
 	vaultApplyReviewState(&m)
 	return &m, nil
 }
@@ -1432,7 +1642,8 @@ func vaultApplyReviewState(m *VaultMemory) {
 
 const vaultMemorySelectCols = `
 	m.id, m.slug, m.title, m.category, m.tags_json, m.aliases_json, m.summary, m.content,
-	m.pinned, m.locked, m.updated_by_type, m.updated_by,
+	m.pinned, m.locked, COALESCE(NULLIF(m.status, ''), 'active'), COALESCE(m.superseded_by, ''),
+	m.updated_by_type, m.updated_by,
 	m.read_count, m.last_read_at, m.verified_at, m.ttl_days,
 	(SELECT COUNT(*) FROM vault_memory_flags f WHERE f.memory_id = m.id AND f.status = 'open') AS open_flags_count,
 	m.created_at, m.updated_at`
@@ -1444,6 +1655,20 @@ func (s *VaultStore) ListMemories(category, tag, query string, limit int) ([]Vau
 
 // ListMemoriesFiltered 列出记忆条目（支持按存疑状态、锁定状态与最后修改来源类型过滤）
 func (s *VaultStore) ListMemoriesFiltered(category, tag, query string, flaggedOnly, lockedOnly bool, updatedByType string, limit int) ([]VaultMemory, error) {
+	return s.ListMemoriesByOptions(VaultMemoryListOpts{
+		Category:      category,
+		Tag:           tag,
+		Query:         query,
+		FlaggedOnly:   flaggedOnly,
+		LockedOnly:    lockedOnly,
+		UpdatedByType: updatedByType,
+		Status:        "all",
+		Limit:         limit,
+	})
+}
+
+// ListMemoriesByOptions 按多维条件列出记忆条目（支持 status/needs_review/category/tag/query 过滤）
+func (s *VaultStore) ListMemoriesByOptions(opts VaultMemoryListOpts) ([]VaultMemory, error) {
 	rows, err := s.db.Query(`
 		SELECT ` + vaultMemorySelectCols + `
 		FROM vault_memories m
@@ -1453,10 +1678,14 @@ func (s *VaultStore) ListMemoriesFiltered(category, tag, query string, flaggedOn
 	}
 	defer rows.Close()
 
-	category = strings.ToLower(strings.TrimSpace(category))
-	tag = strings.ToLower(strings.TrimSpace(tag))
-	q := strings.ToLower(strings.TrimSpace(query))
-	updatedByType = strings.ToLower(strings.TrimSpace(updatedByType))
+	category := strings.ToLower(strings.TrimSpace(opts.Category))
+	tag := strings.ToLower(strings.TrimSpace(opts.Tag))
+	q := strings.ToLower(strings.TrimSpace(opts.Query))
+	updatedByType := strings.ToLower(strings.TrimSpace(opts.UpdatedByType))
+	status := strings.ToLower(strings.TrimSpace(opts.Status))
+	if status == "" {
+		status = "all"
+	}
 
 	out := make([]VaultMemory, 0, 32)
 	for rows.Next() {
@@ -1464,10 +1693,16 @@ func (s *VaultStore) ListMemoriesFiltered(category, tag, query string, flaggedOn
 		if err != nil {
 			return nil, err
 		}
-		if flaggedOnly && m.OpenFlagsCount == 0 {
+		if opts.FlaggedOnly && m.OpenFlagsCount == 0 {
 			continue
 		}
-		if lockedOnly && !m.Locked {
+		if opts.LockedOnly && !m.Locked {
+			continue
+		}
+		if opts.NeedsReview && !m.NeedsReview {
+			continue
+		}
+		if status != "all" && m.Status != status {
 			continue
 		}
 		if updatedByType != "" && strings.ToLower(m.UpdatedByType) != updatedByType {
@@ -1483,7 +1718,7 @@ func (s *VaultStore) ListMemoriesFiltered(category, tag, query string, flaggedOn
 			continue
 		}
 		out = append(out, *m)
-		if limit > 0 && len(out) >= limit {
+		if opts.Limit > 0 && len(out) >= opts.Limit {
 			break
 		}
 	}
@@ -1580,10 +1815,12 @@ func (s *VaultStore) CreateMemoryWithActor(in VaultMemory, actorType, actorName 
 	_, err := s.db.Exec(`
 		INSERT INTO vault_memories (
 			id, slug, title, category, tags_json, aliases_json, summary, content, pinned, locked,
+			status, superseded_by,
 			updated_by_type, updated_by, verified_at, ttl_days, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		in.ID, in.Slug, in.Title, in.Category, vaultMarshalJSON(in.Tags, "[]"), vaultMarshalJSON(in.Aliases, "[]"),
 		in.Summary, in.Content, pinned, locked,
+		in.Status, in.SupersededBy,
 		in.UpdatedByType, in.UpdatedBy, in.VerifiedAt, in.TTLDays, in.CreatedAt, in.UpdatedAt,
 	)
 	if err != nil {
@@ -1596,6 +1833,7 @@ func (s *VaultStore) CreateMemoryWithActor(in VaultMemory, actorType, actorName 
 	// 返回前补派生标记：创建路径不经 scanVaultMemory，不补会漏掉 AI 写入待复核标记
 	vaultApplyReviewState(&in)
 	vaultEventsHub.publishChange("memory", "create", in.ID, in.Slug, actorType, actorName)
+	s.ScheduleMemoryEmbeddingSync(in.ID)
 	return &in, nil
 }
 
@@ -1700,10 +1938,12 @@ func (s *VaultStore) updateMemoryWithExistingLocked(existing *VaultMemory, in Va
 	res, err := tx.Exec(`
 		UPDATE vault_memories
 		SET slug = ?, title = ?, category = ?, tags_json = ?, aliases_json = ?, summary = ?, content = ?,
-		    pinned = ?, locked = ?, updated_by_type = ?, updated_by = ?, verified_at = ?, ttl_days = ?, updated_at = ?
+		    pinned = ?, locked = ?, status = ?, superseded_by = ?,
+		    updated_by_type = ?, updated_by = ?, verified_at = ?, ttl_days = ?, updated_at = ?
 		WHERE id = ?`,
 		in.Slug, in.Title, in.Category, vaultMarshalJSON(in.Tags, "[]"), vaultMarshalJSON(in.Aliases, "[]"),
-		in.Summary, in.Content, pinned, locked, nextActorType, nextActorName, nextVerifiedAt, in.TTLDays, nextUpdatedAt, existing.ID,
+		in.Summary, in.Content, pinned, locked, in.Status, in.SupersededBy,
+		nextActorType, nextActorName, nextVerifiedAt, in.TTLDays, nextUpdatedAt, existing.ID,
 	)
 	if err != nil {
 		if vaultIsUniqueErr(err) {
@@ -1727,6 +1967,9 @@ func (s *VaultStore) updateMemoryWithExistingLocked(existing *VaultMemory, in Va
 	updated, gerr := s.GetMemoryBySlugOrID(existing.ID)
 	if gerr == nil && updated != nil {
 		vaultEventsHub.publishChange("memory", "update", updated.ID, updated.Slug, nextActorType, nextActorName)
+		if changed || existing.Status != in.Status {
+			s.ScheduleMemoryEmbeddingSync(updated.ID)
+		}
 	}
 	return updated, gerr
 }
@@ -1915,6 +2158,15 @@ func (s *VaultStore) UpsertMemoryByAgent(in VaultMemory, appendMode bool, actorN
 	}
 	if strings.TrimSpace(in.VerifiedAt) != "" {
 		merged.VerifiedAt = in.VerifiedAt
+	}
+	if st := strings.ToLower(strings.TrimSpace(in.Status)); st != "" {
+		merged.Status = st
+	}
+	if sb := strings.TrimSpace(in.SupersededBy); sb != "" {
+		merged.SupersededBy = sb
+		if merged.Status == "" || merged.Status == "active" {
+			merged.Status = "superseded"
+		}
 	}
 	op := "update"
 	if appendMode {
@@ -2866,6 +3118,8 @@ func (s *VaultStore) DeleteMemory(id string) (*VaultMemory, error) {
 		return nil, vaultErrNotFound
 	}
 	_, _ = s.db.Exec(`DELETE FROM vault_memory_links WHERE from_id = ?`, existing.ID)
+	_, _ = s.db.Exec(`DELETE FROM vault_memory_embeddings WHERE memory_id = ?`, existing.ID)
+	s.removeEmbeddingCache(existing.ID)
 	vaultEventsHub.publishChange("memory", "delete", existing.ID, existing.Slug, "", "")
 	return existing, nil
 }
@@ -3689,8 +3943,13 @@ func (t *VaultToken) CheckSecretAccess(sec *VaultSecret) (bool, string) {
 
 // ==================== 跨类型安全搜索 ====================
 
-// Search 为 MCP 提供的跨资产/记忆/密钥联合搜索（密钥仅返回元数据与脱敏预览，且严格按 Token 权限过滤）
+// Search 为 MCP 提供的跨资产/记忆/密钥联合搜索（默认不含已归档记忆；密钥仅返回元数据与脱敏预览，且严格按 Token 权限过滤）
 func (s *VaultStore) Search(tok *VaultToken, query, targetType, tag string, limit int) ([]VaultSearchHit, error) {
+	return s.SearchWithOptions(tok, query, targetType, tag, limit, false)
+}
+
+// SearchWithOptions 跨资产/记忆/接力棒/Prompt/密钥五类统一混合检索（支持多词拆词、中文 2-gram、同义词扩展、状态过滤与可选向量 RRF）。
+func (s *VaultStore) SearchWithOptions(tok *VaultToken, query, targetType, tag string, limit int, includeArchived bool) ([]VaultSearchHit, error) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -3707,46 +3966,11 @@ func (s *VaultStore) Search(tok *VaultToken, query, targetType, tag string, limi
 	hits := make([]VaultSearchHit, 0, limit*2)
 
 	if (targetType == "all" || targetType == "server") && tok.HasScope("server:read") {
-		servers, err := s.ListServers("", tag, q)
-		if err != nil {
-			return nil, err
-		}
-		for _, sv := range servers {
-			score := 10
-			if q != "" && strings.ToLower(sv.Alias) == q {
-				score += 100
-			} else if q != "" && strings.Contains(strings.ToLower(sv.Alias), q) {
-				score += 50
-			} else if q != "" && strings.Contains(strings.ToLower(sv.Name), q) {
-				score += 30
-			}
-			summary := fmt.Sprintf("%s@%s:%d", sv.SSHUser, sv.Host, sv.Port)
-			if sv.ProxyJump != "" {
-				summary += " (via " + sv.ProxyJump + ")"
-			}
-			if len(sv.Services) > 0 {
-				names := make([]string, 0, len(sv.Services))
-				for _, item := range sv.Services {
-					names = append(names, item.Name)
-				}
-				summary += " | services: " + strings.Join(names, ", ")
-			}
-			hits = append(hits, VaultSearchHit{
-				Type:      "server",
-				ID:        sv.ID,
-				Key:       sv.Alias,
-				Title:     sv.Name,
-				Region:    sv.Region,
-				Summary:   summary,
-				Tags:      sv.RoleTags,
-				UpdatedAt: sv.UpdatedAt,
-				Score:     score,
-			})
-		}
+		hits = append(hits, s.searchServersHybrid(q, tag, limit)...)
 	}
 
 	if (targetType == "all" || targetType == "memory") && tok.HasScope("memory:read") {
-		hits = append(hits, s.searchMemoriesHybrid(q, tag, limit)...)
+		hits = append(hits, s.searchMemoriesHybridWithOptions(q, tag, limit, includeArchived)...)
 	}
 
 	if (targetType == "all" || targetType == "handoff") && tok.HasScope("memory:read") {
@@ -3758,40 +3982,7 @@ func (s *VaultStore) Search(tok *VaultToken, query, targetType, tag string, limi
 	}
 
 	if (targetType == "all" || targetType == "secret") && tok.HasScope("secret:read") {
-		secrets, err := s.ListSecrets("", "", tag, q, false)
-		if err != nil {
-			return nil, err
-		}
-		for i := range secrets {
-			sec := &secrets[i]
-			allowed, _ := tok.CheckSecretAccess(sec)
-			if !allowed {
-				continue
-			}
-			score := 10
-			if q != "" && strings.ToLower(sec.Name) == q {
-				score += 100
-			} else if q != "" && strings.Contains(strings.ToLower(sec.Name), q) {
-				score += 50
-			} else if q != "" && strings.Contains(strings.ToLower(sec.Title), q) {
-				score += 35
-			}
-			ar := sec.AgentReadable
-			hits = append(hits, VaultSearchHit{
-				Type:          "secret",
-				ID:            sec.ID,
-				Key:           sec.Name,
-				Title:         sec.Title,
-				Category:      sec.SecretType,
-				Env:           sec.Env,
-				Summary:       sec.Description,
-				MaskedPreview: sec.MaskedPreview,
-				AgentReadable: &ar,
-				Tags:          sec.Tags,
-				UpdatedAt:     sec.UpdatedAt,
-				Score:         score,
-			})
-		}
+		hits = append(hits, s.searchSecretsHybrid(tok, q, tag, limit)...)
 	}
 
 	sort.Slice(hits, func(i, j int) bool {
@@ -3806,7 +3997,7 @@ func (s *VaultStore) Search(tok *VaultToken, query, targetType, tag string, limi
 	return hits, nil
 }
 
-// SearchAllForWeb 为 Web 管理端 Ctrl+K 全局搜索提供跨服务器/记忆/脱敏密钥的联合检索（绝不返回密钥明文）
+// SearchAllForWeb 为 Web 管理端 Ctrl+K 全局搜索提供跨服务器/记忆/接力棒/Prompt/脱敏密钥的联合混合检索（绝不返回密钥明文）
 func (s *VaultStore) SearchAllForWeb(query string, limit int) ([]VaultSearchHit, error) {
 	if limit <= 0 {
 		limit = 20
@@ -3817,73 +4008,11 @@ func (s *VaultStore) SearchAllForWeb(query string, limit int) ([]VaultSearchHit,
 	q := strings.ToLower(strings.TrimSpace(query))
 	hits := make([]VaultSearchHit, 0, limit*2)
 
-	servers, err := s.ListServers("", "", q)
-	if err != nil {
-		return nil, err
-	}
-	for _, sv := range servers {
-		score := 10
-		if q != "" && strings.ToLower(sv.Alias) == q {
-			score += 100
-		} else if q != "" && strings.Contains(strings.ToLower(sv.Alias), q) {
-			score += 50
-		} else if q != "" && strings.Contains(strings.ToLower(sv.Name), q) {
-			score += 30
-		}
-		summary := fmt.Sprintf("%s@%s:%d", sv.SSHUser, sv.Host, sv.Port)
-		if sv.ProxyJump != "" {
-			summary += " (via " + sv.ProxyJump + ")"
-		}
-		hits = append(hits, VaultSearchHit{
-			Type:      "server",
-			ID:        sv.ID,
-			Key:       sv.Alias,
-			Title:     sv.Name,
-			Region:    sv.Region,
-			Summary:   summary,
-			Tags:      sv.RoleTags,
-			UpdatedAt: sv.UpdatedAt,
-			Score:     score,
-		})
-	}
-
-	// 记忆分支走 FTS5 加权检索（短查询自动回退包含匹配），命中带高亮片段
-	hits = append(hits, s.searchMemoriesHybrid(q, "", limit)...)
-
-	// 接力棒与 Prompt 分支同样走 FTS5（接力棒命中无 snippet，Prompt 命中带 template 高亮片段）
+	hits = append(hits, s.searchServersHybrid(q, "", limit)...)
+	hits = append(hits, s.searchMemoriesHybridWithOptions(q, "", limit, false)...)
 	hits = append(hits, s.searchHandoffsHybrid(q, "", limit)...)
 	hits = append(hits, s.searchPromptsHybrid(q, "", false, limit)...)
-
-	secrets, err := s.ListSecrets("", "", "", q, false)
-	if err != nil {
-		return nil, err
-	}
-	for i := range secrets {
-		sec := &secrets[i]
-		score := 10
-		if q != "" && strings.ToLower(sec.Name) == q {
-			score += 100
-		} else if q != "" && strings.Contains(strings.ToLower(sec.Name), q) {
-			score += 50
-		} else if q != "" && strings.Contains(strings.ToLower(sec.Title), q) {
-			score += 35
-		}
-		ar := sec.AgentReadable
-		hits = append(hits, VaultSearchHit{
-			Type:          "secret",
-			ID:            sec.ID,
-			Key:           sec.Name,
-			Title:         sec.Title,
-			Category:      sec.SecretType,
-			Env:           sec.Env,
-			Summary:       sec.Description,
-			MaskedPreview: sec.MaskedPreview,
-			AgentReadable: &ar,
-			Tags:          sec.Tags,
-			UpdatedAt:     sec.UpdatedAt,
-			Score:         score,
-		})
-	}
+	hits = append(hits, s.searchSecretsHybrid(nil, q, "", limit)...)
 
 	sort.Slice(hits, func(i, j int) bool {
 		if hits[i].Score != hits[j].Score {
@@ -4172,7 +4301,11 @@ func (s *VaultStore) Summary() (*VaultSummary, error) {
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_servers`).Scan(&sum.ServersCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memories`).Scan(&sum.MemoriesCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memories WHERE locked = 1`).Scan(&sum.LockedMemoriesCount)
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memories WHERE updated_by_type = 'agent_token' AND (verified_at = '' OR verified_at < updated_at)`).Scan(&sum.NeedsReviewMemoriesCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memories WHERE COALESCE(NULLIF(status, ''), 'active') = 'active' AND updated_by_type = 'agent_token' AND (verified_at = '' OR verified_at < updated_at)`).Scan(&sum.NeedsReviewMemoriesCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memories WHERE status IN ('archived', 'superseded')`).Scan(&sum.ArchivedMemoriesCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_synonyms WHERE enabled = 1`).Scan(&sum.SynonymsCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memory_embeddings`).Scan(&sum.EmbeddingIndexedCount)
+	sum.EmbeddingEnabled = s.GetEmbeddingConfig().Enabled
 	_ = s.db.QueryRow(`SELECT COUNT(DISTINCT memory_id) FROM vault_memory_flags WHERE status = 'open'`).Scan(&sum.FlaggedMemoriesCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_memory_flags WHERE status = 'open'`).Scan(&sum.OpenFlagsCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM vault_handoffs WHERE status NOT IN ('done', 'archived')`).Scan(&sum.ActiveHandoffsCount)
@@ -4267,10 +4400,11 @@ func (s *VaultStore) ResolveHandoffFuzzy(query string) (*VaultHandoff, bool, err
 
 // VaultZeroHitQuery 0 命中搜索词聚合项（数据驱动发现缺失别名或文档盲区）
 type VaultZeroHitQuery struct {
-	Query     string `json:"query"`
-	Count     int    `json:"count"`
-	LastAt    string `json:"last_at"`
-	LastActor string `json:"last_actor,omitempty"`
+	Query      string `json:"query"`
+	Count      int    `json:"count"`
+	LastAt     string `json:"last_at"`
+	LastActor  string `json:"last_actor,omitempty"`
+	NowCovered bool   `json:"now_covered,omitempty"`
 }
 
 // VaultTopMemory 高频读取记忆排行项
@@ -4283,25 +4417,41 @@ type VaultTopMemory struct {
 	NeedsReview bool   `json:"needs_review,omitempty"`
 }
 
-// VaultAgentActivity 多 Agent 实时协作活动项
+// VaultAgentActivity 多 Agent 实时协作活动项（含单 Agent 检索质量与鉴权异常下钻）
 type VaultAgentActivity struct {
-	AgentName   string `json:"agent_name"`
-	CallsCount  int    `json:"calls_count"`
-	LastAt      string `json:"last_at"`
-	LastAction  string `json:"last_action"`
-	LastTarget  string `json:"last_target,omitempty"`
-	LastProject string `json:"last_project,omitempty"`
+	AgentName     string              `json:"agent_name"`
+	CallsCount    int                 `json:"calls_count"`
+	LastAt        string              `json:"last_at"`
+	LastAction    string              `json:"last_action"`
+	LastTarget    string              `json:"last_target,omitempty"`
+	LastProject   string              `json:"last_project,omitempty"`
+	SearchTotal   int                 `json:"search_total"`
+	SearchZeroHit int                 `json:"search_zero_hit"`
+	SearchHitRate float64             `json:"search_hit_rate"`
+	AuthFailCount int                 `json:"auth_fail_count"`
+	TopZeroHits   []VaultZeroHitQuery `json:"top_zero_hits,omitempty"`
 }
 
 // VaultInsightsReport 知识库检索命中率、0 命中词、高频记忆与多 Agent 活跃度报告
 type VaultInsightsReport struct {
-	Days            int                  `json:"days"`
-	SearchTotal     int                  `json:"search_total"`
-	SearchZeroHit   int                  `json:"search_zero_hit"`
-	SearchHitRate   float64              `json:"search_hit_rate"`
-	ZeroHitQueries  []VaultZeroHitQuery  `json:"zero_hit_queries"`
-	TopReadMemories []VaultTopMemory     `json:"top_read_memories"`
-	AgentActivity   []VaultAgentActivity `json:"agent_activity"`
+	Days               int                   `json:"days"`
+	SearchTotal        int                   `json:"search_total"`
+	SearchZeroHit      int                   `json:"search_zero_hit"`
+	SearchHitRate      float64               `json:"search_hit_rate"`
+	SearchTotal7d      int                   `json:"search_total_7d"`
+	SearchHitRate7d    float64               `json:"search_hit_rate_7d"`
+	SearchTotal24h     int                   `json:"search_total_24h"`
+	SearchHitRate24h   float64               `json:"search_hit_rate_24h"`
+	EffectiveHitRate   float64               `json:"effective_hit_rate"`
+	SearchAdoptionRate float64               `json:"search_adoption_rate"`
+	ZeroHitQueries     []VaultZeroHitQuery   `json:"zero_hit_queries"`
+	IgnoredZeroHits    []VaultIgnoredZeroHit `json:"ignored_zero_hits,omitempty"`
+	TopReadMemories    []VaultTopMemory      `json:"top_read_memories"`
+	AgentActivity      []VaultAgentActivity  `json:"agent_activity"`
+}
+
+func vaultLogIsZeroHit(reason string) bool {
+	return strings.HasSuffix(reason, "hits=0") || strings.Contains(reason, "hits=0 ")
 }
 
 // GetVaultInsights 聚合最近 N 天审计流水与记忆热度，供面板洞察看板与多 Agent 状态条展示。
@@ -4312,45 +4462,107 @@ func (s *VaultStore) GetVaultInsights(days int) (*VaultInsightsReport, error) {
 	if days > 365 {
 		days = 365
 	}
-	since := time.Now().UTC().AddDate(0, 0, -days).Format(time.RFC3339)
+	nowUTC := time.Now().UTC()
+	since := nowUTC.AddDate(0, 0, -days).Format(time.RFC3339)
+	since7d := nowUTC.AddDate(0, 0, -7).Format(time.RFC3339)
+	since24h := nowUTC.Add(-24 * time.Hour).Format(time.RFC3339)
+
 	rep := &VaultInsightsReport{
 		Days:            days,
 		ZeroHitQueries:  []VaultZeroHitQuery{},
+		IgnoredZeroHits: []VaultIgnoredZeroHit{},
 		TopReadMemories: []VaultTopMemory{},
 		AgentActivity:   []VaultAgentActivity{},
 	}
+
+	ignoredList, _ := s.ListIgnoredZeroHits()
+	ignoredSet := make(map[string]bool, len(ignoredList))
+	for _, ig := range ignoredList {
+		ignoredSet[ig.QueryLower] = true
+	}
+	rep.IgnoredZeroHits = ignoredList
+
+	type searchEvent struct {
+		actor   string
+		query   string
+		zeroHit bool
+		at      time.Time
+		atRaw   string
+	}
+	var searchEvents []searchEvent
+	var total7d, zero7d, total24h, zero24h int
 
 	rows, err := s.db.Query(`
 		SELECT actor_name, target_name, reason, created_at
 		FROM vault_access_logs
 		WHERE action = 'mcp.search' AND created_at >= ?
-		ORDER BY created_at DESC`, since)
+		ORDER BY created_at DESC, rowid DESC`, since)
 	if err != nil {
 		return nil, err
 	}
 	zeroMap := make(map[string]*VaultZeroHitQuery)
+	agentZeroMap := make(map[string]map[string]*VaultZeroHitQuery)
 	for rows.Next() {
 		var actor, target, reason, createdAt string
 		if err := rows.Scan(&actor, &target, &reason, &createdAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		isZero := vaultLogIsZeroHit(reason)
+		ts, _ := time.Parse(time.RFC3339Nano, createdAt)
+		searchEvents = append(searchEvents, searchEvent{
+			actor:   strings.TrimSpace(actor),
+			query:   strings.TrimSpace(target),
+			zeroHit: isZero,
+			at:      ts,
+			atRaw:   createdAt,
+		})
 		rep.SearchTotal++
-		if strings.Contains(reason, "hits=0") {
+		if createdAt >= since7d {
+			total7d++
+			if isZero {
+				zero7d++
+			}
+		}
+		if createdAt >= since24h {
+			total24h++
+			if isZero {
+				zero24h++
+			}
+		}
+		if isZero {
 			rep.SearchZeroHit++
 			q := strings.TrimSpace(target)
 			if q == "" {
 				continue
 			}
 			key := strings.ToLower(q)
-			if cur, ok := zeroMap[key]; ok {
-				cur.Count++
-			} else {
-				zeroMap[key] = &VaultZeroHitQuery{
-					Query:     q,
-					Count:     1,
-					LastAt:    createdAt,
-					LastActor: actor,
+			if !ignoredSet[key] {
+				if cur, ok := zeroMap[key]; ok {
+					cur.Count++
+				} else {
+					zeroMap[key] = &VaultZeroHitQuery{
+						Query:     q,
+						Count:     1,
+						LastAt:    createdAt,
+						LastActor: actor,
+					}
+				}
+			}
+			aName := strings.TrimSpace(actor)
+			if aName != "" {
+				if agentZeroMap[aName] == nil {
+					agentZeroMap[aName] = make(map[string]*VaultZeroHitQuery)
+				}
+				if cur, ok := agentZeroMap[aName][key]; ok {
+					cur.Count++
+				} else {
+					agentZeroMap[aName][key] = &VaultZeroHitQuery{
+						Query:     q,
+						Count:     1,
+						LastAt:    createdAt,
+						LastActor: aName,
+					}
 				}
 			}
 		}
@@ -4359,6 +4571,49 @@ func (s *VaultStore) GetVaultInsights(days int) (*VaultInsightsReport, error) {
 	if rep.SearchTotal > 0 {
 		rep.SearchHitRate = float64(rep.SearchTotal-rep.SearchZeroHit) * 100.0 / float64(rep.SearchTotal)
 	}
+	rep.SearchTotal7d = total7d
+	if total7d > 0 {
+		rep.SearchHitRate7d = float64(total7d-zero7d) * 100.0 / float64(total7d)
+	}
+	rep.SearchTotal24h = total24h
+	if total24h > 0 {
+		rep.SearchHitRate24h = float64(total24h-zero24h) * 100.0 / float64(total24h)
+	}
+
+	// 30s 同 Agent 会话去重有效命中率：若 0 命中后 30 秒内同一 Agent 换词命中，视为一次已恢复的有效检索
+	if len(searchEvents) > 0 {
+		// searchEvents 当前为时间倒序，按时间正序扫描计算
+		recoveredZeros := 0
+		for i := len(searchEvents) - 1; i >= 0; i-- {
+			ev := searchEvents[i]
+			if !ev.zeroHit || ev.at.IsZero() {
+				continue
+			}
+			for j := i - 1; j >= 0; j-- {
+				next := searchEvents[j]
+				if next.at.IsZero() {
+					continue
+				}
+				if next.at.Sub(ev.at) > 30*time.Second {
+					break
+				}
+				if next.actor == ev.actor && !next.zeroHit {
+					recoveredZeros++
+					break
+				}
+			}
+		}
+		effTotal := rep.SearchTotal - recoveredZeros
+		if effTotal <= 0 {
+			effTotal = 1
+		}
+		effHits := rep.SearchTotal - rep.SearchZeroHit
+		rep.EffectiveHitRate = float64(effHits) * 100.0 / float64(effTotal)
+		if rep.EffectiveHitRate > 100 {
+			rep.EffectiveHitRate = 100
+		}
+	}
+
 	for _, z := range zeroMap {
 		rep.ZeroHitQueries = append(rep.ZeroHitQueries, *z)
 	}
@@ -4371,11 +4626,17 @@ func (s *VaultStore) GetVaultInsights(days int) (*VaultInsightsReport, error) {
 	if len(rep.ZeroHitQueries) > 20 {
 		rep.ZeroHitQueries = rep.ZeroHitQueries[:20]
 	}
+	// 对 Top 20 历史 0 命中词做实时回测，标注当前引擎是否已能命中（升级分词/加别名后立即可见效果）
+	for i := range rep.ZeroHitQueries {
+		if hits, herr := s.SearchAllForWeb(rep.ZeroHitQueries[i].Query, 1); herr == nil && len(hits) > 0 {
+			rep.ZeroHitQueries[i].NowCovered = true
+		}
+	}
 
 	mRows, err := s.db.Query(`
 		SELECT id, slug, title, read_count, last_read_at, updated_by_type, verified_at, updated_at
 		FROM vault_memories
-		WHERE read_count > 0
+		WHERE read_count > 0 AND COALESCE(NULLIF(status, ''), 'active') = 'active'
 		ORDER BY read_count DESC, last_read_at DESC
 		LIMIT 10`)
 	if err != nil {
@@ -4393,18 +4654,24 @@ func (s *VaultStore) GetVaultInsights(days int) (*VaultInsightsReport, error) {
 	}
 	mRows.Close()
 
+	// 同时扫描 Agent 全量日志以统计多 Agent 活跃度、单 Agent 命中率、鉴权失败与搜索后 60 秒读取采用率
 	aRows, err := s.db.Query(`
-		SELECT actor_name, action, target_type, target_name, created_at
+		SELECT actor_name, action, target_type, target_name, decision, reason, created_at
 		FROM vault_access_logs
 		WHERE actor_type = 'agent_token' AND created_at >= ?
-		ORDER BY created_at DESC`, since)
+		ORDER BY created_at DESC, rowid DESC`, since)
 	if err != nil {
 		return nil, err
 	}
 	agentMap := make(map[string]*VaultAgentActivity)
+	type getEvent struct {
+		actor string
+		at    time.Time
+	}
+	var getEvents []getEvent
 	for aRows.Next() {
-		var actor, action, ttype, target, createdAt string
-		if err := aRows.Scan(&actor, &action, &ttype, &target, &createdAt); err != nil {
+		var actor, action, ttype, target, decision, reason, createdAt string
+		if err := aRows.Scan(&actor, &action, &ttype, &target, &decision, &reason, &createdAt); err != nil {
 			aRows.Close()
 			return nil, err
 		}
@@ -4423,6 +4690,20 @@ func (s *VaultStore) GetVaultInsights(days int) (*VaultInsightsReport, error) {
 			agentMap[actor] = cur
 		}
 		cur.CallsCount++
+		if action == "mcp.search" {
+			cur.SearchTotal++
+			if vaultLogIsZeroHit(reason) {
+				cur.SearchZeroHit++
+			}
+		}
+		if decision == "deny" && (action == "mcp.auth" || action == "mcp.origin_block") {
+			cur.AuthFailCount++
+		}
+		if decision == "allow" && (action == "mcp.get_memory" || action == "mcp.get_server" || action == "mcp.get_handoff" || action == "mcp.get_prompt" || action == "mcp.get_secret" || action == "mcp.prompts_get") {
+			if ts, perr := time.Parse(time.RFC3339Nano, createdAt); perr == nil {
+				getEvents = append(getEvents, getEvent{actor: actor, at: ts})
+			}
+		}
 		if cur.LastProject == "" && target != "" && target != "*" {
 			if ttype == "handoff" || action == "mcp.session_bootstrap" || action == "mcp.save_handoff" || action == "mcp.get_handoff" {
 				cur.LastProject = target
@@ -4430,7 +4711,50 @@ func (s *VaultStore) GetVaultInsights(days int) (*VaultInsightsReport, error) {
 		}
 	}
 	aRows.Close()
-	for _, a := range agentMap {
+
+	// 计算搜索采用率：非 0 命中检索后 60 秒内同一 Agent 实际点开详情的比例
+	nonZeroSearches := 0
+	adoptedSearches := 0
+	for _, sev := range searchEvents {
+		if sev.zeroHit || sev.at.IsZero() {
+			continue
+		}
+		nonZeroSearches++
+		for _, gev := range getEvents {
+			if gev.actor != sev.actor {
+				continue
+			}
+			delta := gev.at.Sub(sev.at)
+			if delta >= 0 && delta <= 60*time.Second {
+				adoptedSearches++
+				break
+			}
+		}
+	}
+	if nonZeroSearches > 0 {
+		rep.SearchAdoptionRate = float64(adoptedSearches) * 100.0 / float64(nonZeroSearches)
+	}
+
+	for name, a := range agentMap {
+		if a.SearchTotal > 0 {
+			a.SearchHitRate = float64(a.SearchTotal-a.SearchZeroHit) * 100.0 / float64(a.SearchTotal)
+		}
+		if zm := agentZeroMap[name]; len(zm) > 0 {
+			zs := make([]VaultZeroHitQuery, 0, len(zm))
+			for _, z := range zm {
+				zs = append(zs, *z)
+			}
+			sort.Slice(zs, func(i, j int) bool {
+				if zs[i].Count != zs[j].Count {
+					return zs[i].Count > zs[j].Count
+				}
+				return zs[i].LastAt > zs[j].LastAt
+			})
+			if len(zs) > 5 {
+				zs = zs[:5]
+			}
+			a.TopZeroHits = zs
+		}
 		rep.AgentActivity = append(rep.AgentActivity, *a)
 	}
 	sort.Slice(rep.AgentActivity, func(i, j int) bool {

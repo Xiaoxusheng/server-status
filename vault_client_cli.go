@@ -1015,7 +1015,6 @@ func runVaultEnvSync(args []string) int {
 	return 0
 }
 
-
 // ==================== 4. `server-status hook-capture` 会话结束零 token 捕获 ====================
 
 // PostJSONToPath 复用多地址故障转移 + 局域网 IP SNI 证书校验，向同源 REST 路径发送 JSON POST。
@@ -1081,6 +1080,7 @@ func runVaultHookCapture(args []string) int {
 		fallbackJSONL string
 		printConfig   bool
 		strict        bool
+		keepEmpty     bool
 	)
 	fs.StringVar(&cfgPath, "config", "", "本地 CLI 配置文件路径（默认 ~/.home-vault/cli.json）")
 	fs.StringVar(&urlOverride, "url", "", "覆盖 VAULT_MCP_URL（逗号分隔多地址）")
@@ -1094,6 +1094,7 @@ func runVaultHookCapture(args []string) int {
 	fs.StringVar(&fallbackJSONL, "fallback-jsonl", "", "远端不可达时的本地兜底队列文件（默认 ~/.home-vault/inbox-fallback.jsonl）")
 	fs.BoolVar(&printConfig, "print-config", false, "打印可直接贴入 WorkBuddy / Claude Code settings.json 的 Hook 配置示例")
 	fs.BoolVar(&strict, "strict", false, "上报失败时返回非 0 退出码（默认静默兜底返回 0，避免阻塞 IDE）")
+	fs.BoolVar(&keepEmpty, "keep-empty", false, "保留无实质内容的空会话结束事件（默认自动过滤 session ended 等噪声）")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -1164,14 +1165,25 @@ func runVaultHookCapture(args []string) int {
 	if hookEvent == "" {
 		hookEvent = "FinalStop"
 	}
+	manualSummary := strings.TrimSpace(summary) != ""
 	if summary == "" {
 		summary = strings.TrimSpace(hookIn.Summary)
 	}
 	if summary == "" {
 		summary = strings.TrimSpace(hookIn.LastAssistantMessage)
 	}
+	// 当 Hook 未携带最后回复摘要时，零 LLM 成本从 transcript JSONL 末尾 64KB 提取最近一轮有效对话
+	if (summary == "" || isBoilerplateHookSummary(summary)) && strings.TrimSpace(transcript) != "" {
+		if extracted := extractVaultTranscriptSummary(transcript); extracted != "" {
+			summary = extracted
+		}
+	}
 	if summary == "" && hookIn.FinalStopReason != "" {
 		summary = "session ended: " + hookIn.FinalStopReason
+	}
+	// 默认静默丢弃无实质内容的空结束事件（如纯 "session ended: completed"），防止污染收件箱
+	if !keepEmpty && !manualSummary && isBoilerplateHookSummary(summary) {
+		return 0
 	}
 
 	reqObj := VaultCaptureInboxItem{
@@ -1237,6 +1249,399 @@ func runVaultHookCapture(args []string) int {
 			return 1
 		}
 		return 0
+	}
+	return 0
+}
+
+// ==================== Hook 摘要提取与空噪声过滤 ====================
+
+// isBoilerplateHookSummary 判定 Hook 捕获摘要是否为无实质内容的空结束事件（如 "session ended: completed"）。
+func isBoilerplateHookSummary(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return true
+	}
+	if strings.HasPrefix(s, "session ended") || strings.HasPrefix(s, "finalstop") || strings.HasPrefix(s, "stop:") {
+		if len([]rune(s)) < 48 {
+			return true
+		}
+	}
+	if s == "completed" || s == "stopped" || s == "done" || s == "ok" || s == "idle" {
+		return true
+	}
+	return len([]rune(s)) < 12
+}
+
+// extractVaultTranscriptSummary 零 LLM 成本读取会话 transcript JSONL 文件末尾 64KB，
+// 提取最近一轮有实质内容的用户指令与 Agent 最终总结，避免收件箱里堆满 "session ended: completed"。
+func extractVaultTranscriptSummary(transcriptPath string) string {
+	p := strings.TrimSpace(transcriptPath)
+	if p == "" {
+		return ""
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() || fi.Size() == 0 {
+		return ""
+	}
+	const tailMax = 64 * 1024
+	offset := int64(0)
+	if fi.Size() > tailMax {
+		offset = fi.Size() - tailMax
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(f, tailMax))
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	lines := strings.Split(string(data), "\n")
+	if offset > 0 && len(lines) > 1 {
+		// 从文件中间 seek 进来时，首行可能是截断的半行 JSON，跳过
+		lines = lines[1:]
+	}
+
+	extractContentText := func(raw interface{}) string {
+		switch v := raw.(type) {
+		case string:
+			return strings.TrimSpace(v)
+		case []interface{}:
+			var parts []string
+			for _, elem := range v {
+				if m, ok := elem.(map[string]interface{}); ok {
+					if t, _ := m["type"].(string); t != "" && t != "text" && t != "output_text" && t != "input_text" {
+						continue
+					}
+					if txt, _ := m["text"].(string); strings.TrimSpace(txt) != "" {
+						parts = append(parts, strings.TrimSpace(txt))
+					}
+				}
+			}
+			return strings.TrimSpace(strings.Join(parts, "\n"))
+		}
+		return ""
+	}
+
+	var lastUser, lastAssistant string
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" || !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var obj map[string]interface{}
+		if json.Unmarshal([]byte(line), &obj) != nil {
+			continue
+		}
+		role, _ := obj["role"].(string)
+		typ, _ := obj["type"].(string)
+		text := extractContentText(obj["content"])
+		if text == "" {
+			if msg, ok := obj["message"].(map[string]interface{}); ok {
+				if role == "" {
+					role, _ = msg["role"].(string)
+				}
+				text = extractContentText(msg["content"])
+			}
+		}
+		if text == "" {
+			if txt, _ := obj["text"].(string); txt != "" {
+				text = strings.TrimSpace(txt)
+			}
+		}
+		if text == "" {
+			continue
+		}
+		// 跳过工具返回块或极短寒暄
+		if len([]rune(text)) < 4 {
+			continue
+		}
+		rLower := strings.ToLower(strings.TrimSpace(role))
+		if rLower == "" {
+			rLower = strings.ToLower(strings.TrimSpace(typ))
+		}
+		switch rLower {
+		case "assistant", "model":
+			if lastAssistant == "" {
+				lastAssistant = text
+			}
+		case "user", "human":
+			if lastUser == "" {
+				lastUser = text
+			}
+		}
+		if lastUser != "" && lastAssistant != "" {
+			break
+		}
+	}
+	if lastUser == "" && lastAssistant == "" {
+		return ""
+	}
+	var b strings.Builder
+	if lastUser != "" {
+		b.WriteString("用户请求：")
+		b.WriteString(vaultTruncateRunes(lastUser, 240))
+	}
+	if lastAssistant != "" {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString("最终回复：")
+		b.WriteString(vaultTruncateRunes(lastAssistant, 600))
+	}
+	return b.String()
+}
+
+// ==================== 本机多端巡检命令（server-status doctor / vault-cli doctor）====================
+
+type vaultDoctorClientCheck struct {
+	Client       string   `json:"client"`
+	ConfigPath   string   `json:"config_path"`
+	Exists       bool     `json:"exists"`
+	HasHomeVault bool     `json:"has_home_vault"`
+	MissingTools []string `json:"missing_cached_tools,omitempty"`
+	Status       string   `json:"status"` // ok / warn / missing
+	Note         string   `json:"note,omitempty"`
+}
+
+type vaultDoctorReport struct {
+	CheckedAt      string                   `json:"checked_at"`
+	ConfigPath     string                   `json:"config_path"`
+	Endpoints      []string                 `json:"endpoints"`
+	ActiveEndpoint string                   `json:"active_endpoint,omitempty"`
+	LatencyMS      int64                    `json:"latency_ms,omitempty"`
+	RemoteOK       bool                     `json:"remote_ok"`
+	ServerVersion  string                   `json:"server_version,omitempty"`
+	RemoteTools    []string                 `json:"remote_tools,omitempty"`
+	MissingCore    []string                 `json:"missing_core_tools,omitempty"`
+	RemoteError    string                   `json:"remote_error,omitempty"`
+	Clients        []vaultDoctorClientCheck `json:"clients"`
+	RulesFiles     []vaultDoctorClientCheck `json:"rules_files"`
+}
+
+// runVaultDoctor 一键巡检本机多 IDE 客户端（Antigravity / WorkBuddy / Trae / Qoder / ZCode / Claude Code）的
+// home-vault MCP 配置、规则同步状态、远端连通性及本地缓存工具列表漂移（绝不回显明文 Token）。
+func runVaultDoctor(args []string) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	var (
+		cfgPath     string
+		urlOverride string
+		asJSON      bool
+	)
+	fs.StringVar(&cfgPath, "config", "", "本地 CLI 配置文件路径（默认 ~/.home-vault/cli.json）")
+	fs.StringVar(&urlOverride, "url", "", "覆盖 VAULT_MCP_URL（逗号分隔多地址）")
+	fs.BoolVar(&asJSON, "json", false, "以 JSON 格式输出巡检报告")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	resolvedCfgPath := strings.TrimSpace(cfgPath)
+	if resolvedCfgPath == "" {
+		resolvedCfgPath = defaultVaultClientConfigPath()
+	}
+	rep := vaultDoctorReport{
+		CheckedAt:  time.Now().UTC().Format(time.RFC3339),
+		ConfigPath: resolvedCfgPath,
+	}
+
+	// 1. 远端 MCP 连通性、版本与最新工具集检查
+	cfg, cfgErr := loadVaultClientConfig(cfgPath, urlOverride)
+	remoteToolSet := make(map[string]bool)
+	if cfgErr != nil {
+		rep.RemoteError = cfgErr.Error()
+	} else {
+		rep.Endpoints = cfg.URLs
+		client := newVaultFailoverClient(cfg)
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		start := time.Now()
+		initReq := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"vault-doctor","version":"1.0"}}}`)
+		status, body, usedURL, perr := client.PostJSON(ctx, initReq)
+		rep.LatencyMS = time.Since(start).Milliseconds()
+		rep.ActiveEndpoint = usedURL
+		if perr != nil {
+			rep.RemoteError = perr.Error()
+		} else if status < 200 || status >= 300 {
+			rep.RemoteError = fmt.Sprintf("HTTP %d: %s", status, vaultTruncateRunes(string(body), 160))
+		} else {
+			var initResp struct {
+				Result struct {
+					ServerInfo struct {
+						Name    string `json:"name"`
+						Version string `json:"version"`
+					} `json:"serverInfo"`
+				} `json:"result"`
+				Error *struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if json.Unmarshal(body, &initResp) == nil && initResp.Error == nil {
+				rep.RemoteOK = true
+				rep.ServerVersion = initResp.Result.ServerInfo.Version
+			} else if initResp.Error != nil {
+				rep.RemoteError = initResp.Error.Message
+			}
+		}
+
+		if rep.RemoteOK {
+			listReq := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
+			st2, body2, _, err2 := client.PostJSON(ctx, listReq)
+			if err2 == nil && st2 >= 200 && st2 < 300 {
+				var listResp struct {
+					Result struct {
+						Tools []struct {
+							Name string `json:"name"`
+						} `json:"tools"`
+					} `json:"result"`
+				}
+				if json.Unmarshal(body2, &listResp) == nil {
+					for _, t := range listResp.Result.Tools {
+						rep.RemoteTools = append(rep.RemoteTools, t.Name)
+						remoteToolSet[t.Name] = true
+					}
+					sort.Strings(rep.RemoteTools)
+					for _, core := range []string{"vault_search", "session_bootstrap", "get_memory", "audit_memories", "list_inbox"} {
+						if !remoteToolSet[core] {
+							rep.MissingCore = append(rep.MissingCore, core)
+						}
+					}
+				}
+			}
+		}
+		cancel()
+	}
+
+	// 2. 巡检本机多 IDE 客户端 MCP 配置与缓存漂移
+	home, _ := os.UserHomeDir()
+	checkMCPFile := func(name, path string) vaultDoctorClientCheck {
+		chk := vaultDoctorClientCheck{Client: name, ConfigPath: path, Status: "missing"}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			chk.Note = "未检测到配置文件"
+			return chk
+		}
+		chk.Exists = true
+		lower := strings.ToLower(string(raw))
+		if strings.Contains(lower, "home-vault") || strings.Contains(lower, "/mcp") {
+			chk.HasHomeVault = true
+			chk.Status = "ok"
+			chk.Note = "已配置 home-vault MCP"
+		} else {
+			chk.Status = "warn"
+			chk.Note = "存在配置但未发现 home-vault 条目"
+		}
+		return chk
+	}
+
+	if home != "" {
+		// 特别检查 Antigravity 的 MCP schema 缓存目录（精准捕获 session_bootstrap 等新工具未刷新问题）
+		agyCacheDir := filepath.Join(home, ".gemini", "antigravity", "mcp", "home-vault")
+		agyChk := vaultDoctorClientCheck{Client: "Antigravity (tool cache)", ConfigPath: agyCacheDir, Status: "missing"}
+		if entries, err := os.ReadDir(agyCacheDir); err == nil {
+			agyChk.Exists = true
+			agyChk.HasHomeVault = true
+			cached := make(map[string]bool)
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+					cached[strings.TrimSuffix(e.Name(), ".json")] = true
+				}
+			}
+			compareList := []string{"session_bootstrap", "list_inbox", "resolve_inbox", "vault_search", "get_memory"}
+			if len(rep.RemoteTools) > 0 {
+				compareList = rep.RemoteTools
+			}
+			for _, t := range compareList {
+				if !cached[t] {
+					agyChk.MissingTools = append(agyChk.MissingTools, t)
+				}
+			}
+			sort.Strings(agyChk.MissingTools)
+			if len(agyChk.MissingTools) > 0 {
+				agyChk.Status = "warn"
+				agyChk.Note = fmt.Sprintf("本地工具缓存落后，缺少 %d 个远端工具（建议在客户端刷新/重连 home-vault MCP）", len(agyChk.MissingTools))
+			} else {
+				agyChk.Status = "ok"
+				agyChk.Note = fmt.Sprintf("已缓存 %d 个工具且与远端同步", len(cached))
+			}
+		} else {
+			agyChk.Note = "未发现缓存目录"
+		}
+		rep.Clients = append(rep.Clients, agyChk)
+
+		candidates := []struct{ name, rel string }{
+			{"Antigravity (mcp_config)", filepath.Join(".gemini", "antigravity", "mcp_config.json")},
+			{"WorkBuddy", filepath.Join(".workbuddy", "mcp.json")},
+			{"Agents (shared)", filepath.Join(".agents", "mcp.json")},
+			{"Claude Code", ".claude.json"},
+			{"Trae", filepath.Join(".trae", "mcp.json")},
+			{"Qoder", filepath.Join(".qoder", "mcp.json")},
+			{"ZCode", filepath.Join(".zcode", "mcp.json")},
+		}
+		for _, c := range candidates {
+			rep.Clients = append(rep.Clients, checkMCPFile(c.name, filepath.Join(home, c.rel)))
+		}
+	}
+
+	// 3. 当前工作目录规则文件巡检
+	for _, rf := range []string{"AGENTS.md", filepath.Join(".claude", "rules", "home-vault.md")} {
+		chk := vaultDoctorClientCheck{Client: rf, ConfigPath: rf, Status: "missing"}
+		if raw, err := os.ReadFile(rf); err == nil {
+			chk.Exists = true
+			chk.HasHomeVault = strings.Contains(string(raw), "home-vault") || strings.Contains(string(raw), "session_bootstrap")
+			if chk.HasHomeVault {
+				chk.Status = "ok"
+				chk.Note = fmt.Sprintf("已同步规则（%d 字节）", len(raw))
+			} else {
+				chk.Status = "warn"
+				chk.Note = "文件存在但未含 home-vault / session_bootstrap 规则，可运行 vault-cli sync-rules"
+			}
+		} else {
+			chk.Note = "当前目录未找到"
+		}
+		rep.RulesFiles = append(rep.RulesFiles, chk)
+	}
+
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rep)
+		if !rep.RemoteOK {
+			return 1
+		}
+		return 0
+	}
+
+	fmt.Println("=== Home-Vault Doctor 多端健康巡检 ===")
+	fmt.Printf("配置文件: %s\n", rep.ConfigPath)
+	if rep.RemoteOK {
+		fmt.Printf("[OK]   远端 MCP 连通: %s (version=%s, %dms, 工具=%d 个)\n", rep.ActiveEndpoint, rep.ServerVersion, rep.LatencyMS, len(rep.RemoteTools))
+		if len(rep.MissingCore) > 0 {
+			fmt.Printf("[WARN] 当前令牌未暴露部分核心工具: %s（请检查 Token Scope 或服务端版本）\n", strings.Join(rep.MissingCore, ", "))
+		}
+	} else {
+		fmt.Printf("[FAIL] 远端 MCP 不可达: %s\n", rep.RemoteError)
+	}
+	fmt.Println("\n-- 本机客户端接入状态 --")
+	for _, c := range rep.Clients {
+		if !c.Exists {
+			continue
+		}
+		tag := strings.ToUpper(c.Status)
+		fmt.Printf("[%s] %-24s %s\n", tag, c.Client, c.Note)
+		if len(c.MissingTools) > 0 {
+			fmt.Printf("       缺失工具: %s\n", strings.Join(c.MissingTools, ", "))
+		}
+	}
+	fmt.Println("\n-- 当前目录规则文件 --")
+	for _, r := range rep.RulesFiles {
+		tag := strings.ToUpper(r.Status)
+		fmt.Printf("[%s] %-24s %s\n", tag, r.Client, r.Note)
+	}
+	if !rep.RemoteOK {
+		return 1
 	}
 	return 0
 }

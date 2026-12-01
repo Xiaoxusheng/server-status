@@ -14,7 +14,7 @@
 - 🐙 **GitHub 项目展示**：服务端代理 GitHub 公开 API，项目卡片 / 详情 / README 与 Star 趋势，浏览器不直连 GitHub、Token 不下发前端
 - 🚀 **Trojan-Go 监控**：状态 / 在线用户 / 实时流量，用户增删改、限速与 IP 限额，用户档案跨重启持久化（可选功能，见 [TROJAN.md](TROJAN.md)）
 - 🔒 **隐藏私人空间**：普通界面完全无入口；手记 + 图片 + 定位 + 语音 + 卡片生成与加密分享（见下文）
-- 🔑 **Agent 知识密钥库 & MCP**：独立 `agent_vault.db` 管理服务器资产、跨 Agent 共享记忆（自动历史快照与一键回滚）、任务接力棒、原生 MCP Prompt 模板中心与 AES-256-GCM 加密密钥；内置 Streamable HTTP MCP（`POST /mcp`）、多地址自动故障转移 `mcp-bridge`、零明文密钥注入器（`env-run` / `env-sync`）、只读运维副驾驶（`ops:read`）及异常访问邮件告警联动
+- 🔑 **Agent 知识密钥库 & MCP**：独立 `agent_vault.db` 管理服务器资产、跨 Agent 共享记忆（FTS5 v3 混合分词/中文 2-gram/全局同义词/可选 SQLite 本地向量 RRF 融合、生命周期归档与重定向、批量治理与快速复核队列、双向链接图谱、自动历史快照与一键回滚）、待提炼收件箱（`hook-capture` + `/vault-quick` 随手记）、任务接力棒、原生 MCP Prompt 模板中心与 AES-256-GCM 加密密钥；内置 Streamable HTTP MCP（`POST /mcp`）、多地址自动故障转移 `mcp-bridge`、`doctor` 多端健康巡检、零明文密钥注入器（`env-run` / `env-sync`）、实机端口漂移自动吹哨、只读运维副驾驶（`ops:read`）及异常访问邮件告警联动
 - 🛡️ **RBAC 权限**：用户 / 角色 / 权限三级管理，接口级细粒度控制
 - 🔐 **安全加固**：bcrypt、HMAC 签名、AES-GCM 落盘加密、CSRF、登录防爆破、TLS 1.2+、路径穿越防护
 - 📱 **响应式 + 暗黑模式**：桌面 / 移动端自适应
@@ -247,7 +247,7 @@ SERVER_STATUS_EXTRA_ORIGINS=<旧额外跨域来源，逗号分隔>
 | 令牌撤销 | `POST /revoke-download-token` | `token:revoke` 或令牌属主本人 |
 | IP 管理 | `GET /api/ip/blocked`、`POST /api/ip/block`、`POST /api/ip/whitelist` | `ip:manage` |
 | GitHub 项目 | `GET /api/github/profile`、`GET /api/github/repos`、`GET /api/github/overview`、`GET /api/github/repos/{owner}/{repo}`（含 `/readme`） | `github:view` |
-| Agent 知识密钥库 | `GET/POST/PUT/DELETE /api/vault/{servers,memories,handoffs,prompts,secrets,tokens}`、`GET /api/vault/memories/{id}/revisions`、`POST /api/vault/memories/{id}/revisions/{rev_id}/rollback`、`GET /api/vault/search`、`GET /api/vault/tokens/{id}/preview`、`POST /api/vault/secrets/{id}/reveal`、`GET /api/vault/audit` | `vault:view` / `vault:manage` |
+| Agent 知识密钥库 | `GET/POST/PUT/DELETE /api/vault/{servers,memories,synonyms,handoffs,prompts,secrets,tokens}`、`POST /api/vault/memories/{batch,merge}`、`GET /api/vault/insights`、`POST /api/vault/insights/{bind-alias,ignore-query}`、`GET/PUT /api/vault/embedding/config`、`POST /api/vault/embedding/reindex`、`POST /api/vault/drift/scan`、`GET /vault-quick` & `POST /api/vault/inbox/quick`、`GET /api/vault/search`、`POST /api/vault/secrets/{id}/reveal`、`GET /api/vault/audit` | `vault:view` / `vault:manage` |
 | Agent MCP 端点 | `POST /mcp`（Streamable HTTP JSON-RPC 2.0，支持跨资产检索、任务接力棒、原生 `prompts/list` & `prompts/get`、`memory:write` 与 `ops:read` 只读运维副驾驶，内置多地址故障转移 `mcp-bridge` 与零明文 `env-run` / `env-sync`） | 独立 Agent Bearer Token |
 | RBAC | `GET/POST/PUT/DELETE /api/rbac/roles`、`/api/rbac/users` | `role:manage` / `user:manage` |
 

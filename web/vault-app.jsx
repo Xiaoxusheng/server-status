@@ -612,7 +612,15 @@
             const debouncedMemoryQuery = useDebouncedValue(memoryQuery, 300);
             const [memoryCategory, setMemoryCategory] = useState(undefined);
             const [memoryTag, setMemoryTag] = useState(undefined);
-            const [memoryQuickFilter, setMemoryQuickFilter] = useState('all'); // all / flagged / locked / agent
+            const [memoryQuickFilter, setMemoryQuickFilter] = useState('all'); // all / needs_review / flagged / locked / agent
+            const [memoryStatusFilter, setMemoryStatusFilter] = useState('active'); // active / superseded / archived / all
+            const [selectedMemoryIds, setSelectedMemoryIds] = useState([]);
+            const [batchBusy, setBatchBusy] = useState(false);
+            const [batchTagModal, setBatchTagModal] = useState({ open: false, tag: '' });
+            const [reviewQueue, setReviewQueue] = useState({ open: false, loading: false, items: [], index: 0, busy: false });
+            const [mergeModal, setMergeModal] = useState({ open: false, source: null, targetId: undefined, saving: false });
+            const [memoryLinks, setMemoryLinks] = useState({ out: [], back: [] });
+            const [quickCaptureGuideOpen, setQuickCaptureGuideOpen] = useState(false);
 
             const [handoffs, setHandoffs] = useState([]);
             const [handoffsLoading, setHandoffsLoading] = useState(false);
@@ -703,9 +711,21 @@
                 includeFull: true, data: null
             });
             const [insightsDrawer, setInsightsDrawer] = useState({
-                open: false, loading: false, days: 30, data: null
+                open: false, loading: false, days: 30, data: null, tab: 'overview'
             });
             const [agentActivityBar, setAgentActivityBar] = useState([]);
+            const [agentDrawer, setAgentDrawer] = useState({ open: false, agent: null, logs: [], loading: false });
+            const [bindAliasModal, setBindAliasModal] = useState({ open: false, query: '', memoryId: undefined, saving: false });
+            const [synonyms, setSynonyms] = useState([]);
+            const [synonymsLoading, setSynonymsLoading] = useState(false);
+            const [synonymForm, setSynonymForm] = useState({ id: '', group_name: '', terms: [], enabled: true, saving: false });
+            const [embeddingState, setEmbeddingState] = useState({
+                loading: false, saving: false, reindexing: false,
+                enabled: false, api_base: '', model: '', api_key: '', clear_api_key: false,
+                timeout_ms: 3500, min_score: 0.35, has_api_key: false, indexed_count: 0, total_active: 0,
+                last_sync_at: '', last_error: ''
+            });
+            const [driftState, setDriftState] = useState({ loading: false, report: null });
 
             const [handoffDetail, setHandoffDetail] = useState(null);
             const [handoffModal, setHandoffModal] = useState(null);
@@ -845,19 +865,23 @@
                     if (debouncedMemoryQuery.trim()) qs.set('q', debouncedMemoryQuery.trim());
                     if (memoryCategory) qs.set('category', memoryCategory);
                     if (memoryTag) qs.set('tag', memoryTag);
-                    if (memoryQuickFilter === 'flagged') qs.set('flagged', '1');
+                    if (memoryStatusFilter) qs.set('status', memoryStatusFilter);
+                    if (memoryQuickFilter === 'needs_review') qs.set('needs_review', '1');
+                    else if (memoryQuickFilter === 'flagged') qs.set('flagged', '1');
                     else if (memoryQuickFilter === 'locked') qs.set('locked', '1');
                     else if (memoryQuickFilter === 'agent') qs.set('updated_by_type', 'agent_token');
                     const data = await api('/api/vault/memories' + (qs.toString() ? '?' + qs.toString() : ''));
                     if (listSeqRef.current.memories !== seq) return;
-                    setMemories(Array.isArray(data) ? data : []);
+                    const list = Array.isArray(data) ? data : [];
+                    setMemories(list);
+                    setSelectedMemoryIds(prev => prev.filter(id => list.some(m => m.id === id)));
                 } catch (e) {
                     if (listSeqRef.current.memories !== seq) return;
                     if (!silent) message.error(e.message);
                 } finally {
                     if (listSeqRef.current.memories === seq) setMemoriesLoading(false);
                 }
-            }, [debouncedMemoryQuery, memoryCategory, memoryTag, memoryQuickFilter]);
+            }, [debouncedMemoryQuery, memoryCategory, memoryTag, memoryQuickFilter, memoryStatusFilter]);
 
             const loadHandoffs = useCallback(async (opts) => {
                 const silent = !!(opts && opts.silent);
@@ -1614,6 +1638,8 @@
                         slug: record.slug,
                         title: record.title,
                         category: record.category || 'note',
+                        status: record.status || 'active',
+                        superseded_by: record.superseded_by || '',
                         tags: record.tags || [],
                         aliases: record.aliases || [],
                         ttl_days: record.ttl_days || 0,
@@ -1623,7 +1649,7 @@
                     });
                 } else {
                     memoryForm.resetFields();
-                    memoryForm.setFieldsValue({ category: 'project', tags: [], aliases: [], ttl_days: 0, pinned: false, content: '' });
+                    memoryForm.setFieldsValue({ category: 'project', status: 'active', superseded_by: '', tags: [], aliases: [], ttl_days: 0, pinned: false, content: '' });
                 }
             };
 
@@ -1707,12 +1733,22 @@
                 if (!record) return;
                 const seq = listSeqRef.current.memDetail = (listSeqRef.current.memDetail || 0) + 1;
                 setMemoryViewMode('rendered');
+                setMemoryLinks({ out: [], back: [] });
                 setMemoryDetail(record);
                 try {
-                    const full = await api('/api/vault/memories/' + (record.id || record.slug));
-                    // 详情请求乱序守卫：连续点击两条记忆时，旧请求不得覆盖新选中的详情
+                    const idOrSlug = record.id || record.slug;
+                    const full = await api('/api/vault/memories/' + encodeURIComponent(idOrSlug));
                     if (listSeqRef.current.memDetail !== seq) return;
-                    if (full) setMemoryDetail(full);
+                    if (full) {
+                        setMemoryDetail(full);
+                        api('/api/vault/memories/' + encodeURIComponent(full.id) + '/links').then(lk => {
+                            if (listSeqRef.current.memDetail !== seq || !lk) return;
+                            setMemoryLinks({
+                                out: Array.isArray(lk.links_out) ? lk.links_out : [],
+                                back: Array.isArray(lk.backlinks) ? lk.backlinks : []
+                            });
+                        }).catch(() => {});
+                    }
                 } catch (e) {
                     // 保留列表项兜底展示
                 }
@@ -1901,10 +1937,313 @@
                 }
             };
 
-            const openInsightsDrawer = (days) => {
+            const openInsightsDrawer = (days, tab) => {
                 setHandoffDetail(null);
                 setMemoryDetail(null);
+                const nextTab = tab || 'overview';
+                setInsightsDrawer(prev => ({ ...prev, open: true, tab: nextTab }));
                 loadInsightsData(days || insightsDrawer.days || 30);
+                if (!memories || memories.length === 0) loadMemories({ silent: true });
+                if (nextTab === 'synonyms') loadSynonyms();
+                if (nextTab === 'embedding') loadEmbeddingConfig();
+            };
+
+            const loadSynonyms = async () => {
+                setSynonymsLoading(true);
+                try {
+                    const data = await api('/api/vault/synonyms');
+                    setSynonyms(Array.isArray(data) ? data : []);
+                } catch (e) {
+                    message.error(e.message);
+                } finally {
+                    setSynonymsLoading(false);
+                }
+            };
+
+            const saveSynonymGroup = async () => {
+                if (!Array.isArray(synonymForm.terms) || synonymForm.terms.length < 2) {
+                    message.warning('请至少输入 2 个同义词（回车添加）');
+                    return;
+                }
+                setSynonymForm(prev => ({ ...prev, saving: true }));
+                try {
+                    const payload = {
+                        group_name: synonymForm.group_name,
+                        terms: synonymForm.terms,
+                        enabled: !!synonymForm.enabled
+                    };
+                    if (synonymForm.id) {
+                        await api('/api/vault/synonyms/' + encodeURIComponent(synonymForm.id), 'PUT', payload);
+                        message.success('同义词组已更新');
+                    } else {
+                        await api('/api/vault/synonyms', 'POST', payload);
+                        message.success('同义词组已新增');
+                    }
+                    setSynonymForm({ id: '', group_name: '', terms: [], enabled: true, saving: false });
+                    loadSynonyms();
+                    loadSummary();
+                    if (insightsDrawer.open) loadInsightsData(insightsDrawer.days);
+                } catch (e) {
+                    message.error(e.message);
+                    setSynonymForm(prev => ({ ...prev, saving: false }));
+                }
+            };
+
+            const toggleSynonymEnabled = async (g) => {
+                try {
+                    await api('/api/vault/synonyms/' + encodeURIComponent(g.id), 'PUT', {
+                        group_name: g.group_name,
+                        terms: g.terms || [],
+                        enabled: !g.enabled
+                    });
+                    loadSynonyms();
+                } catch (e) {
+                    message.error(e.message);
+                }
+            };
+
+            const deleteSynonymGroup = async (id) => {
+                try {
+                    await api('/api/vault/synonyms/' + encodeURIComponent(id), 'DELETE');
+                    message.success('已删除同义词组');
+                    loadSynonyms();
+                    loadSummary();
+                } catch (e) {
+                    message.error(e.message);
+                }
+            };
+
+            const submitBindAlias = async () => {
+                if (!bindAliasModal.memoryId || !bindAliasModal.query) {
+                    message.warning('请选择目标记忆');
+                    return;
+                }
+                setBindAliasModal(prev => ({ ...prev, saving: true }));
+                try {
+                    await api('/api/vault/insights/bind-alias', 'POST', {
+                        memory_id: bindAliasModal.memoryId,
+                        alias: bindAliasModal.query
+                    });
+                    message.success('已绑定到记忆别名，检索即时生效');
+                    setBindAliasModal({ open: false, query: '', memoryId: undefined, saving: false });
+                    loadInsightsData(insightsDrawer.days);
+                    loadMemories({ silent: true });
+                } catch (e) {
+                    message.error(e.message);
+                    setBindAliasModal(prev => ({ ...prev, saving: false }));
+                }
+            };
+
+            const ignoreZeroHitQuery = async (q) => {
+                try {
+                    await api('/api/vault/insights/ignore-query', 'POST', { query: q, note: '面板标记忽略' });
+                    message.success('已忽略该噪声搜索词');
+                    loadInsightsData(insightsDrawer.days);
+                } catch (e) {
+                    message.error(e.message);
+                }
+            };
+
+            const unignoreZeroHitQuery = async (q) => {
+                try {
+                    await api('/api/vault/insights/ignore-query?query=' + encodeURIComponent(q), 'DELETE');
+                    message.success('已恢复关注');
+                    loadInsightsData(insightsDrawer.days);
+                } catch (e) {
+                    message.error(e.message);
+                }
+            };
+
+            const loadEmbeddingConfig = async () => {
+                setEmbeddingState(prev => ({ ...prev, loading: true }));
+                try {
+                    const cfg = await api('/api/vault/embedding/config');
+                    setEmbeddingState(prev => ({
+                        ...prev,
+                        loading: false,
+                        enabled: !!cfg.enabled,
+                        api_base: cfg.api_base || '',
+                        model: cfg.model || '',
+                        api_key: '',
+                        clear_api_key: false,
+                        timeout_ms: cfg.timeout_ms || 3500,
+                        min_score: cfg.min_score || 0.35,
+                        has_api_key: !!cfg.has_api_key,
+                        indexed_count: cfg.indexed_count || 0,
+                        total_active: cfg.total_active || 0,
+                        last_sync_at: cfg.last_sync_at || '',
+                        last_error: cfg.last_error || ''
+                    }));
+                } catch (e) {
+                    setEmbeddingState(prev => ({ ...prev, loading: false }));
+                    message.error(e.message);
+                }
+            };
+
+            const saveEmbeddingConfig = async () => {
+                setEmbeddingState(prev => ({ ...prev, saving: true }));
+                try {
+                    const cfg = await api('/api/vault/embedding/config', 'PUT', {
+                        enabled: !!embeddingState.enabled,
+                        api_base: embeddingState.api_base,
+                        model: embeddingState.model,
+                        api_key: embeddingState.api_key,
+                        clear_api_key: !!embeddingState.clear_api_key,
+                        timeout_ms: Number(embeddingState.timeout_ms) || 3500,
+                        min_score: Number(embeddingState.min_score) || 0.35
+                    });
+                    message.success('语义向量检索配置已保存');
+                    setEmbeddingState(prev => ({
+                        ...prev,
+                        saving: false,
+                        api_key: '',
+                        clear_api_key: false,
+                        has_api_key: !!cfg.has_api_key,
+                        indexed_count: cfg.indexed_count || 0,
+                        total_active: cfg.total_active || 0,
+                        last_sync_at: cfg.last_sync_at || '',
+                        last_error: cfg.last_error || ''
+                    }));
+                    loadSummary();
+                } catch (e) {
+                    message.error(e.message);
+                    setEmbeddingState(prev => ({ ...prev, saving: false }));
+                }
+            };
+
+            const runEmbeddingReindex = async () => {
+                setEmbeddingState(prev => ({ ...prev, reindexing: true }));
+                try {
+                    const res = await api('/api/vault/embedding/reindex', 'POST', {});
+                    message.success(`向量同步完成：新增/更新 ${res.indexed}，跳过 ${res.skipped}，失败 ${res.failed}`);
+                    loadEmbeddingConfig();
+                    loadSummary();
+                } catch (e) {
+                    message.error(e.message);
+                } finally {
+                    setEmbeddingState(prev => ({ ...prev, reindexing: false }));
+                }
+            };
+
+            const runDriftScan = async (autoFlag) => {
+                setDriftState(prev => ({ ...prev, loading: true }));
+                try {
+                    const rep = await api('/api/vault/drift/scan', 'POST', { auto_flag: !!autoFlag });
+                    setDriftState({ loading: false, report: rep });
+                    message.success(`巡检完成：发现 ${rep.drifts ? rep.drifts.length : 0} 项端口漂移${autoFlag ? `，自动吹哨 ${rep.auto_flagged_count} 条` : ''}`);
+                    if (autoFlag && rep.auto_flagged_count > 0) {
+                        loadSummary();
+                        loadMemories({ silent: true });
+                    }
+                } catch (e) {
+                    setDriftState(prev => ({ ...prev, loading: false }));
+                    message.error(e.message);
+                }
+            };
+
+            const openAgentDrilldown = async (agentObj) => {
+                if (!agentObj || !agentObj.agent_name) return;
+                setAgentDrawer({ open: true, agent: agentObj, logs: [], loading: true });
+                try {
+                    const logs = await api('/api/vault/audit?limit=40&q=' + encodeURIComponent(agentObj.agent_name));
+                    const filtered = (Array.isArray(logs) ? logs : []).filter(l => l.actor_name === agentObj.agent_name);
+                    setAgentDrawer(prev => (prev.open && prev.agent && prev.agent.agent_name === agentObj.agent_name ? { ...prev, logs: filtered, loading: false } : prev));
+                } catch (e) {
+                    setAgentDrawer(prev => ({ ...prev, loading: false }));
+                }
+            };
+
+            const runBatchMemories = async (action, extraTag) => {
+                if (!selectedMemoryIds.length) return;
+                setBatchBusy(true);
+                try {
+                    const res = await api('/api/vault/memories/batch', 'POST', {
+                        ids: selectedMemoryIds,
+                        action,
+                        tag: extraTag || ''
+                    });
+                    message.success(`批量操作完成：成功 ${res.updated} 条`);
+                    setSelectedMemoryIds([]);
+                    setBatchTagModal({ open: false, tag: '' });
+                    loadSummary();
+                    loadMemories();
+                } catch (e) {
+                    message.error(e.message);
+                } finally {
+                    setBatchBusy(false);
+                }
+            };
+
+            const openReviewQueue = async () => {
+                setReviewQueue({ open: true, loading: true, items: [], index: 0, busy: false });
+                try {
+                    const data = await api('/api/vault/memories?status=active&needs_review=1');
+                    setReviewQueue({ open: true, loading: false, items: Array.isArray(data) ? data : [], index: 0, busy: false });
+                } catch (e) {
+                    setReviewQueue(prev => ({ ...prev, loading: false }));
+                    message.error(e.message);
+                }
+            };
+
+            const reviewQueueAct = async (mode) => {
+                const cur = reviewQueue.items[reviewQueue.index];
+                if (!cur || reviewQueue.busy) return;
+                if (mode === 'skip') {
+                    setReviewQueue(prev => ({ ...prev, index: Math.min(prev.index + 1, prev.items.length) }));
+                    return;
+                }
+                setReviewQueue(prev => ({ ...prev, busy: true }));
+                try {
+                    await api('/api/vault/memories/batch', 'POST', { ids: [cur.id], action: 'verify' });
+                    if (mode === 'verify_lock') {
+                        await api('/api/vault/memories/batch', 'POST', { ids: [cur.id], action: 'lock' });
+                    }
+                    message.success(mode === 'verify_lock' ? `已核验并锁定 ${cur.slug}` : `已确认核验 ${cur.slug}`);
+                    setReviewQueue(prev => {
+                        const nextItems = prev.items.filter(x => x.id !== cur.id);
+                        return { ...prev, busy: false, items: nextItems, index: Math.min(prev.index, Math.max(0, nextItems.length - 1)) };
+                    });
+                    loadSummary();
+                    loadMemories({ silent: true });
+                } catch (e) {
+                    message.error(e.message);
+                    setReviewQueue(prev => ({ ...prev, busy: false }));
+                }
+            };
+
+            useEffect(() => {
+                if (!reviewQueue.open) return;
+                const onKey = (e) => {
+                    const tag = (e.target && e.target.tagName) || '';
+                    if (tag === 'INPUT' || tag === 'TEXTAREA' || (e.target && e.target.isContentEditable)) return;
+                    if (e.key === 'v' || e.key === 'V') { e.preventDefault(); reviewQueueAct('verify'); }
+                    else if (e.key === 'l' || e.key === 'L') { e.preventDefault(); reviewQueueAct('verify_lock'); }
+                    else if (e.key === 'ArrowRight') { e.preventDefault(); reviewQueueAct('skip'); }
+                };
+                window.addEventListener('keydown', onKey);
+                return () => window.removeEventListener('keydown', onKey);
+            }, [reviewQueue]);
+
+            const submitMergeMemory = async () => {
+                if (!mergeModal.source || !mergeModal.targetId) {
+                    message.warning('请选择合并目标记忆');
+                    return;
+                }
+                setMergeModal(prev => ({ ...prev, saving: true }));
+                try {
+                    const res = await api('/api/vault/memories/merge', 'POST', {
+                        source_id: mergeModal.source.id,
+                        target_id: mergeModal.targetId
+                    });
+                    message.success(`已将 ${res.source.slug} 合并至 ${res.target.slug} 并建立自动重定向`);
+                    setMergeModal({ open: false, source: null, targetId: undefined, saving: false });
+                    if (res.target) openMemoryDetail(res.target);
+                    loadSummary();
+                    loadMemories();
+                } catch (e) {
+                    message.error(e.message);
+                    setMergeModal(prev => ({ ...prev, saving: false }));
+                }
             };
 
             const copyDynamicAgentRules = async () => {
@@ -2521,6 +2860,8 @@
                                         待复核
                                     </Tag>
                                 )}
+                                {r.status === 'archived' && <Tag color="default">已归档</Tag>}
+                                {r.status === 'superseded' && <Tag color="volcano">已替代{r.superseded_by ? ` → ${r.superseded_by}` : ''}</Tag>}
                                 <Tag color={catMeta(r.category).color}>{catMeta(r.category).label}</Tag>
                                 <a onClick={() => openMemoryDetail(r)} style={{ fontWeight: 600 }}>{r.title}</a>
                             </Space>
@@ -3045,6 +3386,11 @@
                     )}
                     <Button size="small" icon={<UIIcon name="HistoryOutlined" />} onClick={() => openMemoryRevisions(memoryDetail)}>历史版本</Button>
                     <Button size="small" icon={<UIIcon name="FileDoneOutlined" />} onClick={() => openArchiveDrawer(memoryDetail)}>归档记录</Button>
+                    {canManage && (
+                        <Button size="small" icon={<UIIcon name="MergeCellsOutlined" />} onClick={() => setMergeModal({ open: true, source: memoryDetail, targetId: undefined, saving: false })}>
+                            合并
+                        </Button>
+                    )}
                     <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(memoryDetail.content, '记忆正文')}>复制</Button>
                     {canManage && <Button size="small" type="primary" onClick={() => { const r = memoryDetail; setMemoryDetail(null); openMemoryModal('edit', r); }}>编辑</Button>}
                 </Space>
@@ -3172,9 +3518,11 @@
                                             name: a.agent_name,
                                             isWeb: false,
                                             badge: `${a.calls_count} 次`,
-                                            subLeft: a.last_project ? a.last_project : (a.last_action || 'MCP 客户端'),
+                                            subLeft: a.search_total > 0
+                                                ? `命中 ${(Number(a.search_hit_rate) || 0).toFixed(0)}%${a.auth_fail_count > 0 ? ` · 鉴权拒 ${a.auth_fail_count}` : ''}`
+                                                : (a.last_project ? a.last_project : (a.last_action || 'MCP 客户端')),
                                             subRight: fmtTime(a.last_at).slice(5, 16),
-                                            onClick: () => a.last_project ? openBootstrapDrawer(a.last_project, 'backend_go') : jumpManage('tokens')
+                                            onClick: () => openAgentDrilldown(a)
                                         })),
                                         {
                                             key: 'web_cli',
@@ -3270,14 +3618,28 @@
                                                     </div>
                                                 </div>
 
-                                                <div className="ck-kpi" style={{ cursor: 'pointer' }} onClick={() => openInsightsDrawer(30)}>
+                                                <div className="ck-kpi" style={{ cursor: 'pointer' }} onClick={() => openInsightsDrawer(30, 'overview')}>
                                                     <div className="ck-kpi-label">
                                                         <span>近 30 天检索命中率</span>
                                                         <span>{ins.search_total || 0} 次检索</span>
                                                     </div>
-                                                    <div className="ck-kpi-val">{hitRateStr}</div>
+                                                    <div className="ck-kpi-val" style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+                                                        <span>{hitRateStr}</span>
+                                                        {ins.search_total_7d > 0 && (
+                                                            <span style={{ fontSize: 12, fontWeight: 400, color: 'var(--color-text-tertiary)' }}>
+                                                                近7天 {(Number(ins.search_hit_rate_7d) || 0).toFixed(1)}%
+                                                            </span>
+                                                        )}
+                                                    </div>
                                                     <div className="ck-bar-track">
                                                         <div className="ck-bar-fill" style={{ width: hitRateNum + '%' }} />
+                                                    </div>
+                                                    <div className="ck-kpi-sub">
+                                                        <span>有效 {ins.search_total > 0 ? (Number(ins.effective_hit_rate) || 0).toFixed(0) + '%' : '-'}</span>
+                                                        <span>·</span>
+                                                        <span>采用 {ins.search_total > 0 ? (Number(ins.search_adoption_rate) || 0).toFixed(0) + '%' : '-'}</span>
+                                                        <span>·</span>
+                                                        <span>同义词 {summary ? (summary.synonyms_count || 0) : '-'}</span>
                                                     </div>
                                                 </div>
 
@@ -3306,7 +3668,7 @@
                                                         <span>{todoTotal === 0 ? '全部清零' : `${todoTotal} 项`}</span>
                                                     </div>
                                                     <div className="ck-kpi-sub">
-                                                        <a onClick={() => jumpManage('memories', () => setMemoryQuickFilter('agent'))}>待复核 {summary ? (summary.needs_review_memories_count || 0) : 0}</a>
+                                                        <a onClick={() => canManage ? openReviewQueue() : jumpManage('memories', () => setMemoryQuickFilter('needs_review'))}>待复核 {summary ? (summary.needs_review_memories_count || 0) : 0}</a>
                                                         <span>·</span>
                                                         <a onClick={() => jumpManage('memories', () => setMemoryQuickFilter('flagged'))}>存疑 {summary ? summary.open_flags_count : 0}</a>
                                                         <span>·</span>
@@ -3736,16 +4098,29 @@
                                                                     onChange={setMemoryQuickFilter}
                                                                     options={[
                                                                         { value: 'all', label: '全部' },
+                                                                        { value: 'needs_review', label: summary && summary.needs_review_memories_count > 0 ? `待复核 (${summary.needs_review_memories_count})` : '待复核' },
                                                                         { value: 'flagged', label: summary && summary.open_flags_count > 0 ? `存疑 (${summary.open_flags_count})` : '存疑' },
                                                                         { value: 'locked', label: '已锁定' },
                                                                         { value: 'agent', label: 'Agent 写入' }
+                                                                    ]}
+                                                                />
+                                                                <Select
+                                                                    size="middle"
+                                                                    style={{ width: isMobile ? '48%' : 108 }}
+                                                                    value={memoryStatusFilter}
+                                                                    onChange={setMemoryStatusFilter}
+                                                                    options={[
+                                                                        { value: 'active', label: '活跃记忆' },
+                                                                        { value: 'superseded', label: '已替代' },
+                                                                        { value: 'archived', label: '已归档' },
+                                                                        { value: 'all', label: '全部状态' }
                                                                     ]}
                                                                 />
                                                                 <Input
                                                                     allowClear
                                                                     prefix={<UIIcon name="SearchOutlined" />}
                                                                     placeholder="搜索标识、标题、摘要或正文..."
-                                                                    style={{ width: isMobile ? '100%' : 220 }}
+                                                                    style={{ width: isMobile ? '100%' : 210 }}
                                                                     value={memoryQuery}
                                                                     onChange={e => setMemoryQuery(e.target.value)}
                                                                 />
@@ -3768,10 +4143,15 @@
                                                                 />
                                                             </div>
                                                             <Space size={6} wrap>
+                                                                {canManage && summary && summary.needs_review_memories_count > 0 && (
+                                                                    <Button type="default" icon={<UIIcon name="CheckCircleOutlined" />} onClick={openReviewQueue}>
+                                                                        快速复核 ({summary.needs_review_memories_count})
+                                                                    </Button>
+                                                                )}
                                                                 <Button icon={<UIIcon name="RocketOutlined" />} onClick={() => openBootstrapDrawer()}>
                                                                     开工预览
                                                                 </Button>
-                                                                <Button icon={<UIIcon name="BarChartOutlined" />} onClick={() => openInsightsDrawer(30)}>
+                                                                <Button icon={<UIIcon name="BarChartOutlined" />} onClick={() => openInsightsDrawer(30, 'overview')}>
                                                                     知识洞察
                                                                 </Button>
                                                                 <Button icon={<UIIcon name="SafetyCertificateOutlined" />} onClick={() => openAuditDrawer(60)}>
@@ -3787,6 +4167,22 @@
                                                                 )}
                                                             </Space>
                                                         </div>
+                                                        {canManage && selectedMemoryIds.length > 0 && (
+                                                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '8px 12px', marginBottom: 10, background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
+                                                                <span style={{ fontSize: 13 }}>已选中 <strong>{selectedMemoryIds.length}</strong> 条记忆</span>
+                                                                <Space size={6} wrap>
+                                                                    <Button size="small" type="primary" ghost loading={batchBusy} onClick={() => runBatchMemories('verify')}>批量核验</Button>
+                                                                    <Button size="small" loading={batchBusy} onClick={() => runBatchMemories('lock')}>批量锁定</Button>
+                                                                    <Button size="small" loading={batchBusy} onClick={() => runBatchMemories('unlock')}>批量解锁</Button>
+                                                                    <Button size="small" loading={batchBusy} onClick={() => setBatchTagModal({ open: true, tag: '' })}>批量加标签</Button>
+                                                                    <Popconfirm title={`确认归档所选 ${selectedMemoryIds.length} 条记忆？（归档后默认不参与日常检索，可随时恢复活跃）`} onConfirm={() => runBatchMemories('archive')}>
+                                                                        <Button size="small" loading={batchBusy}>批量归档</Button>
+                                                                    </Popconfirm>
+                                                                    <Button size="small" loading={batchBusy} onClick={() => runBatchMemories('activate')}>恢复活跃</Button>
+                                                                    <Button size="small" type="link" onClick={() => setSelectedMemoryIds([])}>取消选中</Button>
+                                                                </Space>
+                                                            </div>
+                                                        )}
                                                         {isMobile ? (
                                                             memoriesLoading ? <div style={{ textAlign: 'center', padding: 24 }}><Spin /></div> :
                                                             memories.length === 0 ? <Empty description="暂无匹配记忆" /> : (
@@ -3797,7 +4193,9 @@
                                                                                 {r.pinned && <Tag color="gold">置顶</Tag>}
                                                                                 {r.locked && <Tag color="red" icon={<UIIcon name="LockOutlined" />}>已锁定</Tag>}
                                                                                 {r.open_flags_count > 0 && <Tag color="warning" icon={<UIIcon name="FlagOutlined" />}>存疑 {r.open_flags_count}</Tag>}
-                                                                                <Tag color={catMeta(r.category).color}>{catMeta(r.category).label}</Tag>
+                                                                                {r.status === 'archived' && <Tag color="default">已归档</Tag>}
+                                {r.status === 'superseded' && <Tag color="volcano">已替代{r.superseded_by ? ` → ${r.superseded_by}` : ''}</Tag>}
+                                <Tag color={catMeta(r.category).color}>{catMeta(r.category).label}</Tag>
                                                                                 <strong onClick={() => openMemoryDetail(r)}>{r.title}</strong>
                                                                             </Space>
                                                                             <Space size={6} wrap>
@@ -3833,6 +4231,10 @@
                                                                 loading={memoriesLoading}
                                                                 dataSource={memories}
                                                                 columns={memoryColumns}
+                                                                rowSelection={canManage ? {
+                                                                    selectedRowKeys: selectedMemoryIds,
+                                                                    onChange: (keys) => setSelectedMemoryIds(keys)
+                                                                } : undefined}
                                                                 scroll={{ x: 850 }}
                                                                 pagination={{ defaultPageSize: 15, hideOnSinglePage: true }}
                                                                 locale={{ emptyText: <Empty description="暂无共享记忆，适合沉淀项目档案、开发规范与个人偏好" /> }}
@@ -3869,6 +4271,15 @@
                                                                 />
                                                             </div>
                                                             <Space size={6} wrap>
+                                                                <Button
+                                                                    type="primary"
+                                                                    ghost
+                                                                    icon={<UIIcon name="CopyOutlined" />}
+                                                                    onClick={() => copyText('请调用 home-vault 的 get_prompt(name="inbox-daily-distill") 批量提炼待处理收件箱线索，过滤空噪声并将有价值结论合并入记忆库。', 'AI 批量提炼口令')}
+                                                                >
+                                                                    AI 批量提炼口令
+                                                                </Button>
+                                                                <Button icon={<UIIcon name="LinkOutlined" />} onClick={() => setQuickCaptureGuideOpen(true)}>随手记 / 书签</Button>
                                                                 <Button icon={<UIIcon name="ReloadOutlined" />} onClick={loadInbox}>刷新</Button>
                                                                 <Button icon={<UIIcon name="SettingOutlined" />} onClick={() => setHookGuideOpen(true)}>Hook 接入</Button>
                                                             </Space>
@@ -4636,6 +5047,12 @@
                                 <Space size={6} wrap style={{ marginBottom: 12 }}>
                                     <span className="code-pill">{memoryDetail.slug}</span>
                                     <Tag color={catMeta(memoryDetail.category).color}>{catMeta(memoryDetail.category).label}</Tag>
+                                    {memoryDetail.status === 'archived' && <Tag color="default">已归档</Tag>}
+                                    {memoryDetail.status === 'superseded' && (
+                                        <Tag color="volcano" style={{ cursor: memoryDetail.superseded_by ? 'pointer' : 'default' }} onClick={() => memoryDetail.superseded_by && openMemoryDetail({ slug: memoryDetail.superseded_by, title: memoryDetail.superseded_by })}>
+                                            已替代{memoryDetail.superseded_by ? ` → ${memoryDetail.superseded_by}` : ''}
+                                        </Tag>
+                                    )}
                                     {memoryDetail.pinned && <Tag color="gold">置顶</Tag>}
                                     {memoryDetail.locked && <Tag color="red" icon={<UIIcon name="LockOutlined" />}>已锁定（禁止 Agent 覆写）</Tag>}
                                     {renderActorTag(memoryDetail.updated_by_type, memoryDetail.updated_by)}
@@ -4701,6 +5118,45 @@
                                 {memoryViewMode === 'rendered'
                                     ? <SafeMarkdownView content={memoryDetail.content} />
                                     : <div className="mem-raw-box">{memoryDetail.content || '（无正文）'}</div>}
+                                {(memoryLinks.out.length > 0 || memoryLinks.back.length > 0) && (
+                                    <div style={{ marginTop: 14, padding: '10px 12px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
+                                        <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>[[slug]] 双向链接图谱（一跳关联）</div>
+                                        {memoryLinks.out.length > 0 && (
+                                            <div style={{ marginBottom: memoryLinks.back.length > 0 ? 6 : 0 }}>
+                                                <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginRight: 6 }}>引用出链：</span>
+                                                <Space size={[4, 4]} wrap>
+                                                    {memoryLinks.out.map(lk => (
+                                                        <Tag
+                                                            key={'out:' + lk.slug}
+                                                            color={lk.exists ? 'blue' : 'red'}
+                                                            style={{ cursor: lk.exists ? 'pointer' : 'default' }}
+                                                            onClick={() => lk.exists && openMemoryDetail({ slug: lk.slug, title: lk.title || lk.slug })}
+                                                        >
+                                                            {lk.slug}{!lk.exists ? ' (死链)' : ''}
+                                                        </Tag>
+                                                    ))}
+                                                </Space>
+                                            </div>
+                                        )}
+                                        {memoryLinks.back.length > 0 && (
+                                            <div>
+                                                <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginRight: 6 }}>反向入链：</span>
+                                                <Space size={[4, 4]} wrap>
+                                                    {memoryLinks.back.map(lk => (
+                                                        <Tag
+                                                            key={'back:' + lk.slug}
+                                                            color="green"
+                                                            style={{ cursor: 'pointer' }}
+                                                            onClick={() => openMemoryDetail({ slug: lk.slug, title: lk.title || lk.slug })}
+                                                        >
+                                                            {lk.slug}
+                                                        </Tag>
+                                                    ))}
+                                                </Space>
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
                                 <div style={{ marginTop: 16, fontSize: 12, color: 'var(--color-text-tertiary)' }}>
                                     最后更新：{fmtTime(memoryDetail.updated_at)}
                                     {memoryDetail.updated_by ? ` · 来源：${memoryDetail.updated_by_type === 'agent_token' ? 'Agent ' : ''}${memoryDetail.updated_by}` : ''}
@@ -4845,11 +5301,20 @@
                                                     <span className="code-pill">{f.slug}</span>
                                                     <strong>{f.title}</strong>
                                                 </Space>
-                                                <Space size={4}>
+                                                <Space size={4} wrap>
                                                     {f.check === 'append_bloat' && canManage && (
                                                         <Tooltip title="把日期段落机械移入归档记录，正文保留结论，可随时从历史版本回滚">
                                                             <Button size="small" type="primary" ghost onClick={() => openArchiveModal(f)}>归档旧段落</Button>
                                                         </Tooltip>
+                                                    )}
+                                                    {f.check === 'append_bloat' && (
+                                                        <Button
+                                                            size="small"
+                                                            icon={<UIIcon name="CopyOutlined" />}
+                                                            onClick={() => copyText(`请调用 home-vault 的 get_prompt(name="memory-compact-split", arguments={"slug":"${f.slug}"}) 为记忆 ${f.slug} 生成按主题拆篇瘦身方案。`, 'AI 拆篇瘦身口令')}
+                                                        >
+                                                            AI 拆篇口令
+                                                        </Button>
                                                     )}
                                                     <Button size="small" onClick={() => { setAuditDrawer(prev => ({ ...prev, open: false })); openMemoryDetail({ id: f.memory_id, slug: f.slug, title: f.title }); }}>
                                                         查看处理
@@ -5555,133 +6020,602 @@
                         </div>
                     </Drawer>
 
-                    {/* 知识库洞察抽屉（0 命中搜索词 / 命中率 / 高频记忆 / 多 Agent 活跃度） */}
+                    {/* 知识库洞察、同义词、语义向量与实机漂移巡检抽屉 */}
                     <Drawer
                         title={
                             <Space size={8}>
                                 <UIIcon name="BarChartOutlined" />
-                                <span>知识库检索洞察与多 Agent 协作看板</span>
+                                <span>知识库检索洞察与治理引擎</span>
                             </Space>
                         }
                         open={insightsDrawer.open}
                         onClose={() => setInsightsDrawer(prev => ({ ...prev, open: false }))}
-                        width={isMobile ? '100vw' : 760}
+                        width={isMobile ? '100vw' : 820}
                         extra={
-                            <Segmented
-                                size="small"
-                                value={insightsDrawer.days}
-                                options={[
-                                    { value: 7, label: '近 7 天' },
-                                    { value: 30, label: '近 30 天' },
-                                    { value: 90, label: '近 90 天' }
-                                ]}
-                                onChange={d => loadInsightsData(d)}
-                            />
+                            insightsDrawer.tab === 'overview' ? (
+                                <Segmented
+                                    size="small"
+                                    value={insightsDrawer.days}
+                                    options={[
+                                        { value: 7, label: '近 7 天' },
+                                        { value: 30, label: '近 30 天' },
+                                        { value: 90, label: '近 90 天' }
+                                    ]}
+                                    onChange={d => loadInsightsData(d)}
+                                />
+                            ) : null
                         }
                     >
-                        {insightsDrawer.loading ? (
-                            <div style={{ textAlign: 'center', padding: 40 }}><Spin /></div>
-                        ) : insightsDrawer.data && (() => {
-                            const ins = insightsDrawer.data;
-                            const zeros = Array.isArray(ins.zero_hit_queries) ? ins.zero_hit_queries : [];
-                            const tops = Array.isArray(ins.top_read_memories) ? ins.top_read_memories : [];
-                            const agents = Array.isArray(ins.agent_activity) ? ins.agent_activity : [];
-                            const hitRateStr = ins.search_total > 0 ? (Number(ins.search_hit_rate) || 0).toFixed(1) + '%' : '-';
-                            return (
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                                    <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr 1fr' : 'repeat(4, 1fr)', gap: 8 }}>
-                                        <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
-                                            <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>近 {ins.days} 天检索次数</div>
-                                            <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}>{ins.search_total}</div>
-                                        </div>
-                                        <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
-                                            <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>检索命中率</div>
-                                            <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}>{hitRateStr}</div>
-                                        </div>
-                                        <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
-                                            <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>0 命中搜索词</div>
-                                            <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2, color: zeros.length > 0 ? 'var(--color-warning)' : undefined }}>{zeros.length} 个</div>
-                                        </div>
-                                        <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
-                                            <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>活跃 Agent</div>
-                                            <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}>{agents.length} 个</div>
-                                        </div>
-                                    </div>
+                        <Tabs
+                            activeKey={insightsDrawer.tab || 'overview'}
+                            onChange={(k) => {
+                                setInsightsDrawer(prev => ({ ...prev, tab: k }));
+                                if (k === 'synonyms') loadSynonyms();
+                                if (k === 'embedding') loadEmbeddingConfig();
+                            }}
+                            items={[
+                                {
+                                    key: 'overview',
+                                    label: '检索洞察',
+                                    children: insightsDrawer.loading ? (
+                                        <div style={{ textAlign: 'center', padding: 40 }}><Spin /></div>
+                                    ) : insightsDrawer.data && (() => {
+                                        const ins = insightsDrawer.data;
+                                        const zeros = Array.isArray(ins.zero_hit_queries) ? ins.zero_hit_queries : [];
+                                        const ignored = Array.isArray(ins.ignored_zero_hits) ? ins.ignored_zero_hits : [];
+                                        const tops = Array.isArray(ins.top_read_memories) ? ins.top_read_memories : [];
+                                        const agents = Array.isArray(ins.agent_activity) ? ins.agent_activity : [];
+                                        const hitRateStr = ins.search_total > 0 ? (Number(ins.search_hit_rate) || 0).toFixed(1) + '%' : '-';
+                                        const hit7dStr = ins.search_total_7d > 0 ? (Number(ins.search_hit_rate_7d) || 0).toFixed(1) + '%' : '-';
+                                        const effStr = ins.search_total > 0 ? (Number(ins.effective_hit_rate) || 0).toFixed(1) + '%' : '-';
+                                        const adoptStr = ins.search_total > 0 ? (Number(ins.search_adoption_rate) || 0).toFixed(1) + '%' : '-';
+                                        return (
+                                            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                                                <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr 1fr' : 'repeat(3, 1fr)', gap: 8 }}>
+                                                    <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                                        <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>近 {ins.days} 天原始命中率（{ins.search_total} 次）</div>
+                                                        <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}>{hitRateStr}</div>
+                                                    </div>
+                                                    <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                                        <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>近 7 天命中率（{ins.search_total_7d || 0} 次）</div>
+                                                        <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}>{hit7dStr}</div>
+                                                    </div>
+                                                    <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                                        <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>30s 会话去重有效命中率</div>
+                                                        <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}>{effStr}</div>
+                                                    </div>
+                                                    <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                                        <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>60s 详情点击采用率</div>
+                                                        <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}>{adoptStr}</div>
+                                                    </div>
+                                                    <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                                        <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>待治理 0 命中词</div>
+                                                        <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2, color: zeros.length > 0 ? 'var(--color-warning)' : undefined }}>{zeros.length} 个</div>
+                                                    </div>
+                                                    <div style={{ background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                                        <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>活跃 Agent</div>
+                                                        <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}>{agents.length} 个</div>
+                                                    </div>
+                                                </div>
 
-                                    <div>
-                                        <Divider orientation="left" style={{ margin: '6px 0 10px' }}>① 0 命中搜索词（补别名 / 补文档盲区）</Divider>
-                                        {zeros.length === 0 ? (
-                                            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无 0 命中搜索词，检索覆盖良好" />
-                                        ) : (
-                                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                                                {zeros.map((z, idx) => (
-                                                    <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
-                                                        <Space size={6} wrap>
-                                                            <span className="code-pill">{z.query}</span>
-                                                            <Tag color="warning">0 命中 {z.count} 次</Tag>
-                                                            {z.last_actor && <Tag color="purple">{z.last_actor}</Tag>}
-                                                            <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>{fmtTime(z.last_at)}</span>
-                                                        </Space>
-                                                        <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(z.query, '搜索词（可贴入记忆别名）')}>
-                                                            复制词
+                                                <div>
+                                                    <Divider orientation="left" style={{ margin: '6px 0 10px' }}>① 0 命中搜索词（一键绑别名 / 加同义词 / 忽略噪声）</Divider>
+                                                    {zeros.length === 0 ? (
+                                                        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无待处理 0 命中搜索词，检索覆盖良好" />
+                                                    ) : (
+                                                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                                            {zeros.map((z, idx) => (
+                                                                <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
+                                                                    <Space size={6} wrap>
+                                                                        <span className="code-pill">{z.query}</span>
+                                                                        <Tag color="warning">0 命中 {z.count} 次</Tag>
+                                                                        {z.now_covered && <Tag color="success">新引擎已覆盖</Tag>}
+                                                                        {z.last_actor && <Tag color="purple">{z.last_actor}</Tag>}
+                                                                        <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>{fmtTime(z.last_at)}</span>
+                                                                    </Space>
+                                                                    <Space size={4} wrap>
+                                                                        {canManage && (
+                                                                            <Button size="small" type="primary" ghost onClick={() => setBindAliasModal({ open: true, query: z.query, memoryId: undefined, saving: false })}>
+                                                                                绑定别名
+                                                                            </Button>
+                                                                        )}
+                                                                        {canManage && (
+                                                                            <Button size="small" onClick={() => {
+                                                                                setSynonymForm({ id: '', group_name: z.query, terms: [z.query], enabled: true, saving: false });
+                                                                                setInsightsDrawer(p => ({ ...p, tab: 'synonyms' }));
+                                                                                loadSynonyms();
+                                                                            }}>
+                                                                                加同义词
+                                                                            </Button>
+                                                                        )}
+                                                                        {canManage && (
+                                                                            <Button size="small" onClick={() => ignoreZeroHitQuery(z.query)}>忽略</Button>
+                                                                        )}
+                                                                        <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(z.query, '搜索词')} />
+                                                                    </Space>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                                    {ignored.length > 0 && (
+                                                        <div style={{ marginTop: 8, fontSize: 12, color: 'var(--color-text-tertiary)' }}>
+                                                            已忽略噪声词（{ignored.length}）：
+                                                            <Space size={[4, 4]} wrap style={{ marginLeft: 4 }}>
+                                                                {ignored.map(ig => (
+                                                                    <Tag key={ig.query_lower} closable={canManage} onClose={(e) => { e.preventDefault(); unignoreZeroHitQuery(ig.query_raw); }}>
+                                                                        {ig.query_raw}
+                                                                    </Tag>
+                                                                ))}
+                                                            </Space>
+                                                        </div>
+                                                    )}
+                                                </div>
+
+                                                <div>
+                                                    <Divider orientation="left" style={{ margin: '6px 0 10px' }}>② 高频读取记忆 Top 10</Divider>
+                                                    {tops.length === 0 ? (
+                                                        <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>暂无被 Agent 读取过的记忆记录</div>
+                                                    ) : (
+                                                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                                            {tops.map(m => (
+                                                                <div
+                                                                    key={m.id}
+                                                                    style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px', cursor: 'pointer' }}
+                                                                    onClick={() => { setInsightsDrawer(p => ({ ...p, open: false })); openMemoryDetail({ id: m.id, slug: m.slug, title: m.title }); }}
+                                                                >
+                                                                    <Space size={6} wrap>
+                                                                        <span className="code-pill">{m.slug}</span>
+                                                                        <strong>{m.title}</strong>
+                                                                        {m.needs_review && <Tag color="orange">待复核</Tag>}
+                                                                    </Space>
+                                                                    <Space size={6}>
+                                                                        <Tag color="blue">被读 {m.read_count} 次</Tag>
+                                                                        {m.last_read_at && <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>{fmtTime(m.last_read_at)}</span>}
+                                                                    </Space>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                                </div>
+
+                                                <div>
+                                                    <Divider orientation="left" style={{ margin: '6px 0 10px' }}>③ 多 Agent 协作活跃度与单端检索质量（点击下钻）</Divider>
+                                                    {agents.length === 0 ? (
+                                                        <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>近 {ins.days} 天暂无 Agent 调用记录</div>
+                                                    ) : (
+                                                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                                            {agents.map(a => (
+                                                                <div
+                                                                    key={a.agent_name}
+                                                                    style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px', cursor: 'pointer' }}
+                                                                    onClick={() => openAgentDrilldown(a)}
+                                                                >
+                                                                    <Space size={6} wrap>
+                                                                        <Tag color={a.agent_name === 'unknown' ? 'red' : 'purple'}>{a.agent_name}</Tag>
+                                                                        <Tag>{a.calls_count} 次调用</Tag>
+                                                                        {a.search_total > 0 && <Tag color={a.search_hit_rate >= 80 ? 'green' : 'orange'}>检索命中 {(Number(a.search_hit_rate) || 0).toFixed(0)}% ({a.search_total})</Tag>}
+                                                                        {a.auth_fail_count > 0 && <Tag color="red">鉴权失败 {a.auth_fail_count}</Tag>}
+                                                                        {a.last_project && <span className="code-pill">{a.last_project}</span>}
+                                                                    </Space>
+                                                                    <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>{fmtTime(a.last_at)}</span>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        );
+                                    })()
+                                },
+                                {
+                                    key: 'synonyms',
+                                    label: `同义词词典 (${synonyms.length})`,
+                                    children: (
+                                        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                                            <Alert type="info" showIcon message="检索触发同义词组内任一词时，会自动将同组中英文别名以较低权重并入召回（不影响精确匹配置顶），彻底解决跨语种 0 命中。" />
+                                            {canManage && (
+                                                <div style={{ padding: 12, background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
+                                                    <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 8 }}>{synonymForm.id ? '编辑同义词组' : '新增同义词组'}</div>
+                                                    <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 2fr', gap: 8, marginBottom: 8 }}>
+                                                        <Input
+                                                            placeholder="分组名（如：软路由与网关）"
+                                                            value={synonymForm.group_name}
+                                                            onChange={e => setSynonymForm(p => ({ ...p, group_name: e.target.value }))}
+                                                        />
+                                                        <Select
+                                                            mode="tags"
+                                                            style={{ width: '100%' }}
+                                                            placeholder="输入同义词后回车（至少 2 个，如 软路由, openclash, mihomo）"
+                                                            value={synonymForm.terms}
+                                                            onChange={vals => setSynonymForm(p => ({ ...p, terms: vals }))}
+                                                        />
+                                                    </div>
+                                                    <Space size={8}>
+                                                        <Button type="primary" size="small" loading={synonymForm.saving} onClick={saveSynonymGroup}>
+                                                            {synonymForm.id ? '保存修改' : '添加词组'}
                                                         </Button>
-                                                    </div>
-                                                ))}
+                                                        {synonymForm.id && (
+                                                            <Button size="small" onClick={() => setSynonymForm({ id: '', group_name: '', terms: [], enabled: true, saving: false })}>取消编辑</Button>
+                                                        )}
+                                                    </Space>
+                                                </div>
+                                            )}
+                                            {synonymsLoading ? <div style={{ textAlign: 'center', padding: 24 }}><Spin /></div> : (
+                                                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                                    {synonyms.map(g => (
+                                                        <div key={g.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '8px 10px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
+                                                            <div style={{ flex: 1, minWidth: 200 }}>
+                                                                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>{g.group_name}</div>
+                                                                <Space size={[4, 4]} wrap>
+                                                                    {(g.terms || []).map(t => <Tag key={t}>{t}</Tag>)}
+                                                                </Space>
+                                                            </div>
+                                                            {canManage && (
+                                                                <Space size={6}>
+                                                                    <Switch size="small" checked={g.enabled} onChange={() => toggleSynonymEnabled(g)} />
+                                                                    <Button size="small" onClick={() => setSynonymForm({ id: g.id, group_name: g.group_name, terms: g.terms || [], enabled: g.enabled, saving: false })}>编辑</Button>
+                                                                    <Popconfirm title="确认删除该同义词组？" onConfirm={() => deleteSynonymGroup(g.id)}>
+                                                                        <Button size="small" danger icon={<UIIcon name="DeleteOutlined" />} />
+                                                                    </Popconfirm>
+                                                                </Space>
+                                                            )}
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
+                                        </div>
+                                    )
+                                },
+                                {
+                                    key: 'embedding',
+                                    label: '语义向量 (RRF)',
+                                    children: embeddingState.loading ? <div style={{ textAlign: 'center', padding: 32 }}><Spin /></div> : (
+                                        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                                            <Alert
+                                                type="info"
+                                                showIcon
+                                                message="纯 Go + SQLite 本地向量混合检索（零外部向量库）"
+                                                description="向量以 float32 二进制存在 agent_vault.db，内存中 <1ms 完成余弦相似度扫描并与 FTS5 做 RRF 融合；兼容 OpenAI / 硅基流动（如 BAAI/bge-m3）/ 本机 Ollama。若 API 超时或不可用，自动无感降级纯 FTS5。"
+                                            />
+                                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : 'repeat(3, 1fr)', gap: 8 }}>
+                                                <div style={{ padding: '8px 10px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
+                                                    <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>向量索引覆盖</div>
+                                                    <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}>{embeddingState.indexed_count} / {embeddingState.total_active}</div>
+                                                </div>
+                                                <div style={{ padding: '8px 10px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
+                                                    <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>API Key 状态</div>
+                                                    <div style={{ fontSize: 14, fontWeight: 600, marginTop: 4 }}>{embeddingState.has_api_key ? '已加密存储 / 环境变量' : '未配置（本机 Ollama 可留空）'}</div>
+                                                </div>
+                                                <div style={{ padding: '8px 10px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
+                                                    <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>最近同步</div>
+                                                    <div style={{ fontSize: 13, marginTop: 4 }}>{embeddingState.last_sync_at ? fmtTime(embeddingState.last_sync_at) : '-'}</div>
+                                                </div>
                                             </div>
-                                        )}
-                                    </div>
+                                            {embeddingState.last_error && (
+                                                <Alert type="warning" showIcon message="最近一次向量调用异常" description={embeddingState.last_error} />
+                                            )}
+                                            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: 12, background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
+                                                <Space size={10}>
+                                                    <Switch checked={embeddingState.enabled} disabled={!canManage} onChange={v => setEmbeddingState(p => ({ ...p, enabled: v }))} />
+                                                    <span style={{ fontWeight: 600 }}>启用 SQLite 向量混合检索（RRF 融合）</span>
+                                                </Space>
+                                                <div>
+                                                    <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginBottom: 4 }}>OpenAI 兼容 API Base（如 https://api.siliconflow.cn/v1 或 http://127.0.0.1:11434/v1）</div>
+                                                    <Input disabled={!canManage} value={embeddingState.api_base} onChange={e => setEmbeddingState(p => ({ ...p, api_base: e.target.value }))} placeholder="https://api.siliconflow.cn/v1" />
+                                                </div>
+                                                <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 8 }}>
+                                                    <div>
+                                                        <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginBottom: 4 }}>模型名（如 BAAI/bge-m3 / text-embedding-3-small）</div>
+                                                        <Input disabled={!canManage} value={embeddingState.model} onChange={e => setEmbeddingState(p => ({ ...p, model: e.target.value }))} placeholder="BAAI/bge-m3" />
+                                                    </div>
+                                                    <div>
+                                                        <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginBottom: 4 }}>API Key（留空保持不变，加密落盘永不回显）</div>
+                                                        <Input.Password disabled={!canManage} value={embeddingState.api_key} onChange={e => setEmbeddingState(p => ({ ...p, api_key: e.target.value }))} placeholder={embeddingState.has_api_key ? '已保存，留空不修改' : 'sk-...'} />
+                                                    </div>
+                                                </div>
+                                                <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 8 }}>
+                                                    <div>
+                                                        <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginBottom: 4 }}>请求超时（毫秒，500~30000）</div>
+                                                        <InputNumber disabled={!canManage} min={500} max={30000} style={{ width: '100%' }} value={embeddingState.timeout_ms} onChange={v => setEmbeddingState(p => ({ ...p, timeout_ms: v }))} />
+                                                    </div>
+                                                    <div>
+                                                        <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginBottom: 4 }}>最低余弦相似度阈值（0.05~0.95）</div>
+                                                        <InputNumber disabled={!canManage} min={0.05} max={0.95} step={0.05} style={{ width: '100%' }} value={embeddingState.min_score} onChange={v => setEmbeddingState(p => ({ ...p, min_score: v }))} />
+                                                    </div>
+                                                </div>
+                                                {canManage && (
+                                                    <Space size={8} wrap>
+                                                        <Button type="primary" loading={embeddingState.saving} onClick={saveEmbeddingConfig}>保存配置</Button>
+                                                        <Button loading={embeddingState.reindexing} disabled={!embeddingState.enabled} onClick={runEmbeddingReindex}>立即同步全量向量索引</Button>
+                                                        {embeddingState.has_api_key && (
+                                                            <Checkbox checked={embeddingState.clear_api_key} onChange={e => setEmbeddingState(p => ({ ...p, clear_api_key: e.target.checked }))}>清除已保存密钥</Checkbox>
+                                                        )}
+                                                    </Space>
+                                                )}
+                                            </div>
+                                        </div>
+                                    )
+                                },
+                                {
+                                    key: 'drift',
+                                    label: '实机漂移巡检',
+                                    children: (
+                                        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                                            <Alert
+                                                type="info"
+                                                showIcon
+                                                message="实机监听端口与服务器档案/记忆自动交叉核验"
+                                                description="自动识别宿主机（localhost / SERVER_STATUS_DOMAIN / 带 home、local、vault 标签的资产），对比登记服务端口与实机监听端口；开启自动吹哨后会给受影响的关联记忆挂一条去重的 [auto_drift] 存疑标记（每日定时日报前也会自动巡检）。"
+                                            />
+                                            {canManage && (
+                                                <Space size={8} wrap>
+                                                    <Button loading={driftState.loading} onClick={() => runDriftScan(false)}>仅扫描预览</Button>
+                                                    <Button type="primary" loading={driftState.loading} onClick={() => runDriftScan(true)}>扫描并自动吹哨</Button>
+                                                </Space>
+                                            )}
+                                            {driftState.report && (
+                                                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                                                    <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>
+                                                        扫描时间：{fmtTime(driftState.report.scanned_at)} · 本机资产 {driftState.report.local_servers} 台 · 实机监听端口 {driftState.report.active_ports_count} 个 · 漂移 {driftState.report.drifts ? driftState.report.drifts.length : 0} 项 · 自动吹哨 {driftState.report.auto_flagged_count} 条
+                                                    </div>
+                                                    {(!driftState.report.drifts || driftState.report.drifts.length === 0) ? (
+                                                        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="未检测到登记服务端口漂移，档案与宿主机监听状态一致" />
+                                                    ) : (
+                                                        driftState.report.drifts.map((d, i) => (
+                                                            <div key={i} style={{ padding: '8px 10px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
+                                                                <Space size={6} wrap>
+                                                                    <Tag color="warning">端口 :{d.port}</Tag>
+                                                                    <span className="code-pill">{d.server_alias}</span>
+                                                                    <strong>{d.service_name}</strong>
+                                                                </Space>
+                                                                <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 4 }}>{d.message}</div>
+                                                                {Array.isArray(d.matched_memories) && d.matched_memories.length > 0 && (
+                                                                    <div style={{ marginTop: 6 }}>
+                                                                        <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)', marginRight: 6 }}>关联记忆：</span>
+                                                                        <Space size={[4, 4]} wrap>
+                                                                            {d.matched_memories.map(sl => (
+                                                                                <Tag key={sl} color="orange" style={{ cursor: 'pointer' }} onClick={() => { setInsightsDrawer(p => ({ ...p, open: false })); openMemoryDetail({ slug: sl, title: sl }); }}>
+                                                                                    {sl}
+                                                                                </Tag>
+                                                                            ))}
+                                                                        </Space>
+                                                                    </div>
+                                                                )}
+                                                            </div>
+                                                        ))
+                                                    )}
+                                                </div>
+                                            )}
+                                        </div>
+                                    )
+                                }
+                            ]}
+                        />
+                    </Drawer>
 
-                                    <div>
-                                        <Divider orientation="left" style={{ margin: '6px 0 10px' }}>② 高频读取记忆 Top 10</Divider>
-                                        {tops.length === 0 ? (
-                                            <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>暂无被 Agent 读取过的记忆记录</div>
-                                        ) : (
-                                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                                                {tops.map(m => (
-                                                    <div
-                                                        key={m.id}
-                                                        style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px', cursor: 'pointer' }}
-                                                        onClick={() => { setInsightsDrawer(p => ({ ...p, open: false })); openMemoryDetail({ id: m.id, slug: m.slug, title: m.title }); }}
-                                                    >
-                                                        <Space size={6} wrap>
-                                                            <span className="code-pill">{m.slug}</span>
-                                                            <strong>{m.title}</strong>
-                                                            {m.needs_review && <Tag color="orange">待复核</Tag>}
-                                                        </Space>
-                                                        <Space size={6}>
-                                                            <Tag color="blue">被读 {m.read_count} 次</Tag>
-                                                            {m.last_read_at && <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>{fmtTime(m.last_read_at)}</span>}
-                                                        </Space>
-                                                    </div>
-                                                ))}
-                                            </div>
-                                        )}
+                    {/* 单 Agent 行为与检索质量下钻抽屉（支持排查 unknown 鉴权拒绝与单端 0 命中） */}
+                    <Drawer
+                        title={agentDrawer.agent ? `接入端诊断：${agentDrawer.agent.agent_name}` : '接入端诊断'}
+                        open={agentDrawer.open}
+                        onClose={() => setAgentDrawer(prev => ({ ...prev, open: false }))}
+                        width={isMobile ? '100vw' : 680}
+                    >
+                        {agentDrawer.agent && (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                                <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr 1fr' : 'repeat(4, 1fr)', gap: 8 }}>
+                                    <div style={{ padding: '8px 10px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
+                                        <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>累计调用</div>
+                                        <div style={{ fontSize: 16, fontWeight: 600 }}>{agentDrawer.agent.calls_count}</div>
                                     </div>
-
+                                    <div style={{ padding: '8px 10px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
+                                        <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>检索命中率</div>
+                                        <div style={{ fontSize: 16, fontWeight: 600 }}>
+                                            {agentDrawer.agent.search_total > 0 ? `${(Number(agentDrawer.agent.search_hit_rate) || 0).toFixed(1)}%` : '-'}
+                                        </div>
+                                    </div>
+                                    <div style={{ padding: '8px 10px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
+                                        <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>0 命中次数</div>
+                                        <div style={{ fontSize: 16, fontWeight: 600 }}>{agentDrawer.agent.search_zero_hit || 0}</div>
+                                    </div>
+                                    <div style={{ padding: '8px 10px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
+                                        <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>鉴权拦截</div>
+                                        <div style={{ fontSize: 16, fontWeight: 600, color: agentDrawer.agent.auth_fail_count > 0 ? 'var(--color-danger)' : undefined }}>{agentDrawer.agent.auth_fail_count || 0}</div>
+                                    </div>
+                                </div>
+                                {Array.isArray(agentDrawer.agent.top_zero_hits) && agentDrawer.agent.top_zero_hits.length > 0 && (
                                     <div>
-                                        <Divider orientation="left" style={{ margin: '6px 0 10px' }}>③ 多 Agent 协作活跃度</Divider>
-                                        {agents.length === 0 ? (
-                                            <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>近 {ins.days} 天暂无 Agent 调用记录</div>
-                                        ) : (
+                                        <Divider orientation="left" style={{ margin: '4px 0 8px' }}>该端高频 0 命中搜索词</Divider>
+                                        <Space size={[6, 6]} wrap>
+                                            {agentDrawer.agent.top_zero_hits.map((z, idx) => (
+                                                <Tag key={idx} color="warning" style={{ cursor: canManage ? 'pointer' : 'default' }} onClick={() => canManage && setBindAliasModal({ open: true, query: z.query, memoryId: undefined, saving: false })}>
+                                                    {z.query} ({z.count})
+                                                </Tag>
+                                            ))}
+                                        </Space>
+                                    </div>
+                                )}
+                                <div>
+                                    <Divider orientation="left" style={{ margin: '4px 0 8px' }}>最近审计调用明细</Divider>
+                                    {agentDrawer.loading ? <div style={{ textAlign: 'center', padding: 24 }}><Spin /></div> : (
+                                        agentDrawer.logs.length === 0 ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无最近调用明细" /> : (
                                             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                                                {agents.map(a => (
-                                                    <div key={a.agent_name} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, padding: '8px 10px' }}>
-                                                        <Space size={6} wrap>
-                                                            <Tag color="purple">{a.agent_name}</Tag>
-                                                            <Tag>{a.calls_count} 次调用</Tag>
-                                                            {a.last_project && <span className="code-pill">{a.last_project}</span>}
-                                                            <span style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>最近：{a.last_action}</span>
-                                                        </Space>
-                                                        <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>{fmtTime(a.last_at)}</span>
+                                                {agentDrawer.logs.map(ev => (
+                                                    <div key={ev.id} style={{ padding: '6px 10px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6, fontSize: 12 }}>
+                                                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                                                            <Space size={6} wrap>
+                                                                <Tag color={ev.decision === 'allow' ? 'green' : 'red'}>{ev.decision === 'allow' ? '放行' : '拦截'}</Tag>
+                                                                <span className="mono">{ev.action}</span>
+                                                                {ev.target_name && <span className="code-pill">{ev.target_name}</span>}
+                                                            </Space>
+                                                            <span style={{ color: 'var(--color-text-tertiary)' }}>{fmtTime(ev.created_at)}</span>
+                                                        </div>
+                                                        <div style={{ color: 'var(--color-text-tertiary)', marginTop: 3 }}>
+                                                            IP: {ev.client_ip || '-'}{ev.reason ? ` · ${ev.reason}` : ''}
+                                                        </div>
                                                     </div>
                                                 ))}
                                             </div>
-                                        )}
+                                        )
+                                    )}
+                                </div>
+                            </div>
+                        )}
+                    </Drawer>
+
+                    {/* 0 命中词一键绑定记忆别名弹窗 */}
+                    <Modal
+                        title={`将「${bindAliasModal.query}」绑定到记忆别名`}
+                        open={bindAliasModal.open}
+                        onCancel={() => setBindAliasModal({ open: false, query: '', memoryId: undefined, saving: false })}
+                        onOk={submitBindAlias}
+                        confirmLoading={bindAliasModal.saving}
+                        okText="绑定别名"
+                        destroyOnClose
+                    >
+                        <div style={{ marginBottom: 10, fontSize: 13, color: 'var(--color-text-secondary)' }}>
+                            选择一条目标记忆，系统会自动将该检索词追加进其 <code>aliases</code> 并同步 FTS5 索引。
+                        </div>
+                        <Select
+                            showSearch
+                            optionFilterProp="label"
+                            style={{ width: '100%' }}
+                            placeholder="搜索并选择目标记忆..."
+                            value={bindAliasModal.memoryId}
+                            onChange={v => setBindAliasModal(p => ({ ...p, memoryId: v }))}
+                            options={(memories || []).map(m => ({ value: m.id, label: `${m.slug} — ${m.title}` }))}
+                        />
+                    </Modal>
+
+                    {/* 待复核记忆快速复核队列（类 PR Review，支持键盘 V 核验 / L 核验并锁定 / → 跳过） */}
+                    <Drawer
+                        title={`快速复核队列（剩余 ${reviewQueue.items.length} 条）`}
+                        open={reviewQueue.open}
+                        onClose={() => setReviewQueue(p => ({ ...p, open: false }))}
+                        width={isMobile ? '100vw' : 780}
+                        extra={
+                            <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>
+                                快捷键：V 核验 · L 核验并锁定 · → 跳过
+                            </span>
+                        }
+                    >
+                        {reviewQueue.loading ? (
+                            <div style={{ textAlign: 'center', padding: 40 }}><Spin /></div>
+                        ) : reviewQueue.items.length === 0 || !reviewQueue.items[reviewQueue.index] ? (
+                            <Empty description="全部待复核记忆已处理完毕！" />
+                        ) : (() => {
+                            const cur = reviewQueue.items[reviewQueue.index];
+                            return (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '8px 12px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
+                                        <Space size={6} wrap>
+                                            <Tag color="blue">{reviewQueue.index + 1} / {reviewQueue.items.length}</Tag>
+                                            <span className="code-pill">{cur.slug}</span>
+                                            {renderActorTag(cur.updated_by_type, cur.updated_by)}
+                                            <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>{fmtTime(cur.updated_at)}</span>
+                                        </Space>
+                                        <Space size={6} wrap>
+                                            <Button size="small" type="primary" loading={reviewQueue.busy} onClick={() => reviewQueueAct('verify')}>确认核验 (V)</Button>
+                                            <Button size="small" loading={reviewQueue.busy} onClick={() => reviewQueueAct('verify_lock')}>核验并锁定 (L)</Button>
+                                            <Button size="small" onClick={() => openFlagModal(cur)}>标疑</Button>
+                                            <Button size="small" onClick={() => openMemoryModal('edit', cur)}>编辑</Button>
+                                            <Button size="small" onClick={() => reviewQueueAct('skip')}>跳过 (→)</Button>
+                                        </Space>
+                                    </div>
+                                    <div style={{ fontSize: 16, fontWeight: 600 }}>{cur.title}</div>
+                                    {cur.summary && <Alert type="info" message={cur.summary} />}
+                                    <Space size={[4, 4]} wrap>
+                                        {(cur.tags || []).map(t => <Tag key={t}>{t}</Tag>)}
+                                        {(cur.aliases || []).map(a => <Tag key={'al:' + a} color="cyan">别名: {a}</Tag>)}
+                                    </Space>
+                                    <div style={{ maxHeight: '62vh', overflowY: 'auto', padding: 12, border: '1px solid var(--color-border)', borderRadius: 6 }}>
+                                        <SafeMarkdownView content={cur.content} />
                                     </div>
                                 </div>
                             );
                         })()}
                     </Drawer>
+
+                    {/* 记忆合并弹窗（合并正文/标签/别名并将源条目置为 superseded 自动重定向） */}
+                    <Modal
+                        title={mergeModal.source ? `合并记忆：${mergeModal.source.slug}` : '合并记忆'}
+                        open={mergeModal.open}
+                        onCancel={() => setMergeModal({ open: false, source: null, targetId: undefined, saving: false })}
+                        onOk={submitMergeMemory}
+                        confirmLoading={mergeModal.saving}
+                        okText="确认合并并建立重定向"
+                        destroyOnClose
+                    >
+                        <Alert
+                            type="warning"
+                            showIcon
+                            style={{ marginBottom: 12 }}
+                            message="合并后会将当前记忆的正文、标签、别名追加进目标记忆，并将当前条目标记为 status=superseded 自动重定向到目标记忆（双方均留存历史版本快照可回滚）。"
+                        />
+                        <Select
+                            showSearch
+                            optionFilterProp="label"
+                            style={{ width: '100%' }}
+                            placeholder="选择要并入的目标活跃记忆..."
+                            value={mergeModal.targetId}
+                            onChange={v => setMergeModal(p => ({ ...p, targetId: v }))}
+                            options={(memories || [])
+                                .filter(m => (!mergeModal.source || m.id !== mergeModal.source.id) && (m.status || 'active') === 'active')
+                                .map(m => ({ value: m.id, label: `${m.slug} — ${m.title}` }))}
+                        />
+                    </Modal>
+
+                    {/* 批量加标签弹窗 */}
+                    <Modal
+                        title={`为所选 ${selectedMemoryIds.length} 条记忆批量添加标签`}
+                        open={batchTagModal.open}
+                        onCancel={() => setBatchTagModal({ open: false, tag: '' })}
+                        onOk={() => runBatchMemories('add_tag', batchTagModal.tag)}
+                        confirmLoading={batchBusy}
+                        okText="确认添加"
+                        destroyOnClose
+                    >
+                        <Input
+                            placeholder="输入标签名（如 server-status / vps / verified）"
+                            value={batchTagModal.tag}
+                            onChange={e => setBatchTagModal(p => ({ ...p, tag: e.target.value }))}
+                            onPressEnter={() => runBatchMemories('add_tag', batchTagModal.tag)}
+                        />
+                    </Modal>
+
+                    {/* 移动端 / 浏览器书签随手记入口弹窗 */}
+                    <Modal
+                        title="随手记快捷入口（手机 / 浏览器书签 → 收件箱）"
+                        open={quickCaptureGuideOpen}
+                        onCancel={() => setQuickCaptureGuideOpen(false)}
+                        footer={<Button type="primary" onClick={() => setQuickCaptureGuideOpen(false)}>关闭</Button>}
+                        width={isMobile ? '96vw' : 620}
+                    >
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                            <Alert type="info" showIcon message="浏览技术文章、收到 VPS 续费邮件或突发灵感时，一键丢进收件箱，晚上让 Agent 统一提炼入库。" />
+                            <div>
+                                <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginBottom: 4 }}>① 手机 / 桌面快捷页面（可添加到主屏幕）</div>
+                                <Space size={8} wrap>
+                                    <span className="code-pill">{baseUrl}/vault-quick</span>
+                                    <Button size="small" onClick={() => window.open(baseUrl + '/vault-quick', '_blank')}>立即打开</Button>
+                                    <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(baseUrl + '/vault-quick', '随手记链接')}>复制链接</Button>
+                                </Space>
+                            </div>
+                            <div>
+                                <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginBottom: 4 }}>② 浏览器一键收藏书签（Bookmarklet：新建书签将下方代码粘贴为网址，在任意网页选中文字点击即可采集）</div>
+                                <div className="mem-raw-box" style={{ maxHeight: 110, fontSize: 11 }}>
+                                    {`javascript:void(window.open('${baseUrl}/vault-quick?title='+encodeURIComponent(document.title)+'&url='+encodeURIComponent(location.href)+'&text='+encodeURIComponent((window.getSelection?String(window.getSelection()):'').slice(0,1500)),'_blank','width=560,height=620'))`}
+                                </div>
+                                <Button
+                                    size="small"
+                                    style={{ marginTop: 6 }}
+                                    icon={<UIIcon name="CopyOutlined" />}
+                                    onClick={() => copyText(`javascript:void(window.open('${baseUrl}/vault-quick?title='+encodeURIComponent(document.title)+'&url='+encodeURIComponent(location.href)+'&text='+encodeURIComponent((window.getSelection?String(window.getSelection()):'').slice(0,1500)),'_blank','width=560,height=620'))`, '浏览器书签代码')}
+                                >
+                                    复制书签代码
+                                </Button>
+                            </div>
+                        </div>
+                    </Modal>
 
                     {/* 任务接力棒新增/编辑抽屉 */}
                     <Drawer
@@ -5917,6 +6851,18 @@
                                     </Form.Item>
                                     <Form.Item name="ttl_days" label="保质期（天，0 不限）">
                                         <InputNumber min={0} max={3650} style={{ width: '100%' }} placeholder="0" />
+                                    </Form.Item>
+                                </div>
+                                <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
+                                    <Form.Item name="status" label="生命周期状态">
+                                        <Select options={[
+                                            { value: 'active', label: '活跃（参与默认检索）' },
+                                            { value: 'superseded', label: '已替代（自动重定向到新条目）' },
+                                            { value: 'archived', label: '已归档（默认退出日常检索）' }
+                                        ]} />
+                                    </Form.Item>
+                                    <Form.Item name="superseded_by" label="替代目标 slug（状态为「已替代」时填写）">
+                                        <Input placeholder="如 server-prod-01" />
                                     </Form.Item>
                                 </div>
                                 <Form.Item name="content" label="正文（Markdown）" rules={[{ required: true, message: '请输入正文' }]}>
