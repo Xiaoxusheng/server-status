@@ -1073,6 +1073,28 @@
             .ck-feed-item { grid-template-columns: 58px auto 1fr auto; }
             .ck-feed-hide-m { display: none; }
         }
+            .ck-kpi-label { gap: 6px; }
+        .ck-kpi-label > span:first-child { white-space: nowrap; flex-shrink: 0; }
+        .ck-kpi-sub { gap: 4px 10px; }
+        .ck-kpi-sub > span, .ck-kpi-sub > a { white-space: nowrap; }
+        .ck-canvas-title { flex-wrap: wrap; gap: 4px 8px; }
+        .ck-canvas-heading { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex-shrink: 0; }
+        @media (max-width: 768px) {
+            .topbar { flex-wrap: wrap; padding: 8px 12px; gap: 8px 6px; }
+            .topbar .brand { flex: 1 1 auto; min-width: 0; }
+            .topbar .brand .tb-page { max-width: none; font-size: 15px; }
+            .topbar .tb-mobile-switch { order: 3; flex: 0 0 100%; width: 100%; }
+            .topbar .ant-btn { padding: 4px 8px; height: 30px; }
+            .ck-kpi-grid { gap: 8px; }
+            .ck-kpi { padding: 11px 12px; gap: 5px; }
+            .ck-kpi-label { font-size: 11.5px; }
+            .ck-kpi-val { font-size: 19px; }
+            .ck-kpi-sub { font-size: 11.5px; gap: 3px 8px; }
+            .ck-hide-m { display: none !important; }
+            .ck-canvas { padding: 12px; }
+            .ck-canvas-hd { gap: 8px; margin-bottom: 12px; padding-bottom: 10px; }
+            .ck-feed-item { grid-template-columns: 62px auto 1fr auto; }
+        }
     </style>
     <script>
         (function () {
@@ -1216,6 +1238,20 @@ async function copyText(text, label) {
 const fmtTime = s => s ? new Date(s).toLocaleString('zh-CN', {
   hour12: false
 }) : '-';
+const fmtShortTime = s => {
+  if (!s) return '-';
+  const d = new Date(s);
+  if (isNaN(d.getTime())) return '-';
+  const p = n => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+const fmtClockTime = s => {
+  if (!s) return '-';
+  const d = new Date(s);
+  if (isNaN(d.getTime())) return '-';
+  const p = n => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+};
 const VALID_TABS = ['servers', 'memories', 'inbox', 'handoffs', 'prompts', 'secrets', 'tokens'];
 const readTabFromHash = () => {
   const h = (window.location.hash || '').replace(/^#/, '').trim();
@@ -5450,7 +5486,7 @@ function App() {
   }, "\u8DE8 Agent \u5171\u4EAB\u670D\u52A1\u5668\u8D44\u4EA7 \xB7 \u8BB0\u5FC6 \xB7 \u5206\u7EA7\u52A0\u5BC6\u5BC6\u94A5")), React.createElement(Space, {
     size: 6,
     wrap: true
-  }, canView && React.createElement(Segmented, {
+  }, canView && !isMobile && React.createElement(Segmented, {
     size: "small",
     value: viewMode,
     options: [{
@@ -5497,7 +5533,21 @@ function App() {
     onClick: () => window.location.href = '/index.html'
   }, React.createElement("span", {
     className: "tb-text"
-  }, "\u9996\u9875")))), React.createElement("div", {
+  }, "\u9996\u9875"))), canView && isMobile && React.createElement("div", {
+    className: "tb-mobile-switch"
+  }, React.createElement(Segmented, {
+    block: true,
+    size: "small",
+    value: viewMode,
+    options: [{
+      value: 'cockpit',
+      label: '主驾驶舱'
+    }, {
+      value: 'manage',
+      label: '管理视图'
+    }],
+    onChange: switchViewMode
+  }))), React.createElement("div", {
     className: "page-wrap"
   }, !canView ? React.createElement(Alert, {
     type: "error",
@@ -5547,7 +5597,7 @@ function App() {
       isWeb: false,
       badge: `${a.calls_count} 次`,
       subLeft: a.search_total > 0 ? `命中 ${(Number(a.search_hit_rate) || 0).toFixed(0)}%${a.auth_fail_count > 0 ? ` · 鉴权拒 ${a.auth_fail_count}` : ''}` : a.last_project ? a.last_project : a.last_action || 'MCP 客户端',
-      subRight: fmtTime(a.last_at).slice(5, 16),
+      subRight: fmtShortTime(a.last_at),
       onClick: () => openAgentDrilldown(a)
     })), {
       key: 'web_cli',
@@ -5621,7 +5671,7 @@ function App() {
     }, React.createElement("div", {
       className: "ck-kpi-label"
     }, React.createElement("span", null, "\u5168\u91CF\u5B9E\u65F6\u901A\u9053"), React.createElement("span", {
-      className: "mono"
+      className: "mono ck-hide-m"
     }, "/ws/vault-events")), React.createElement("div", {
       className: "ck-kpi-val",
       style: {
@@ -5633,7 +5683,7 @@ function App() {
       className: 'ck-dot ' + (auditLive ? 'live' : 'warn')
     }), React.createElement("span", null, auditLive ? '实时在线' : '重连中')), React.createElement("div", {
       className: "ck-kpi-sub"
-    }, React.createElement("span", null, "\u6D3B\u8DC3\u4EE4\u724C ", summary ? summary.active_tokens_count : '-'), React.createElement("span", null, "\xB7"), React.createElement("span", null, "\u6D3B\u8DC3 Agent ", agents.length))), React.createElement("div", {
+    }, React.createElement("span", null, "\u4EE4\u724C ", summary ? summary.active_tokens_count : '-'), React.createElement("span", null, "Agent ", agents.length))), React.createElement("div", {
       className: "ck-kpi",
       style: {
         cursor: 'pointer'
@@ -5641,20 +5691,22 @@ function App() {
       onClick: () => openInsightsDrawer(30, 'overview')
     }, React.createElement("div", {
       className: "ck-kpi-label"
-    }, React.createElement("span", null, "\u8FD1 30 \u5929\u68C0\u7D22\u547D\u4E2D\u7387"), React.createElement("span", null, ins.search_total || 0, " \u6B21\u68C0\u7D22")), React.createElement("div", {
+    }, React.createElement("span", null, isMobile ? '30天命中率' : '近 30 天检索命中率'), React.createElement("span", null, ins.search_total || 0, " \u6B21")), React.createElement("div", {
       className: "ck-kpi-val",
       style: {
         display: 'flex',
         alignItems: 'baseline',
-        gap: 8
+        gap: '2px 8px',
+        flexWrap: 'wrap'
       }
     }, React.createElement("span", null, hitRateStr), ins.search_total_7d > 0 && React.createElement("span", {
       style: {
-        fontSize: 12,
+        fontSize: 11.5,
         fontWeight: 400,
-        color: 'var(--color-text-tertiary)'
+        color: 'var(--color-text-tertiary)',
+        whiteSpace: 'nowrap'
       }
-    }, "\u8FD17\u5929 ", (Number(ins.search_hit_rate_7d) || 0).toFixed(1), "%")), React.createElement("div", {
+    }, "7\u5929 ", (Number(ins.search_hit_rate_7d) || 0).toFixed(1), "%")), React.createElement("div", {
       className: "ck-bar-track"
     }, React.createElement("div", {
       className: "ck-bar-fill",
@@ -5663,7 +5715,7 @@ function App() {
       }
     })), React.createElement("div", {
       className: "ck-kpi-sub"
-    }, React.createElement("span", null, "\u6709\u6548 ", ins.search_total > 0 ? (Number(ins.effective_hit_rate) || 0).toFixed(0) + '%' : '-'), React.createElement("span", null, "\xB7"), React.createElement("span", null, "\u91C7\u7528 ", ins.search_total > 0 ? (Number(ins.search_adoption_rate) || 0).toFixed(0) + '%' : '-'), React.createElement("span", null, "\xB7"), React.createElement("span", null, "\u540C\u4E49\u8BCD ", summary ? summary.synonyms_count || 0 : '-'))), React.createElement("div", {
+    }, React.createElement("span", null, "\u6709\u6548 ", ins.search_total > 0 ? (Number(ins.effective_hit_rate) || 0).toFixed(0) + '%' : '-'), React.createElement("span", null, "\u91C7\u7528 ", ins.search_total > 0 ? (Number(ins.search_adoption_rate) || 0).toFixed(0) + '%' : '-'), React.createElement("span", null, "\u540C\u4E49\u8BCD ", summary ? summary.synonyms_count || 0 : '-'))), React.createElement("div", {
       className: "ck-kpi",
       style: {
         cursor: 'pointer'
@@ -5671,7 +5723,9 @@ function App() {
       onClick: () => jumpManage('memories')
     }, React.createElement("div", {
       className: "ck-kpi-label"
-    }, React.createElement("span", null, "\u77E5\u8BC6\u5E93\u8D44\u4EA7\u89C4\u6A21"), React.createElement("span", null, "SQLite \xB7 FTS5 v3")), React.createElement("div", {
+    }, React.createElement("span", null, "\u77E5\u8BC6\u5E93\u8D44\u4EA7\u89C4\u6A21"), React.createElement("span", {
+      className: "ck-hide-m"
+    }, "SQLite \xB7 FTS5 v3")), React.createElement("div", {
       className: "ck-kpi-val"
     }, summary ? summary.memories_count : '-', " ", React.createElement("span", {
       style: {
@@ -5681,11 +5735,13 @@ function App() {
       }
     }, "\u6761\u8BB0\u5FC6")), React.createElement("div", {
       className: "ck-kpi-sub"
-    }, React.createElement("span", null, "\u670D\u52A1\u5668 ", summary ? summary.servers_count : '-'), React.createElement("span", null, "\xB7"), React.createElement("span", null, "\u6A21\u677F ", summary ? summary.prompts_count : '-'), React.createElement("span", null, "\xB7"), React.createElement("span", null, "\u5BC6\u94A5 ", summary ? summary.secrets_count : '-'))), React.createElement("div", {
+    }, React.createElement("span", null, "\u670D\u52A1\u5668 ", summary ? summary.servers_count : '-'), React.createElement("span", null, "\u6A21\u677F ", summary ? summary.prompts_count : '-'), React.createElement("span", null, "\u5BC6\u94A5 ", summary ? summary.secrets_count : '-'))), React.createElement("div", {
       className: "ck-kpi"
     }, React.createElement("div", {
       className: "ck-kpi-label"
-    }, React.createElement("span", null, "\u6CBB\u7406\u4E0E\u5B89\u5168\u5F85\u529E"), React.createElement("span", null, todoTotal === 0 ? '状态健康' : `${todoTotal} 项待关注`)), React.createElement("div", {
+    }, React.createElement("span", null, "\u6CBB\u7406\u4E0E\u5B89\u5168\u5F85\u529E"), React.createElement("span", {
+      className: "ck-hide-m"
+    }, todoTotal === 0 ? '状态健康' : `${todoTotal} 项待关注`)), React.createElement("div", {
       className: "ck-kpi-val",
       style: {
         display: 'flex',
@@ -5698,9 +5754,9 @@ function App() {
       className: "ck-kpi-sub"
     }, React.createElement("a", {
       onClick: () => canManage ? openReviewQueue() : jumpManage('memories', () => setMemoryQuickFilter('needs_review'))
-    }, "\u5F85\u590D\u6838 ", summary ? summary.needs_review_memories_count || 0 : 0), React.createElement("span", null, "\xB7"), React.createElement("a", {
+    }, "\u5F85\u590D\u6838 ", summary ? summary.needs_review_memories_count || 0 : 0), React.createElement("a", {
       onClick: () => jumpManage('memories', () => setMemoryQuickFilter('flagged'))
-    }, "\u5B58\u7591 ", summary ? summary.open_flags_count : 0), React.createElement("span", null, "\xB7"), React.createElement("a", {
+    }, "\u5B58\u7591 ", summary ? summary.open_flags_count : 0), React.createElement("a", {
       onClick: () => jumpManage('tokens')
     }, "\u62E6\u622A ", summary ? summary.recent_deny_count : 0)))), React.createElement("div", {
       className: "ck-canvas"
@@ -5708,9 +5764,11 @@ function App() {
       className: "ck-canvas-hd"
     }, React.createElement("div", {
       className: "ck-canvas-title"
+    }, React.createElement("span", {
+      className: "ck-canvas-heading"
     }, React.createElement(UIIcon, {
       name: "DeploymentUnitOutlined"
-    }), React.createElement("span", null, "\u5B9E\u65F6\u6570\u636E\u6D41\u5411\u62D3\u6251"), React.createElement("span", {
+    }), React.createElement("span", null, "\u5B9E\u65F6\u6570\u636E\u6D41\u5411\u62D3\u6251")), React.createElement("span", {
       style: {
         fontSize: 12,
         fontWeight: 400,
@@ -5841,7 +5899,7 @@ function App() {
       }
     }, React.createElement("span", null, "\u5F53\u524D\u8FFD\u8E2A\u94FE\u8DEF"), pulse && React.createElement("span", {
       className: "mono"
-    }, fmtTime(pulse.at).slice(11, 19))), pulse ? React.createElement("div", {
+    }, fmtClockTime(pulse.at))), pulse ? React.createElement("div", {
       style: {
         display: 'flex',
         alignItems: 'center',
@@ -5952,7 +6010,7 @@ function App() {
       style: {
         color: 'var(--color-text-tertiary)'
       }
-    }, fmtTime(ev.created_at).slice(11, 19)), React.createElement("span", {
+    }, fmtClockTime(ev.created_at)), React.createElement("span", {
       className: 'ck-pill ' + (ev.actor_type === 'agent_token' ? 'agent' : ''),
       title: ev.actor_name
     }, ev.actor_name || ev.actor_type), React.createElement("span", {
@@ -6839,7 +6897,7 @@ function App() {
         onClick: () => {
           if (a.last_project) openBootstrapDrawer(a.last_project, 'backend_go');
         }
-      }, a.agent_name, a.last_project ? ` · ${a.last_project}` : '', ` · ${fmtTime(a.last_at).slice(5, 16)} (${a.calls_count}次)`)), React.createElement(Button, {
+      }, a.agent_name, a.last_project ? ` · ${a.last_project}` : '', ` · ${fmtShortTime(a.last_at)} (${a.calls_count}次)`)), React.createElement(Button, {
         size: "small",
         type: "link",
         style: {
@@ -8854,7 +8912,7 @@ function App() {
       fontSize: 11,
       color: 'var(--color-text-tertiary)'
     }
-  }, fmtTime(rev.created_at).slice(5))), rev.actor_name && React.createElement("div", {
+  }, fmtShortTime(rev.created_at))), rev.actor_name && React.createElement("div", {
     className: "mono",
     style: {
       marginTop: 4,

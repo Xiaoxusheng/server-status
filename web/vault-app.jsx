@@ -86,6 +86,20 @@
         }
 
         const fmtTime = (s) => s ? new Date(s).toLocaleString('zh-CN', { hour12: false }) : '-';
+        const fmtShortTime = (s) => {
+            if (!s) return '-';
+            const d = new Date(s);
+            if (isNaN(d.getTime())) return '-';
+            const p = (n) => String(n).padStart(2, '0');
+            return `${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+        };
+        const fmtClockTime = (s) => {
+            if (!s) return '-';
+            const d = new Date(s);
+            if (isNaN(d.getTime())) return '-';
+            const p = (n) => String(n).padStart(2, '0');
+            return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+        };
 
         const VALID_TABS = ['servers', 'memories', 'inbox', 'handoffs', 'prompts', 'secrets', 'tokens'];
         const readTabFromHash = () => {
@@ -3441,7 +3455,7 @@
                             <span className="tb-sub">跨 Agent 共享服务器资产 · 记忆 · 分级加密密钥</span>
                         </div>
                         <Space size={6} wrap>
-                            {canView && (
+                            {canView && !isMobile && (
                                 <Segmented
                                     size="small"
                                     value={viewMode}
@@ -3465,6 +3479,20 @@
                                 <span className="tb-text">首页</span>
                             </Button>
                         </Space>
+                        {canView && isMobile && (
+                            <div className="tb-mobile-switch">
+                                <Segmented
+                                    block
+                                    size="small"
+                                    value={viewMode}
+                                    options={[
+                                        { value: 'cockpit', label: '主驾驶舱' },
+                                        { value: 'manage', label: '管理视图' }
+                                    ]}
+                                    onChange={switchViewMode}
+                                />
+                            </div>
+                        )}
                     </div>
 
                     <div className="page-wrap">
@@ -3521,7 +3549,7 @@
                                             subLeft: a.search_total > 0
                                                 ? `命中 ${(Number(a.search_hit_rate) || 0).toFixed(0)}%${a.auth_fail_count > 0 ? ` · 鉴权拒 ${a.auth_fail_count}` : ''}`
                                                 : (a.last_project ? a.last_project : (a.last_action || 'MCP 客户端')),
-                                            subRight: fmtTime(a.last_at).slice(5, 16),
+                                            subRight: fmtShortTime(a.last_at),
                                             onClick: () => openAgentDrilldown(a)
                                         })),
                                         {
@@ -3605,29 +3633,28 @@
                                                 <div className="ck-kpi">
                                                     <div className="ck-kpi-label">
                                                         <span>全量实时通道</span>
-                                                        <span className="mono">/ws/vault-events</span>
+                                                        <span className="mono ck-hide-m">/ws/vault-events</span>
                                                     </div>
                                                     <div className="ck-kpi-val" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                                                         <span className={'ck-dot ' + (auditLive ? 'live' : 'warn')} />
                                                         <span>{auditLive ? '实时在线' : '重连中'}</span>
                                                     </div>
                                                     <div className="ck-kpi-sub">
-                                                        <span>活跃令牌 {summary ? summary.active_tokens_count : '-'}</span>
-                                                        <span>·</span>
-                                                        <span>活跃 Agent {agents.length}</span>
+                                                        <span>令牌 {summary ? summary.active_tokens_count : '-'}</span>
+                                                        <span>Agent {agents.length}</span>
                                                     </div>
                                                 </div>
 
                                                 <div className="ck-kpi" style={{ cursor: 'pointer' }} onClick={() => openInsightsDrawer(30, 'overview')}>
                                                     <div className="ck-kpi-label">
-                                                        <span>近 30 天检索命中率</span>
-                                                        <span>{ins.search_total || 0} 次检索</span>
+                                                        <span>{isMobile ? '30天命中率' : '近 30 天检索命中率'}</span>
+                                                        <span>{ins.search_total || 0} 次</span>
                                                     </div>
-                                                    <div className="ck-kpi-val" style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+                                                    <div className="ck-kpi-val" style={{ display: 'flex', alignItems: 'baseline', gap: '2px 8px', flexWrap: 'wrap' }}>
                                                         <span>{hitRateStr}</span>
                                                         {ins.search_total_7d > 0 && (
-                                                            <span style={{ fontSize: 12, fontWeight: 400, color: 'var(--color-text-tertiary)' }}>
-                                                                近7天 {(Number(ins.search_hit_rate_7d) || 0).toFixed(1)}%
+                                                            <span style={{ fontSize: 11.5, fontWeight: 400, color: 'var(--color-text-tertiary)', whiteSpace: 'nowrap' }}>
+                                                                7天 {(Number(ins.search_hit_rate_7d) || 0).toFixed(1)}%
                                                             </span>
                                                         )}
                                                     </div>
@@ -3636,9 +3663,7 @@
                                                     </div>
                                                     <div className="ck-kpi-sub">
                                                         <span>有效 {ins.search_total > 0 ? (Number(ins.effective_hit_rate) || 0).toFixed(0) + '%' : '-'}</span>
-                                                        <span>·</span>
                                                         <span>采用 {ins.search_total > 0 ? (Number(ins.search_adoption_rate) || 0).toFixed(0) + '%' : '-'}</span>
-                                                        <span>·</span>
                                                         <span>同义词 {summary ? (summary.synonyms_count || 0) : '-'}</span>
                                                     </div>
                                                 </div>
@@ -3646,14 +3671,12 @@
                                                 <div className="ck-kpi" style={{ cursor: 'pointer' }} onClick={() => jumpManage('memories')}>
                                                     <div className="ck-kpi-label">
                                                         <span>知识库资产规模</span>
-                                                        <span>SQLite · FTS5 v3</span>
+                                                        <span className="ck-hide-m">SQLite · FTS5 v3</span>
                                                     </div>
                                                     <div className="ck-kpi-val">{summary ? summary.memories_count : '-'} <span style={{ fontSize: 13, fontWeight: 400, color: 'var(--color-text-tertiary)' }}>条记忆</span></div>
                                                     <div className="ck-kpi-sub">
                                                         <span>服务器 {summary ? summary.servers_count : '-'}</span>
-                                                        <span>·</span>
                                                         <span>模板 {summary ? summary.prompts_count : '-'}</span>
-                                                        <span>·</span>
                                                         <span>密钥 {summary ? summary.secrets_count : '-'}</span>
                                                     </div>
                                                 </div>
@@ -3661,7 +3684,7 @@
                                                 <div className="ck-kpi">
                                                     <div className="ck-kpi-label">
                                                         <span>治理与安全待办</span>
-                                                        <span>{todoTotal === 0 ? '状态健康' : `${todoTotal} 项待关注`}</span>
+                                                        <span className="ck-hide-m">{todoTotal === 0 ? '状态健康' : `${todoTotal} 项待关注`}</span>
                                                     </div>
                                                     <div className="ck-kpi-val" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                                                         <span className={'ck-dot ' + (todoTotal === 0 ? '' : (summary && summary.recent_deny_count > 0 ? 'err' : 'warn'))} />
@@ -3669,9 +3692,7 @@
                                                     </div>
                                                     <div className="ck-kpi-sub">
                                                         <a onClick={() => canManage ? openReviewQueue() : jumpManage('memories', () => setMemoryQuickFilter('needs_review'))}>待复核 {summary ? (summary.needs_review_memories_count || 0) : 0}</a>
-                                                        <span>·</span>
                                                         <a onClick={() => jumpManage('memories', () => setMemoryQuickFilter('flagged'))}>存疑 {summary ? summary.open_flags_count : 0}</a>
-                                                        <span>·</span>
                                                         <a onClick={() => jumpManage('tokens')}>拦截 {summary ? summary.recent_deny_count : 0}</a>
                                                     </div>
                                                 </div>
@@ -3681,8 +3702,10 @@
                                             <div className="ck-canvas">
                                                 <div className="ck-canvas-hd">
                                                     <div className="ck-canvas-title">
-                                                        <UIIcon name="DeploymentUnitOutlined" />
-                                                        <span>实时数据流向拓扑</span>
+                                                        <span className="ck-canvas-heading">
+                                                            <UIIcon name="DeploymentUnitOutlined" />
+                                                            <span>实时数据流向拓扑</span>
+                                                        </span>
                                                         <span style={{ fontSize: 12, fontWeight: 400, color: 'var(--color-text-tertiary)' }}>
                                                             接入端 → 安全闸门与 MCP 路由 → 知识库存储池
                                                         </span>
@@ -3768,7 +3791,7 @@
                                                         <div className="ck-hub-live">
                                                             <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)', marginBottom: 4, display: 'flex', justifyContent: 'space-between' }}>
                                                                 <span>当前追踪链路</span>
-                                                                {pulse && <span className="mono">{fmtTime(pulse.at).slice(11, 19)}</span>}
+                                                                {pulse && <span className="mono">{fmtClockTime(pulse.at)}</span>}
                                                             </div>
                                                             {pulse ? (
                                                                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
@@ -3858,7 +3881,7 @@
                                                                     className={'ck-feed-item' + (pulse && pulse.id === ev.id ? ' is-selected' : '')}
                                                                     onClick={() => triggerFlowPulse(ev)}
                                                                 >
-                                                                    <span className="mono" style={{ color: 'var(--color-text-tertiary)' }}>{fmtTime(ev.created_at).slice(11, 19)}</span>
+                                                                    <span className="mono" style={{ color: 'var(--color-text-tertiary)' }}>{fmtClockTime(ev.created_at)}</span>
                                                                     <span className={'ck-pill ' + (ev.actor_type === 'agent_token' ? 'agent' : '')} title={ev.actor_name}>{ev.actor_name || ev.actor_type}</span>
                                                                     <span className="ck-feed-hide-m" style={{ color: 'var(--color-text-tertiary)', textAlign: 'center' }}>→</span>
                                                                     <span className="ck-pill ck-feed-hide-m" title={ev.action}>{ev.action}</span>
@@ -4388,7 +4411,7 @@
                                                                     >
                                                                         {a.agent_name}
                                                                         {a.last_project ? ` · ${a.last_project}` : ''}
-                                                                        {` · ${fmtTime(a.last_at).slice(5, 16)} (${a.calls_count}次)`}
+                                                                        {` · ${fmtShortTime(a.last_at)} (${a.calls_count}次)`}
                                                                     </Tag>
                                                                 ))}
                                                                 <Button size="small" type="link" style={{ padding: 0, height: 'auto', marginLeft: 'auto' }} onClick={() => openInsightsDrawer(30)}>
@@ -5667,7 +5690,7 @@
                                                         {rev.actor_type === 'agent_token' ? 'Agent' : 'Web'}
                                                     </Tag>
                                                 </Space>
-                                                <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>{fmtTime(rev.created_at).slice(5)}</span>
+                                                <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>{fmtShortTime(rev.created_at)}</span>
                                             </div>
                                             {rev.actor_name && <div className="mono" style={{ marginTop: 4, fontSize: 11 }}>{rev.actor_name}</div>}
                                             {rev.change_note && <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 3 }}>{rev.change_note}</div>}
