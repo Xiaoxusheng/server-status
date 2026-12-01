@@ -829,23 +829,23 @@
                 const topo = topologyRef.current;
                 const node = poolNodeRefs.current && poolNodeRefs.current[poolKey];
                 if (!topo || !node) {
-                    return { top: 24, rightOffset: 240, arrowTop: 56, width: 440, compact: true };
+                    return { flyX: 260, flyY: -40, compact: true };
                 }
                 const topoRect = topo.getBoundingClientRect();
                 const nodeRect = node.getBoundingClientRect();
                 const compact = topoRect.width < 760;
                 if (compact) {
-                    return { top: 8, rightOffset: 0, arrowTop: 40, width: topoRect.width, compact: true };
+                    return { flyX: 0, flyY: 40, compact: true };
                 }
-                const relCenterY = (nodeRect.top - topoRect.top) + nodeRect.height / 2;
-                const estHeight = 296;
-                const maxTop = Math.max(8, topoRect.height - estHeight - 8);
-                const top = Math.max(8, Math.min(maxTop, Math.round(relCenterY - estHeight * 0.42)));
-                const arrowTop = Math.max(28, Math.min(estHeight - 36, Math.round(relCenterY - top)));
-                const rightOffset = Math.round(nodeRect.width + 18);
-                const maxAvailW = Math.max(300, Math.round(topoRect.width - nodeRect.width - 34));
-                const width = Math.min(470, maxAvailW);
-                return { top, rightOffset, arrowTop, width, compact: false };
+                const topoCenterX = topoRect.width / 2;
+                const topoCenterY = topoRect.height / 2;
+                const nodeCenterX = (nodeRect.left - topoRect.left) + nodeRect.width / 2;
+                const nodeCenterY = (nodeRect.top - topoRect.top) + nodeRect.height / 2;
+                return {
+                    flyX: Math.round(nodeCenterX - topoCenterX),
+                    flyY: Math.round(nodeCenterY - topoCenterY),
+                    compact: false
+                };
             }, []);
 
             const buildStagePayload = useCallback((entry, preview, opts) => {
@@ -1068,7 +1068,7 @@
                 if (vaultStage.phase === 'opening') {
                     const t = setTimeout(() => {
                         setVaultStage(prev => (prev && prev.uid === vaultStage.uid && prev.phase === 'opening' ? { ...prev, phase: 'active' } : prev));
-                    }, 360);
+                    }, 420);
                     return () => clearTimeout(t);
                 }
 
@@ -1088,7 +1088,7 @@
                         } else {
                             setLiveFlowPulse(null);
                         }
-                    }, 350);
+                    }, 380);
                     return () => clearTimeout(t);
                 }
 
@@ -4756,7 +4756,7 @@
                                                         const stg = vaultStage;
                                                         const ev = stg.entry || {};
                                                         const pv = stg.preview || {};
-                                                        const anc = stg.anchor || { top: 24, rightOffset: 240, arrowTop: 56, width: 440, compact: false };
+                                                        const anc = stg.anchor || { flyX: 260, flyY: -40, compact: false };
                                                         const act = ev.action || '';
                                                         const isDeny = ev.decision === 'deny';
                                                         const mode = stg.mode;
@@ -4816,33 +4816,30 @@
                                                             statusLabel = stageStep === 0 ? '定位目标记忆...' : (stageStep === 1 ? '加盖存疑吹哨标记...' : '记录核实证据...');
                                                         }
 
-                                                        const stageStyle = anc.compact
-                                                            ? { '--vs-origin-x': '50%', '--vs-origin-y': '0%' }
-                                                            : {
-                                                                top: anc.top + 'px',
-                                                                right: anc.rightOffset + 'px',
-                                                                width: anc.width + 'px',
-                                                                '--vs-origin-x': 'calc(100% + 22px)',
-                                                                '--vs-origin-y': anc.arrowTop + 'px',
-                                                                '--vs-arrow-top': anc.arrowTop + 'px'
-                                                            };
+                                                        const stageStyle = {
+                                                            '--vs-fly-x': (anc.flyX || 0) + 'px',
+                                                            '--vs-fly-y': (anc.flyY || 0) + 'px'
+                                                        };
 
                                                         return (
                                                             <div
                                                                 key={stg.uid}
-                                                                className={
-                                                                    'vault-stage tone-' + stg.tone +
-                                                                    ' phase-' + stg.phase +
-                                                                    ' mode-' + mode +
-                                                                    (anc.compact ? ' is-compact' : '') +
-                                                                    (stagePinned ? ' is-pinned' : '') +
-                                                                    (isDeny && stg.phase === 'active' && stageStep >= 3 ? ' is-shake' : '')
-                                                                }
-                                                                style={stageStyle}
-                                                                onMouseEnter={() => setStageHovered(true)}
-                                                                onMouseLeave={() => setStageHovered(false)}
+                                                                className={'vs-backdrop phase-' + stg.phase + (anc.compact ? ' is-compact' : '')}
+                                                                onClick={(e) => { if (e.target === e.currentTarget) closeVaultStage(); }}
                                                             >
-                                                                {!anc.compact && <div className="vs-pointer" aria-hidden="true" />}
+                                                                <div
+                                                                    className={
+                                                                        'vault-stage tone-' + stg.tone +
+                                                                        ' phase-' + stg.phase +
+                                                                        ' mode-' + mode +
+                                                                        (anc.compact ? ' is-compact' : '') +
+                                                                        (stagePinned ? ' is-pinned' : '') +
+                                                                        (isDeny && stg.phase === 'active' && stageStep >= 3 ? ' is-shake' : '')
+                                                                    }
+                                                                    style={stageStyle}
+                                                                    onMouseEnter={() => setStageHovered(true)}
+                                                                    onMouseLeave={() => setStageHovered(false)}
+                                                                >
                                                                 <div className="vs-accent"><div className="vs-accent-sheen" /></div>
 
                                                                 {/* 窗口顶栏：Agent + 动作 + 实时阶段状态 + 钉住/收起 */}
@@ -5083,6 +5080,7 @@
                                                                             审计
                                                                         </button>
                                                                     </span>
+                                                                </div>
                                                                 </div>
                                                             </div>
                                                         );

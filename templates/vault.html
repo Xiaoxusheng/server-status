@@ -1736,14 +1736,23 @@
             animation: vsPoolAbsorb 540ms cubic-bezier(0.22, 1, 0.36, 1);
         }
 
+        @keyframes vsBackdropIn {
+            0% { opacity: 0; }
+            100% { opacity: 1; }
+        }
+        @keyframes vsBackdropOut {
+            0% { opacity: 1; }
+            100% { opacity: 0; }
+        }
         @keyframes vsStagePopOut {
             0% {
                 opacity: 0;
-                transform: translate3d(26px, 0, 0) scale(0.14, 0.18);
-                filter: blur(3px);
+                transform: translate3d(var(--vs-fly-x, 260px), var(--vs-fly-y, -40px), 0) scale(0.24, 0.18);
+                filter: blur(4px);
             }
-            68% {
+            55% {
                 opacity: 1;
+                filter: blur(0);
             }
             100% {
                 opacity: 1;
@@ -1759,8 +1768,8 @@
             }
             100% {
                 opacity: 0;
-                transform: translate3d(26px, 0, 0) scale(0.14, 0.18);
-                filter: blur(2px);
+                transform: translate3d(var(--vs-fly-x, 260px), var(--vs-fly-y, -40px), 0) scale(0.22, 0.16);
+                filter: blur(3px);
             }
         }
         @keyframes vsDenyShake {
@@ -1795,25 +1804,59 @@
             100% { transform: scale(1); }
         }
 
+        .vs-backdrop {
+            position: absolute;
+            inset: -8px;
+            z-index: 34;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+            border-radius: 9px;
+            background: rgba(248, 250, 252, 0.56);
+            backdrop-filter: blur(4px) saturate(115%);
+            -webkit-backdrop-filter: blur(4px) saturate(115%);
+        }
+        html.dark .vs-backdrop {
+            background: rgba(12, 14, 18, 0.54);
+            backdrop-filter: blur(5px) saturate(115%);
+            -webkit-backdrop-filter: blur(5px) saturate(115%);
+        }
+        .vs-backdrop.phase-opening {
+            animation: vsBackdropIn 320ms ease-out both;
+        }
+        .vs-backdrop.phase-closing {
+            animation: vsBackdropOut 340ms ease-in forwards;
+            pointer-events: none;
+        }
+        .vs-backdrop.is-compact {
+            position: fixed;
+            inset: 0;
+            border-radius: 0;
+            z-index: 960;
+            padding: 14px;
+        }
+
         .vault-stage {
             --vs-accent: #1677ff;
             --vs-accent-soft: rgba(22, 119, 255, 0.11);
             --live-accent: var(--vs-accent);
             --live-accent-soft: var(--vs-accent-soft);
-            position: absolute;
-            z-index: 35;
-            border-radius: 11px;
+            position: relative;
+            width: min(560px, 100%);
+            border-radius: 12px;
             background: var(--live-card-bg);
             border: 1px solid var(--live-card-border);
-            box-shadow: 0 20px 48px -12px rgba(15, 23, 42, 0.20), 0 4px 14px rgba(15, 23, 42, 0.08);
+            box-shadow: 0 24px 56px -14px rgba(15, 23, 42, 0.22), 0 4px 16px rgba(15, 23, 42, 0.08);
             backdrop-filter: blur(18px) saturate(165%);
             -webkit-backdrop-filter: blur(18px) saturate(165%);
             color: var(--color-text);
-            transform-origin: var(--vs-origin-x, 100%) var(--vs-origin-y, 40%);
+            transform-origin: center center;
             will-change: transform, opacity;
+            overflow: hidden;
         }
         html.dark .vault-stage {
-            box-shadow: 0 22px 54px -10px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.06);
+            box-shadow: 0 26px 60px -12px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.07);
         }
         .vault-stage.tone-search,
         .vault-stage.tone-read {
@@ -1833,10 +1876,10 @@
             --vs-accent-soft: rgba(239, 68, 68, 0.14);
         }
         .vault-stage.phase-opening {
-            animation: vsStagePopOut 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+            animation: vsStagePopOut 420ms cubic-bezier(0.16, 1, 0.3, 1) both;
         }
         .vault-stage.phase-closing {
-            animation: vsStageFoldBack 340ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+            animation: vsStageFoldBack 360ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
             pointer-events: none;
         }
         .vault-stage.is-shake {
@@ -1844,30 +1887,6 @@
         }
         .vault-stage.is-pinned {
             border-color: var(--vs-accent);
-        }
-        .vault-stage.is-compact {
-            position: relative;
-            top: auto !important;
-            right: auto !important;
-            width: 100% !important;
-            margin-top: 10px;
-        }
-
-        .vs-pointer {
-            position: absolute;
-            right: -6px;
-            top: calc(var(--vs-arrow-top, 48px) - 6px);
-            width: 11px;
-            height: 11px;
-            background: var(--live-card-bg);
-            border-top: 1px solid var(--live-card-border);
-            border-right: 1px solid var(--live-card-border);
-            transform: rotate(45deg);
-            pointer-events: none;
-        }
-        .vault-stage.is-pinned .vs-pointer {
-            border-top-color: var(--vs-accent);
-            border-right-color: var(--vs-accent);
         }
 
         .vs-accent {
@@ -3466,10 +3485,8 @@ function App() {
     const node = poolNodeRefs.current && poolNodeRefs.current[poolKey];
     if (!topo || !node) {
       return {
-        top: 24,
-        rightOffset: 240,
-        arrowTop: 56,
-        width: 440,
+        flyX: 260,
+        flyY: -40,
         compact: true
       };
     }
@@ -3478,26 +3495,18 @@ function App() {
     const compact = topoRect.width < 760;
     if (compact) {
       return {
-        top: 8,
-        rightOffset: 0,
-        arrowTop: 40,
-        width: topoRect.width,
+        flyX: 0,
+        flyY: 40,
         compact: true
       };
     }
-    const relCenterY = nodeRect.top - topoRect.top + nodeRect.height / 2;
-    const estHeight = 296;
-    const maxTop = Math.max(8, topoRect.height - estHeight - 8);
-    const top = Math.max(8, Math.min(maxTop, Math.round(relCenterY - estHeight * 0.42)));
-    const arrowTop = Math.max(28, Math.min(estHeight - 36, Math.round(relCenterY - top)));
-    const rightOffset = Math.round(nodeRect.width + 18);
-    const maxAvailW = Math.max(300, Math.round(topoRect.width - nodeRect.width - 34));
-    const width = Math.min(470, maxAvailW);
+    const topoCenterX = topoRect.width / 2;
+    const topoCenterY = topoRect.height / 2;
+    const nodeCenterX = nodeRect.left - topoRect.left + nodeRect.width / 2;
+    const nodeCenterY = nodeRect.top - topoRect.top + nodeRect.height / 2;
     return {
-      top,
-      rightOffset,
-      arrowTop,
-      width,
+      flyX: Math.round(nodeCenterX - topoCenterX),
+      flyY: Math.round(nodeCenterY - topoCenterY),
       compact: false
     };
   }, []);
@@ -3733,7 +3742,7 @@ function App() {
           ...prev,
           phase: 'active'
         } : prev);
-      }, 360);
+      }, 420);
       return () => clearTimeout(t);
     }
     if (vaultStage.phase === 'closing') {
@@ -3752,7 +3761,7 @@ function App() {
         } else {
           setLiveFlowPulse(null);
         }
-      }, 350);
+      }, 380);
       return () => clearTimeout(t);
     }
     if (stageHovered || stagePinned) return;
@@ -8286,10 +8295,8 @@ function App() {
       const ev = stg.entry || {};
       const pv = stg.preview || {};
       const anc = stg.anchor || {
-        top: 24,
-        rightOffset: 240,
-        arrowTop: 56,
-        width: 440,
+        flyX: 260,
+        flyY: -40,
         compact: false
       };
       const act = ev.action || '';
@@ -8343,27 +8350,22 @@ function App() {
       } else if (mode === 'flag') {
         statusLabel = stageStep === 0 ? '定位目标记忆...' : stageStep === 1 ? '加盖存疑吹哨标记...' : '记录核实证据...';
       }
-      const stageStyle = anc.compact ? {
-        '--vs-origin-x': '50%',
-        '--vs-origin-y': '0%'
-      } : {
-        top: anc.top + 'px',
-        right: anc.rightOffset + 'px',
-        width: anc.width + 'px',
-        '--vs-origin-x': 'calc(100% + 22px)',
-        '--vs-origin-y': anc.arrowTop + 'px',
-        '--vs-arrow-top': anc.arrowTop + 'px'
+      const stageStyle = {
+        '--vs-fly-x': (anc.flyX || 0) + 'px',
+        '--vs-fly-y': (anc.flyY || 0) + 'px'
       };
       return React.createElement("div", {
         key: stg.uid,
+        className: 'vs-backdrop phase-' + stg.phase + (anc.compact ? ' is-compact' : ''),
+        onClick: e => {
+          if (e.target === e.currentTarget) closeVaultStage();
+        }
+      }, React.createElement("div", {
         className: 'vault-stage tone-' + stg.tone + ' phase-' + stg.phase + ' mode-' + mode + (anc.compact ? ' is-compact' : '') + (stagePinned ? ' is-pinned' : '') + (isDeny && stg.phase === 'active' && stageStep >= 3 ? ' is-shake' : ''),
         style: stageStyle,
         onMouseEnter: () => setStageHovered(true),
         onMouseLeave: () => setStageHovered(false)
-      }, !anc.compact && React.createElement("div", {
-        className: "vs-pointer",
-        "aria-hidden": "true"
-      }), React.createElement("div", {
+      }, React.createElement("div", {
         className: "vs-accent"
       }, React.createElement("div", {
         className: "vs-accent-sheen"
@@ -8583,7 +8585,7 @@ function App() {
         type: "button",
         className: "live-link-btn",
         onClick: () => setCockpitEventModal(ev)
-      }, "\u5BA1\u8BA1"))));
+      }, "\u5BA1\u8BA1")))));
     })())), React.createElement("div", {
       className: "ck-bottom"
     }, React.createElement("div", {
