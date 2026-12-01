@@ -832,7 +832,7 @@
                     if (listSeqRef.current.servers !== seq) return;
                     if (!silent) message.error(e.message);
                 } finally {
-                    if (!silent && listSeqRef.current.servers === seq) setServersLoading(false);
+                    if (listSeqRef.current.servers === seq) setServersLoading(false);
                 }
             }, [debouncedServerQuery]);
 
@@ -855,7 +855,7 @@
                     if (listSeqRef.current.memories !== seq) return;
                     if (!silent) message.error(e.message);
                 } finally {
-                    if (!silent && listSeqRef.current.memories === seq) setMemoriesLoading(false);
+                    if (listSeqRef.current.memories === seq) setMemoriesLoading(false);
                 }
             }, [debouncedMemoryQuery, memoryCategory, memoryTag, memoryQuickFilter]);
 
@@ -880,7 +880,7 @@
                     if (listSeqRef.current.handoffs !== seq) return;
                     if (!silent) message.error(e.message);
                 } finally {
-                    if (!silent && listSeqRef.current.handoffs === seq) setHandoffsLoading(false);
+                    if (listSeqRef.current.handoffs === seq) setHandoffsLoading(false);
                 }
             }, [handoffStatus, debouncedHandoffQuery]);
 
@@ -899,7 +899,7 @@
                     if (listSeqRef.current.prompts !== seq) return;
                     if (!silent) message.error(e.message);
                 } finally {
-                    if (!silent && listSeqRef.current.prompts === seq) setPromptsLoading(false);
+                    if (listSeqRef.current.prompts === seq) setPromptsLoading(false);
                 }
             }, [promptCategory, debouncedPromptQuery]);
 
@@ -919,7 +919,7 @@
                     if (listSeqRef.current.secrets !== seq) return;
                     if (!silent) message.error(e.message);
                 } finally {
-                    if (!silent && listSeqRef.current.secrets === seq) setSecretsLoading(false);
+                    if (listSeqRef.current.secrets === seq) setSecretsLoading(false);
                 }
             }, [debouncedSecretQuery, secretEnv, secretTag]);
 
@@ -945,7 +945,7 @@
                     if (listSeqRef.current.tokens !== seq) return;
                     if (!silent) message.error(e.message);
                 } finally {
-                    if (!silent && listSeqRef.current.tokens === seq) {
+                    if (listSeqRef.current.tokens === seq) {
                         setTokensLoading(false);
                         setAuditLoading(false);
                     }
@@ -968,7 +968,7 @@
                     if (listSeqRef.current.inbox !== seq) return;
                     if (!silent) message.error(e.message);
                 } finally {
-                    if (!silent && listSeqRef.current.inbox === seq) setInboxLoading(false);
+                    if (listSeqRef.current.inbox === seq) setInboxLoading(false);
                 }
             }, [inboxStatus]);
 
@@ -1071,7 +1071,7 @@
             // 全量知识库实时推送（/ws/vault-events）：登录后在主驾驶舱与管理视图所有页签全程保持单条长连接，
             // 切换页签或修改筛选词均不重连；收到资源变更帧按资源域 250ms 防抖静默刷新（无 loading 闪烁），
             // 断线重连或切回前台时对比 hello.seq 自动补拉，确保无需手动刷新即可看到最新状态。
-            const rtLastSeqRef = useRef(0);
+            const rtLastSeqRef = useRef(null);
             const rtTimersRef = useRef({});
             const rtStateRef = useRef({});
 
@@ -1138,14 +1138,14 @@
                     if (ev.type === 'hello') {
                         const serverSeq = Number(ev.seq) || 0;
                         // 断线期间有新变更或服务端重启导致 seq 变化，自动做一次静默补拉
-                        if (rtLastSeqRef.current > 0 && serverSeq !== rtLastSeqRef.current) {
+                        if (rtLastSeqRef.current !== null && serverSeq !== rtLastSeqRef.current) {
                             scheduleDebounced('catchup', 200, silentCatchUpAll);
                         }
                         rtLastSeqRef.current = serverSeq;
                         return;
                     }
 
-                    if (typeof ev.seq === 'number' && ev.seq > rtLastSeqRef.current) {
+                    if (typeof ev.seq === 'number' && (rtLastSeqRef.current === null || ev.seq > rtLastSeqRef.current)) {
                         rtLastSeqRef.current = ev.seq;
                     }
 
@@ -1185,10 +1185,6 @@
                         if (st.memoryDetail && ev.id && (st.memoryDetail.id === ev.id || (ev.slug && st.memoryDetail.slug === ev.slug))) {
                             if (res === 'memory' && ev.action === 'delete') {
                                 setMemoryDetail(null);
-                                // 记忆被别处删除时，挂在它上面的历史版本抽屉一并关闭，避免留下指向已删数据的空壳
-                                setRevDrawer(prev => (prev.open && prev.memory && prev.memory.id === ev.id
-                                    ? { ...prev, open: false, memory: null, items: [], selected: null }
-                                    : prev));
                             } else {
                                 scheduleDebounced('memoryDetail', 250, () => {
                                     const cur = rtStateRef.current.memoryDetail;
@@ -1204,17 +1200,23 @@
                             }
                         }
                         if (st.revDrawer && st.revDrawer.open && st.revDrawer.memory && ev.id && st.revDrawer.memory.id === ev.id) {
-                            scheduleDebounced('revDrawer', 300, () => {
-                                const cur = rtStateRef.current.revDrawer;
-                                if (!cur || !cur.open || !cur.memory) return;
-                                api('/api/vault/memories/' + encodeURIComponent(cur.memory.id) + '/revisions?limit=30')
-                                    .then(items => {
-                                        if (Array.isArray(items)) {
-                                            setRevDrawer(prev => (prev.open && prev.memory && prev.memory.id === cur.memory.id ? { ...prev, items } : prev));
-                                        }
-                                    })
-                                    .catch(() => {});
-                            });
+                            if (res === 'memory' && ev.action === 'delete') {
+                                setRevDrawer(prev => (prev.open && prev.memory && prev.memory.id === ev.id
+                                    ? { ...prev, open: false, memory: null, items: [], selected: null }
+                                    : prev));
+                            } else {
+                                scheduleDebounced('revDrawer', 300, () => {
+                                    const cur = rtStateRef.current.revDrawer;
+                                    if (!cur || !cur.open || !cur.memory) return;
+                                    api('/api/vault/memories/' + encodeURIComponent(cur.memory.id) + '/revisions?limit=30')
+                                        .then(items => {
+                                            if (Array.isArray(items)) {
+                                                setRevDrawer(prev => (prev.open && prev.memory && prev.memory.id === cur.memory.id ? { ...prev, items } : prev));
+                                            }
+                                        })
+                                        .catch(() => {});
+                                });
+                            }
                         }
                         if (st.viewMode === 'cockpit' || (st.insightsDrawer && st.insightsDrawer.open)) {
                             scheduleDebounced('insights', 1200, () => {
@@ -1268,31 +1270,46 @@
                 const connect = () => {
                     if (disposed || document.hidden) return; // 后台标签页暂停订阅，回到前台自动重连并按 seq 补拉
                     if (ws) return; // 已有连接时禁止重复建连（切回前台与 3s 重试可能同时触发，否则会叠出两条 socket）
+                    let socket = null;
                     try {
                         const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-                        ws = new WebSocket(proto + '://' + window.location.host + '/ws/vault-events');
+                        socket = new WebSocket(proto + '://' + window.location.host + '/ws/vault-events');
                     } catch (e) {
-                        ws = null;
                         scheduleReconnect();
                         return;
                     }
-                    ws.onopen = () => setAuditLive(true);
-                    ws.onmessage = msg => {
+                    ws = socket;
+                    socket.onopen = () => {
+                        if (ws !== socket) return;
+                        setAuditLive(true);
+                    };
+                    socket.onmessage = msg => {
+                        if (ws !== socket) return;
                         let ev = null;
                         try { ev = JSON.parse(msg.data); } catch (e) { return; }
                         handleRealtimeEvent(ev);
                     };
-                    ws.onclose = () => {
+                    socket.onclose = () => {
+                        if (ws !== socket) return;
                         ws = null;
                         setAuditLive(false);
                         scheduleReconnect();
                     };
-                    ws.onerror = () => { try { ws.close(); } catch (e) { } };
+                    socket.onerror = () => {
+                        if (ws !== socket) return;
+                        try { socket.close(); } catch (e) { }
+                    };
                 };
 
                 const onVisible = () => {
                     if (document.hidden) {
-                        if (ws) { try { ws.close(); } catch (e) { } ws = null; }
+                        if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+                        if (ws) {
+                            const old = ws;
+                            ws = null;
+                            setAuditLive(false);
+                            try { old.close(); } catch (e) { }
+                        }
                         return;
                     }
                     if (!ws && !disposed) connect();
@@ -1303,9 +1320,17 @@
                     disposed = true;
                     setAuditLive(false);
                     clearAllDebounce();
+                    if (cockpitRefreshTimerRef.current) {
+                        clearTimeout(cockpitRefreshTimerRef.current);
+                        cockpitRefreshTimerRef.current = null;
+                    }
                     document.removeEventListener('visibilitychange', onVisible);
                     if (retryTimer) clearTimeout(retryTimer);
-                    if (ws) { try { ws.close(); } catch (e) { } }
+                    if (ws) {
+                        const old = ws;
+                        ws = null;
+                        try { old.close(); } catch (e) { }
+                    }
                 };
             }, [auth.ok, canView]);
 
