@@ -3088,14 +3088,6 @@
                             <Button icon={<UIIcon name="ApiOutlined" />} onClick={() => setGuideOpen(true)}>
                                 <span className="tb-text">接入指南</span>
                             </Button>
-                            {canView && (
-                                <Tooltip title={auditLive ? '已连接 /ws/vault-events 全量实时推送，Agent 或其他终端的变更会自动同步，无需手动刷新' : '实时推送重连中，可点右侧按钮手动刷新'}>
-                                    <Tag className="rt-live-tag" color={auditLive ? 'success' : 'warning'} style={{ marginInlineEnd: 0, display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'default' }}>
-                                        <span className={'ck-dot ' + (auditLive ? 'live' : 'warn')} style={{ width: 6, height: 6 }} />
-                                        <span className="tb-text">{auditLive ? '实时同步' : '重连中'}</span>
-                                    </Tag>
-                                </Tooltip>
-                            )}
                             <Button icon={<UIIcon name="ReloadOutlined" />} onClick={reloadAll} title="刷新全部数据" />
                             <Button icon={<UIIcon name={isDark ? 'SunOutlined' : 'MoonOutlined'} />} onClick={toggleTheme} title="切换浅色/暗色主题" />
                             <Button icon={<UIIcon name="ArrowLeftOutlined" />} onClick={() => window.location.href = '/index.html'}>

@@ -635,14 +635,6 @@
             }
         }
 
-        /* 极窄屏（≤359px）顶栏已无余量，实时指示点一并隐藏，保持与改动前完全一致的宽度 */
-        @media (max-width: 359px) {
-            .topbar .rt-live-tag,
-            .topbar .ant-space-item:has(> .rt-live-tag) {
-                display: none !important;
-            }
-        }
-
         @media (max-width: 768px) {
             .topbar {
                 padding: 6px 10px;
@@ -673,14 +665,6 @@
             .topbar .ant-btn {
                 padding: 4px 9px;
                 height: 32px;
-            }
-            /* 窄屏顶栏空间紧张：实时状态只保留指示点，标签内边距清零，避免把右侧按钮组挤出屏幕 */
-            .topbar .rt-live-tag {
-                padding: 0 !important;
-                border: 0 !important;
-                background: transparent !important;
-                box-shadow: none !important;
-                min-width: 0;
             }
             .page-wrap {
                 padding: 12px 10px calc(24px + env(safe-area-inset-bottom));
@@ -4947,27 +4931,7 @@ function App() {
     onClick: () => setGuideOpen(true)
   }, React.createElement("span", {
     className: "tb-text"
-  }, "\u63A5\u5165\u6307\u5357")), canView && React.createElement(Tooltip, {
-    title: auditLive ? '已连接 /ws/vault-events 全量实时推送，Agent 或其他终端的变更会自动同步，无需手动刷新' : '实时推送重连中，可点右侧按钮手动刷新'
-  }, React.createElement(Tag, {
-    className: "rt-live-tag",
-    color: auditLive ? 'success' : 'warning',
-    style: {
-      marginInlineEnd: 0,
-      display: 'inline-flex',
-      alignItems: 'center',
-      gap: 5,
-      cursor: 'default'
-    }
-  }, React.createElement("span", {
-    className: 'ck-dot ' + (auditLive ? 'live' : 'warn'),
-    style: {
-      width: 6,
-      height: 6
-    }
-  }), React.createElement("span", {
-    className: "tb-text"
-  }, auditLive ? '实时同步' : '重连中'))), React.createElement(Button, {
+  }, "\u63A5\u5165\u6307\u5357")), React.createElement(Button, {
     icon: React.createElement(UIIcon, {
       name: "ReloadOutlined"
     }),
