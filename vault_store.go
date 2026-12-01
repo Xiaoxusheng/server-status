@@ -4097,6 +4097,11 @@ func (s *VaultStore) PreviewTokenAccess(tokenID string) (*VaultTokenPreview, err
 
 // RecordAccessLog 写入访问审计日志，并按需同步一份摘要到全站 audit.log
 func (s *VaultStore) RecordAccessLog(actorType, actorName, clientIP, action, targetType, targetName, decision, reason string, mirrorGlobal bool) {
+	s.RecordAccessLogWithPreview(actorType, actorName, clientIP, action, targetType, targetName, decision, reason, mirrorGlobal, nil)
+}
+
+// RecordAccessLogWithPreview 写入访问审计日志，并随 /ws/vault-events 附带瞬时可视化预览（不落库，零密钥明文）
+func (s *VaultStore) RecordAccessLogWithPreview(actorType, actorName, clientIP, action, targetType, targetName, decision, reason string, mirrorGlobal bool, preview *VaultLivePreview) {
 	if s == nil || s.db == nil {
 		return
 	}
@@ -4140,7 +4145,7 @@ func (s *VaultStore) RecordAccessLog(actorType, actorName, clientIP, action, tar
 			Reason:     reason,
 		}
 		vaultAuditHub.broadcast(entry)
-		vaultEventsHub.broadcastAudit(entry)
+		vaultEventsHub.broadcastAuditWithPreview(entry, preview)
 	}
 
 	if mirrorGlobal {

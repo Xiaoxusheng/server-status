@@ -20,8 +20,10 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,18 +40,49 @@ const (
 	vaultEventsReadTimeoutLn = 2 // ReadDeadline = ping 周期的该倍数
 )
 
+// VaultPreviewMatch 实时操作浮窗中的命中/关联条目精简预览（严禁包含密钥明文）
+type VaultPreviewMatch struct {
+	Type   string `json:"type,omitempty"`   // memory / server / handoff / prompt / secret
+	Key    string `json:"key,omitempty"`    // slug / alias / project / name
+	Title  string `json:"title,omitempty"`  // 人类可读标题
+	Reason string `json:"reason,omitempty"` // 匹配方式或简短说明
+}
+
+// VaultPreviewDiff 实时操作浮窗中的单行变更摘要（+ 新增 / - 删除 / 空格 上下文）
+type VaultPreviewDiff struct {
+	Op   string `json:"op"`
+	Text string `json:"text"`
+}
+
+// VaultLivePreview 随 /ws/vault-events 审计帧附带的瞬时可视化预览（不落库，不膨胀审计表，严禁放密钥明文）
+type VaultLivePreview struct {
+	Verb       string              `json:"verb,omitempty"`        // 中文操作动词，如「检索知识库」「修改共享记忆」
+	Title      string              `json:"title,omitempty"`       // 目标标题或主题
+	Subtitle   string              `json:"subtitle,omitempty"`    // 辅助信息（slug / 分支 / 分类 / 环境）
+	Query      string              `json:"query,omitempty"`       // 检索关键词（mcp.search）
+	HitsCount  *int                `json:"hits_count,omitempty"`  // 检索命中数（指针区分 0 命中与未设置）
+	Matches    []VaultPreviewMatch `json:"matches,omitempty"`     // Top 3 命中或加载条目
+	Snippet    string              `json:"snippet,omitempty"`     // 变更原因 / 摘要 / 吹哨证据预览（截断 <= 240 字）
+	DiffLines  []VaultPreviewDiff  `json:"diff_lines,omitempty"`  // 最多 6 行真实修改片段
+	DiffStats  string              `json:"diff_stats,omitempty"`  // 如 "+8 行 / -2 行" 或 "追加 +320 字"
+	Badges     []string            `json:"badges,omitempty"`      // 精炼标签（最多 3 个）
+	TargetID   string              `json:"target_id,omitempty"`   // 目标资源 ID（供前端直达详情/版本对比）
+	DurationMs int64               `json:"duration_ms,omitempty"` // MCP 工具执行耗时（毫秒）
+}
+
 // VaultRealtimeEvent 知识库全量实时推送统一帧结构
 type VaultRealtimeEvent struct {
-	Seq       uint64          `json:"seq"`
-	Type      string          `json:"type"`                 // "hello" | "change" | "audit"
-	Resource  string          `json:"resource,omitempty"`   // memory / flag / handoff / inbox / server / prompt / secret / token / backup / digest / audit
-	Action    string          `json:"action,omitempty"`     // create / update / delete / lock / status / toggle / revoke / resolve / promote / dismiss / archive / run / config / log
-	ID        string          `json:"id,omitempty"`         // 受影响资源 ID（flag 事件时为 memory_id，便于联动刷新记忆详情）
-	Slug      string          `json:"slug,omitempty"`       // 可选 slug / project / name 标识
-	ActorType string          `json:"actor_type,omitempty"` // web_user / agent_token / system
-	ActorName string          `json:"actor_name,omitempty"`
-	Timestamp string          `json:"timestamp"`
-	Audit     *VaultAccessLog `json:"audit,omitempty"` // type == "audit" 时携带完整审计行
+	Seq       uint64            `json:"seq"`
+	Type      string            `json:"type"`                 // "hello" | "change" | "audit"
+	Resource  string            `json:"resource,omitempty"`   // memory / flag / handoff / inbox / server / prompt / secret / token / backup / digest / audit
+	Action    string            `json:"action,omitempty"`     // create / update / delete / lock / status / toggle / revoke / resolve / promote / dismiss / archive / run / config / log
+	ID        string            `json:"id,omitempty"`         // 受影响资源 ID（flag 事件时为 memory_id，便于联动刷新记忆详情）
+	Slug      string            `json:"slug,omitempty"`       // 可选 slug / project / name 标识
+	ActorType string            `json:"actor_type,omitempty"` // web_user / agent_token / system
+	ActorName string            `json:"actor_name,omitempty"`
+	Timestamp string            `json:"timestamp"`
+	Audit     *VaultAccessLog   `json:"audit,omitempty"`   // type == "audit" 时携带完整审计行
+	Preview   *VaultLivePreview `json:"preview,omitempty"` // 可选：随审计帧附带的实时动画预览（零密钥明文）
 }
 
 type vaultEventsClient struct {
@@ -182,6 +215,11 @@ func (h *vaultEventsStreamHub) publishChange(resource, action, id, slug, actorTy
 
 // broadcastAudit 广播单条访问审计日志（非阻塞）
 func (h *vaultEventsStreamHub) broadcastAudit(entry VaultAccessLog) {
+	h.broadcastAuditWithPreview(entry, nil)
+}
+
+// broadcastAuditWithPreview 广播访问审计日志并附带可选瞬时预览（非阻塞）
+func (h *vaultEventsStreamHub) broadcastAuditWithPreview(entry VaultAccessLog, preview *VaultLivePreview) {
 	if h == nil {
 		return
 	}
@@ -196,7 +234,177 @@ func (h *vaultEventsStreamHub) broadcastAudit(entry VaultAccessLog) {
 		ActorName: entry.ActorName,
 		Timestamp: entry.CreatedAt,
 		Audit:     &cp,
+		Preview:   preview,
 	})
+}
+
+// vaultPreviewSnippet 清理换行并截断文本用于实时浮窗展示（永不泄露私钥）
+func vaultPreviewSnippet(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if s == "" || maxRunes <= 0 {
+		return ""
+	}
+	if vaultContainsPrivateKey(s) {
+		return "[敏感私钥内容已脱敏]"
+	}
+	// 压缩连续空白便于浮窗紧凑展示
+	fields := strings.Fields(s)
+	clean := strings.Join(fields, " ")
+	runes := []rune(clean)
+	if len(runes) <= maxRunes {
+		return clean
+	}
+	return string(runes[:maxRunes]) + "…"
+}
+
+func vaultTrimDiffLine(s string, maxRunes int) string {
+	s = strings.TrimRight(s, "\r")
+	if vaultContainsPrivateKey(s) {
+		return "[已脱敏]"
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "…"
+}
+
+// vaultBuildAddedLinesPreview 从新增/追加文本提取最多 maxLines 行非空变更预览
+func vaultBuildAddedLinesPreview(text string, maxLines int) []VaultPreviewDiff {
+	if maxLines <= 0 || strings.TrimSpace(text) == "" {
+		return nil
+	}
+	rawLines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	out := make([]VaultPreviewDiff, 0, maxLines)
+	for _, ln := range rawLines {
+		trimmed := strings.TrimSpace(ln)
+		if trimmed == "" {
+			continue
+		}
+		out = append(out, VaultPreviewDiff{
+			Op:   "+",
+			Text: vaultTrimDiffLine(trimmed, 100),
+		})
+		if len(out) >= maxLines {
+			break
+		}
+	}
+	return out
+}
+
+// vaultBuildCompactDiff 计算两段 Markdown 文本的轻量行级差异摘要（用于实时浮窗预览，O(N+M) 且耗时 <1ms）
+func vaultBuildCompactDiff(oldText, newText string, maxLines int) ([]VaultPreviewDiff, string) {
+	if maxLines <= 0 {
+		maxLines = 6
+	}
+	splitLines := func(s string) []string {
+		s = strings.ReplaceAll(strings.TrimSpace(s), "\r\n", "\n")
+		if s == "" {
+			return nil
+		}
+		return strings.Split(s, "\n")
+	}
+	oldLines := splitLines(oldText)
+	newLines := splitLines(newText)
+
+	// 裁剪共同前后缀，快速定位改动区间
+	prefix := 0
+	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
+		prefix++
+	}
+	oldEnd := len(oldLines)
+	newEnd := len(newLines)
+	for oldEnd > prefix && newEnd > prefix && oldLines[oldEnd-1] == newLines[newEnd-1] {
+		oldEnd--
+		newEnd--
+	}
+
+	oldMid := oldLines[prefix:oldEnd]
+	newMid := newLines[prefix:newEnd]
+
+	// 频次计数快速过滤仅位移未变化的行，准确统计增删行数并挑出代表性 diff 行
+	oldCount := make(map[string]int, len(oldMid))
+	for _, l := range oldMid {
+		if t := strings.TrimSpace(l); t != "" {
+			oldCount[t]++
+		}
+	}
+	newCount := make(map[string]int, len(newMid))
+	for _, l := range newMid {
+		if t := strings.TrimSpace(l); t != "" {
+			newCount[t]++
+		}
+	}
+
+	removed := make([]string, 0)
+	remRem := make(map[string]int, len(newCount))
+	for k, v := range newCount {
+		remRem[k] = v
+	}
+	for _, l := range oldMid {
+		t := strings.TrimSpace(l)
+		if t == "" {
+			continue
+		}
+		if remRem[t] > 0 {
+			remRem[t]--
+			continue
+		}
+		removed = append(removed, t)
+	}
+
+	added := make([]string, 0)
+	addRem := make(map[string]int, len(oldCount))
+	for k, v := range oldCount {
+		addRem[k] = v
+	}
+	for _, l := range newMid {
+		t := strings.TrimSpace(l)
+		if t == "" {
+			continue
+		}
+		if addRem[t] > 0 {
+			addRem[t]--
+			continue
+		}
+		added = append(added, t)
+	}
+
+	if len(added) == 0 && len(removed) == 0 {
+		return nil, "元信息或格式微调"
+	}
+
+	var stats string
+	switch {
+	case len(added) > 0 && len(removed) > 0:
+		stats = fmt.Sprintf("+%d 行 / -%d 行", len(added), len(removed))
+	case len(added) > 0:
+		stats = fmt.Sprintf("新增 +%d 行", len(added))
+	default:
+		stats = fmt.Sprintf("删减 -%d 行", len(removed))
+	}
+
+	// 均衡展示删除行与新增行（优先各取一半，剩余名额补给另一侧）
+	maxDel := maxLines / 2
+	if len(added) < maxLines-maxDel {
+		maxDel = maxLines - len(added)
+	}
+	if maxDel > len(removed) {
+		maxDel = len(removed)
+	}
+	maxAdd := maxLines - maxDel
+	if maxAdd > len(added) {
+		maxAdd = len(added)
+	}
+
+	out := make([]VaultPreviewDiff, 0, maxDel+maxAdd)
+	for i := 0; i < maxDel; i++ {
+		out = append(out, VaultPreviewDiff{Op: "-", Text: vaultTrimDiffLine(removed[i], 100)})
+	}
+	for i := 0; i < maxAdd; i++ {
+		out = append(out, VaultPreviewDiff{Op: "+", Text: vaultTrimDiffLine(added[i], 100)})
+	}
+	return out, stats
 }
 
 // vaultEventsWSHandler GET /ws/vault-events：知识库全量实时事件流

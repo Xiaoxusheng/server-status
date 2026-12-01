@@ -158,6 +158,7 @@ func buildMCPOpsToolsForToken(tok *VaultToken) []mcpToolDef {
 }
 
 func execMCPServerHealth(ctx context.Context, tok *VaultToken, clientIP string) mcpToolResult {
+	start := time.Now()
 	if !tok.HasScope("ops:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.server_health", "ops", "host", "deny", "missing_scope_ops_read", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 ops:read 权限"}, true)
@@ -180,7 +181,14 @@ func execMCPServerHealth(ctx context.Context, tok *VaultToken, clientIP string) 
 		}
 	}
 
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.server_health", "ops", "host", "allow", "", false)
+	opsPreview := &VaultLivePreview{
+		Verb:       "巡检主机健康",
+		Title:      st.Hostname,
+		Subtitle:   fmt.Sprintf("CPU %.1f%% · 内存 %.1f%% · 磁盘 %.1f%%", st.CPUUsage, st.MemoryUsage, st.DiskUsage),
+		Badges:     []string{fmt.Sprintf("告警 %d", firingAlerts), fmt.Sprintf("发现 %d", openFindings)},
+		DurationMs: time.Since(start).Milliseconds(),
+	}
+	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.server_health", "ops", "host", "allow", "", false, opsPreview)
 	return mcpToolJSON(map[string]interface{}{
 		"hostname":            st.Hostname,
 		"os":                  st.OS,
@@ -315,7 +323,13 @@ func execMCPDockerStatus(ctx context.Context, raw json.RawMessage, tok *VaultTok
 		}
 	}
 
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.docker_status", "ops", target, "allow", fmt.Sprintf("matched=%d", len(filtered)), false)
+	dockerPreview := &VaultLivePreview{
+		Verb:     "查看容器状态",
+		Title:    target,
+		Subtitle: fmt.Sprintf("匹配 %d 个容器", len(filtered)),
+		Badges:   []string{"ops:read"},
+	}
+	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.docker_status", "ops", target, "allow", fmt.Sprintf("matched=%d", len(filtered)), false, dockerPreview)
 	return mcpToolJSON(resp, false)
 }
 
@@ -430,7 +444,13 @@ func execMCPPortsAndServices(ctx context.Context, raw json.RawMessage, tok *Vaul
 		resp["services"] = matchedSvcs
 	}
 
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.ports_and_services", "ops", fmt.Sprintf("q=%s port=%d", q, args.Port), "allow", fmt.Sprintf("ports=%d", len(matchedPorts)), false)
+	portsPreview := &VaultLivePreview{
+		Verb:     "排查监听端口",
+		Title:    fmt.Sprintf("匹配 %d 个端口", len(matchedPorts)),
+		Subtitle: strings.TrimSpace(fmt.Sprintf("筛选 q=%s port=%d", q, args.Port)),
+		Badges:   []string{"ops:read"},
+	}
+	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.ports_and_services", "ops", fmt.Sprintf("q=%s port=%d", q, args.Port), "allow", fmt.Sprintf("ports=%d", len(matchedPorts)), false, portsPreview)
 	return mcpToolJSON(resp, false)
 }
 
@@ -477,7 +497,13 @@ func execMCPRecentAlerts(ctx context.Context, raw json.RawMessage, tok *VaultTok
 		findings = []SecurityFinding{}
 	}
 
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.recent_alerts", "ops", "alerts", "allow", fmt.Sprintf("alerts=%d findings=%d", len(alerts), totalOpenFindings), false)
+	alertPreview := &VaultLivePreview{
+		Verb:     "拉取近期告警",
+		Title:    fmt.Sprintf("告警 %d 条 · 安全发现 %d 项", len(alerts), totalOpenFindings),
+		Subtitle: "告警与安全中心巡检",
+		Badges:   []string{"ops:read"},
+	}
+	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.recent_alerts", "ops", "alerts", "allow", fmt.Sprintf("alerts=%d findings=%d", len(alerts), totalOpenFindings), false, alertPreview)
 	return mcpToolJSON(map[string]interface{}{
 		"alerts_count":        len(alerts),
 		"alerts":              alerts,

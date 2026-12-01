@@ -1095,6 +1095,623 @@
             .ck-canvas-hd { gap: 8px; margin-bottom: 12px; padding-bottom: 10px; }
             .ck-feed-item { grid-template-columns: 62px auto 1fr auto; }
         }
+    
+        /* 笔记本 1280px 宽度隐藏顶栏副标，避免右侧首页按钮贴边截断 */
+        @media (max-width: 1320px) {
+            .topbar .tb-sub { display: none; }
+        }
+
+        /* ==================== 实时 Agent 操作动画浮窗（Live Telemetry Dock） ==================== */
+        :root {
+            --live-card-bg: rgba(255, 255, 255, 0.94);
+            --live-card-border: rgba(15, 23, 42, 0.09);
+            --live-card-shadow: 0 14px 36px -10px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.06);
+            --live-surface-soft: rgba(15, 23, 42, 0.035);
+            --live-surface-hover: rgba(15, 23, 42, 0.065);
+            --live-diff-bg: #f8fafc;
+            --live-diff-add-bg: rgba(16, 185, 129, 0.10);
+            --live-diff-add-fg: #047857;
+            --live-diff-del-bg: rgba(239, 68, 68, 0.09);
+            --live-diff-del-fg: #b91c1c;
+        }
+        html.dark {
+            --live-card-bg: rgba(22, 24, 29, 0.92);
+            --live-card-border: rgba(255, 255, 255, 0.11);
+            --live-card-shadow: 0 18px 44px -10px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.04);
+            --live-surface-soft: rgba(255, 255, 255, 0.045);
+            --live-surface-hover: rgba(255, 255, 255, 0.085);
+            --live-diff-bg: rgba(255, 255, 255, 0.03);
+            --live-diff-add-bg: rgba(16, 185, 129, 0.16);
+            --live-diff-add-fg: #34d399;
+            --live-diff-del-bg: rgba(239, 68, 68, 0.17);
+            --live-diff-del-fg: #f87171;
+        }
+
+        .live-toggle-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .live-toggle-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: var(--color-text-tertiary);
+            flex-shrink: 0;
+            transition: background-color 0.2s, box-shadow 0.2s;
+        }
+        .live-toggle-dot.is-on {
+            background: #10b981;
+            box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.2);
+        }
+
+        .live-dock {
+            position: fixed;
+            right: 20px;
+            bottom: 20px;
+            width: 420px;
+            max-width: calc(100vw - 32px);
+            z-index: 950;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            pointer-events: none;
+        }
+        .live-dock > * {
+            pointer-events: auto;
+        }
+
+        .live-dock-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 5px 10px;
+            border-radius: 8px;
+            background: var(--live-card-bg);
+            border: 1px solid var(--live-card-border);
+            box-shadow: 0 6px 18px -6px rgba(0, 0, 0, 0.14);
+            backdrop-filter: blur(14px) saturate(150%);
+            -webkit-backdrop-filter: blur(14px) saturate(150%);
+            font-size: 11.5px;
+            color: var(--color-text-secondary);
+            animation: liveCardEnter 240ms cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        .live-dock-bar-meta {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-variant-numeric: tabular-nums;
+        }
+        .live-dock-pause-tag {
+            font-size: 10.5px;
+            padding: 0 5px;
+            border-radius: 4px;
+            background: var(--live-surface-soft);
+            color: var(--color-text-tertiary);
+        }
+        .live-dock-bar-actions {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+        }
+        .live-mini-btn {
+            border: none;
+            background: transparent;
+            color: var(--color-text-tertiary);
+            font-size: 11.5px;
+            padding: 1px 6px;
+            border-radius: 4px;
+            cursor: pointer;
+            transition: background-color 0.15s, color 0.15s;
+        }
+        .live-mini-btn:hover {
+            background: var(--live-surface-hover);
+            color: var(--color-text);
+        }
+
+        @keyframes liveCardEnter {
+            0% {
+                opacity: 0;
+                transform: translate3d(0, 20px, 0) scale(0.955);
+            }
+            100% {
+                opacity: 1;
+                transform: translate3d(0, 0, 0) scale(1);
+            }
+        }
+        @keyframes liveCardExit {
+            0% {
+                opacity: 1;
+                transform: translate3d(0, 0, 0) scale(1);
+            }
+            100% {
+                opacity: 0;
+                transform: translate3d(24px, 0, 0) scale(0.97);
+            }
+        }
+        @keyframes liveAccentSheen {
+            0% { transform: translateX(-110%); opacity: 0.9; }
+            100% { transform: translateX(240%); opacity: 0; }
+        }
+        @keyframes liveSonar {
+            0% { transform: scale(1); opacity: 0.65; }
+            100% { transform: scale(2.55); opacity: 0; }
+        }
+        @keyframes liveBodyReveal {
+            0% { opacity: 0; transform: translateY(4px); }
+            100% { opacity: 1; transform: translateY(0); }
+        }
+
+        .live-card {
+            --live-accent: #1677ff;
+            --live-accent-soft: rgba(22, 119, 255, 0.12);
+            position: relative;
+            overflow: hidden;
+            border-radius: 10px;
+            background: var(--live-card-bg);
+            border: 1px solid var(--live-card-border);
+            box-shadow: var(--live-card-shadow);
+            backdrop-filter: blur(16px) saturate(160%);
+            -webkit-backdrop-filter: blur(16px) saturate(160%);
+            color: var(--color-text);
+            transform-origin: bottom right;
+            animation: liveCardEnter 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+            transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease, border-color 180ms ease;
+        }
+        .live-card.tone-search,
+        .live-card.tone-read {
+            --live-accent: #1677ff;
+            --live-accent-soft: rgba(22, 119, 255, 0.12);
+        }
+        .live-card.tone-write {
+            --live-accent: #10b981;
+            --live-accent-soft: rgba(16, 185, 129, 0.13);
+        }
+        .live-card.tone-warn {
+            --live-accent: #f59e0b;
+            --live-accent-soft: rgba(245, 158, 11, 0.14);
+        }
+        .live-card.tone-deny {
+            --live-accent: #ef4444;
+            --live-accent-soft: rgba(239, 68, 68, 0.14);
+        }
+        .live-card:hover {
+            border-color: var(--color-border-strong);
+        }
+        .live-card.is-pinned {
+            border-color: var(--live-accent);
+        }
+        .live-card.is-stacked.depth-1 {
+            transform: scale(0.982);
+            opacity: 0.90;
+        }
+        .live-card.is-stacked.depth-2 {
+            transform: scale(0.964);
+            opacity: 0.78;
+        }
+        .live-dock.is-hovered .live-card.is-stacked {
+            transform: scale(1);
+            opacity: 1;
+        }
+        .live-card.is-exiting {
+            animation: liveCardExit 220ms cubic-bezier(0.4, 0, 1, 1) forwards;
+            pointer-events: none;
+        }
+
+        .live-card-accent {
+            position: relative;
+            height: 2.5px;
+            width: 100%;
+            background: var(--live-accent);
+            overflow: hidden;
+        }
+        .live-card-sheen {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 45%;
+            height: 100%;
+            background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.85), transparent);
+            animation: liveAccentSheen 760ms cubic-bezier(0.22, 1, 0.36, 1) 80ms 1 both;
+        }
+
+        .live-card-hd {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 10px 12px 6px;
+        }
+        .live-card-hd-left {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            min-width: 0;
+            flex: 1;
+        }
+        .live-card-hd-right {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            flex-shrink: 0;
+        }
+        .live-sonar-wrap {
+            position: relative;
+            width: 8px;
+            height: 8px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }
+        .live-sonar-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: var(--live-accent);
+        }
+        .live-sonar-ring {
+            position: absolute;
+            inset: 0;
+            border-radius: 50%;
+            background: var(--live-accent);
+            animation: liveSonar 960ms ease-out 2 both;
+        }
+        .live-actor-pill {
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 11px;
+            font-weight: 600;
+            padding: 1px 6px;
+            border-radius: 4px;
+            background: var(--live-accent-soft);
+            color: var(--live-accent);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: 126px;
+        }
+        .live-verb {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            font-size: 12.5px;
+            font-weight: 600;
+            color: var(--color-text);
+            white-space: nowrap;
+        }
+        .live-meta-chip {
+            font-size: 10.5px;
+            font-variant-numeric: tabular-nums;
+            padding: 1px 5px;
+            border-radius: 4px;
+            background: var(--live-surface-soft);
+            color: var(--color-text-tertiary);
+            white-space: nowrap;
+        }
+        .live-meta-chip.is-deny {
+            background: rgba(239, 68, 68, 0.14);
+            color: #ef4444;
+            font-weight: 600;
+        }
+        .live-icon-btn {
+            width: 22px;
+            height: 22px;
+            border: none;
+            border-radius: 5px;
+            background: transparent;
+            color: var(--color-text-tertiary);
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 11px;
+            cursor: pointer;
+            transition: background-color 0.15s, color 0.15s;
+        }
+        .live-icon-btn:hover {
+            background: var(--live-surface-hover);
+            color: var(--color-text);
+        }
+        .live-icon-btn.is-active {
+            background: var(--live-accent-soft);
+            color: var(--live-accent);
+        }
+
+        .live-card-body {
+            padding: 2px 12px 9px;
+            display: flex;
+            flex-direction: column;
+            gap: 7px;
+            animation: liveBodyReveal 200ms ease-out 60ms both;
+        }
+        .live-search-block,
+        .live-target-block {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+        }
+        .live-query-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .live-query-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            min-width: 0;
+            flex: 1;
+            padding: 5px 9px;
+            border-radius: 6px;
+            background: var(--live-surface-soft);
+            border: 1px solid var(--live-card-border);
+            font-size: 12.5px;
+            font-weight: 500;
+            color: var(--color-text);
+            overflow: hidden;
+        }
+        .live-query-pill > span {
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .live-hits-pill {
+            font-size: 11px;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            padding: 2px 7px;
+            border-radius: 5px;
+            background: rgba(22, 119, 255, 0.11);
+            color: #1677ff;
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+        .live-hits-pill.is-zero {
+            background: rgba(245, 158, 11, 0.15);
+            color: #d97706;
+        }
+        html.dark .live-hits-pill {
+            background: rgba(59, 130, 246, 0.18);
+            color: #60a5fa;
+        }
+        html.dark .live-hits-pill.is-zero {
+            background: rgba(245, 158, 11, 0.2);
+            color: #fbbf24;
+        }
+
+        .live-target-head {
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .live-target-title {
+            font-size: 13.5px;
+            font-weight: 600;
+            color: var(--color-text);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            min-width: 0;
+            flex: 1;
+        }
+        .live-diff-stat {
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 11px;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            color: var(--live-accent);
+            background: var(--live-accent-soft);
+            padding: 1px 6px;
+            border-radius: 4px;
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+        .live-sub-row {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            flex-wrap: wrap;
+        }
+        .live-sub-text {
+            font-size: 11px;
+            color: var(--color-text-tertiary);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            max-width: 210px;
+        }
+        .live-badge {
+            font-size: 10.5px;
+            padding: 0 5px;
+            line-height: 18px;
+            border-radius: 4px;
+            background: var(--live-surface-soft);
+            border: 1px solid var(--live-card-border);
+            color: var(--color-text-secondary);
+            white-space: nowrap;
+        }
+
+        .live-snippet {
+            font-size: 12px;
+            line-height: 1.5;
+            color: var(--color-text-secondary);
+            padding-left: 8px;
+            border-left: 2px solid var(--live-accent-soft);
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+            word-break: break-word;
+        }
+
+        .live-matches {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+        .live-match-row {
+            width: 100%;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 8px;
+            border-radius: 6px;
+            border: 1px solid var(--live-card-border);
+            background: var(--live-surface-soft);
+            color: var(--color-text);
+            font-size: 12px;
+            text-align: left;
+            cursor: pointer;
+            transition: background-color 0.15s, border-color 0.15s;
+        }
+        .live-match-row:hover {
+            background: var(--live-surface-hover);
+            border-color: var(--live-accent);
+        }
+        .live-match-type {
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 10px;
+            text-transform: uppercase;
+            padding: 0 4px;
+            border-radius: 3px;
+            background: var(--color-surface);
+            border: 1px solid var(--color-border);
+            color: var(--color-text-tertiary);
+            flex-shrink: 0;
+        }
+        .live-match-title {
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            flex: 1;
+            min-width: 0;
+        }
+        .live-match-reason {
+            font-size: 10.5px;
+            color: var(--color-text-tertiary);
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+
+        .live-diff-box {
+            border-radius: 6px;
+            border: 1px solid var(--live-card-border);
+            background: var(--live-diff-bg);
+            padding: 4px 0;
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 11px;
+            line-height: 1.5;
+            overflow: hidden;
+        }
+        .live-diff-line {
+            display: flex;
+            align-items: baseline;
+            gap: 6px;
+            padding: 1px 8px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .live-diff-line.is-add {
+            background: var(--live-diff-add-bg);
+            color: var(--live-diff-add-fg);
+        }
+        .live-diff-line.is-del {
+            background: var(--live-diff-del-bg);
+            color: var(--live-diff-del-fg);
+        }
+        .live-diff-sign {
+            font-weight: 700;
+            flex-shrink: 0;
+            width: 10px;
+            text-align: center;
+        }
+        .live-diff-text {
+            overflow: hidden;
+            text-overflow: ellipsis;
+            min-width: 0;
+        }
+
+        .live-card-ft {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 6px 12px 8px;
+            border-top: 1px solid var(--live-card-border);
+            font-size: 11px;
+        }
+        .live-ft-time {
+            color: var(--color-text-tertiary);
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+        }
+        .live-ft-actions {
+            display: inline-flex;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+        .live-link-btn {
+            border: none;
+            background: transparent;
+            padding: 0;
+            font-size: 11.5px;
+            color: var(--color-text-secondary);
+            cursor: pointer;
+            transition: color 0.15s;
+        }
+        .live-link-btn:hover {
+            color: var(--color-text);
+        }
+        .live-link-btn.is-primary {
+            color: var(--live-accent);
+            font-weight: 500;
+        }
+        .live-link-btn.is-primary:hover {
+            text-decoration: underline;
+        }
+
+        .live-progress-track {
+            height: 2px;
+            width: 100%;
+            background: var(--live-surface-soft);
+            overflow: hidden;
+        }
+        .live-progress-fill {
+            height: 100%;
+            background: var(--live-accent);
+            opacity: 0.72;
+            transition: width 210ms linear;
+        }
+
+        @media (max-width: 768px) {
+            .live-dock {
+                left: 10px;
+                right: 10px;
+                bottom: 12px;
+                width: auto;
+                max-width: none;
+                gap: 6px;
+            }
+            .live-card-hd { padding: 8px 10px 5px; }
+            .live-card-body { padding: 2px 10px 7px; gap: 6px; }
+            .live-card-ft { padding: 5px 10px 7px; }
+            .live-actor-pill { max-width: 96px; }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .live-card,
+            .live-card.is-exiting,
+            .live-card-sheen,
+            .live-sonar-ring,
+            .live-card-body {
+                animation: none !important;
+                transition: opacity 150ms ease !important;
+            }
+        }
     </style>
     <script>
         (function () {
@@ -1251,6 +1868,201 @@ const fmtClockTime = s => {
   if (isNaN(d.getTime())) return '-';
   const p = n => String(n).padStart(2, '0');
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+};
+const LIVE_SILENT_ACTIONS = new Set(['mcp.initialize', 'mcp.prompts_list']);
+const shouldAutoPopLiveEvent = entry => {
+  if (!entry) return false;
+  if (entry.decision === 'deny') return true;
+  if (entry.actor_type !== 'agent_token') return false;
+  if (LIVE_SILENT_ACTIONS.has(entry.action || '')) return false;
+  return true;
+};
+const parseReasonKV = reason => {
+  const out = {};
+  if (!reason) return out;
+  const mPurpose = reason.match(/purpose=(.+)$/);
+  if (mPurpose) out.purpose = mPurpose[1].trim();
+  const head = mPurpose ? reason.slice(0, mPurpose.index) : reason;
+  head.split(/\s+/).forEach(part => {
+    const idx = part.indexOf('=');
+    if (idx > 0) out[part.slice(0, idx)] = part.slice(idx + 1);
+  });
+  return out;
+};
+const buildFallbackLivePreview = entry => {
+  const act = entry && entry.action || '';
+  const target = entry && entry.target_name || '';
+  const reason = entry && entry.reason || '';
+  const deny = entry && entry.decision === 'deny';
+  const kv = parseReasonKV(reason);
+  if (deny) {
+    return {
+      verb: act === 'mcp.get_secret' ? '拦截密钥取用' : act === 'mcp.auth' ? '鉴权拦截' : '安全闸门拦截',
+      title: target || act,
+      subtitle: act,
+      snippet: reason || '请求被安全策略拒绝',
+      badges: ['已拦截']
+    };
+  }
+  if (act === 'mcp.search') {
+    const hits = kv.hits !== undefined ? Number(kv.hits) : undefined;
+    const badges = [];
+    if (kv.type && kv.type !== 'all') badges.push(kv.type);
+    if (hits === 0) badges.push('0 命中盲区');
+    return {
+      verb: '检索知识库',
+      query: target,
+      hits_count: Number.isFinite(hits) ? hits : undefined,
+      badges
+    };
+  }
+  if (act === 'mcp.get_memory') {
+    const badges = [];
+    if (reason === 'outline_only') badges.push('目录大纲');else if (reason.startsWith('section=')) badges.push('按节: ' + reason.slice(8));else if (reason === 'auto_guard') badges.push('超长护栏');else badges.push('全文读取');
+    return {
+      verb: '读取共享记忆',
+      title: target,
+      subtitle: '共享记忆',
+      badges
+    };
+  }
+  if (act === 'mcp.upsert_memory') {
+    const isCreate = kv.op === 'create';
+    const bytes = Number(kv.bytes) || 0;
+    return {
+      verb: isCreate ? '新建共享记忆' : '修改共享记忆',
+      title: target,
+      subtitle: '共享记忆',
+      snippet: kv.purpose || '',
+      diff_stats: bytes > 0 ? bytes >= 1024 ? (bytes / 1024).toFixed(1) + ' KB' : bytes + ' B' : '',
+      badges: [isCreate ? '新建条目' : '已留快照']
+    };
+  }
+  if (act === 'mcp.save_handoff' || act === 'mcp.get_handoff') {
+    return {
+      verb: act === 'mcp.save_handoff' ? '更新任务接力棒' : '读取任务接力棒',
+      title: target,
+      subtitle: '项目任务接力棒',
+      badges: kv.status ? [kv.status] : []
+    };
+  }
+  if (act === 'mcp.flag_memory') {
+    return {
+      verb: '吹哨标记存疑',
+      title: target,
+      subtitle: '存疑待复核',
+      snippet: reason.replace(/^(new|deduped):\s*/i, ''),
+      badges: [reason.startsWith('deduped') ? '去重复用' : '新增存疑']
+    };
+  }
+  if (act === 'mcp.session_bootstrap') {
+    const badges = [];
+    if (kv.scene) badges.push(kv.scene);
+    if (kv.stds) badges.push(kv.stds + ' 条规范');
+    return {
+      verb: '开工加载上下文',
+      title: target === '*' ? '全局协作规范' : target,
+      subtitle: '一键开工打包',
+      badges
+    };
+  }
+  if (act === 'mcp.get_secret') {
+    return {
+      verb: '读取加密密钥',
+      title: target,
+      subtitle: kv.env ? '环境 ' + kv.env : '加密密钥库',
+      snippet: kv.purpose || '',
+      badges: [kv.env || 'secret', '零明文脱敏']
+    };
+  }
+  if (act === 'mcp.get_server' || act === 'mcp.list_servers') {
+    return {
+      verb: act === 'mcp.get_server' ? '读取服务器资产' : '浏览服务器列表',
+      title: target === '*' ? '全部服务器资产' : target,
+      subtitle: reason
+    };
+  }
+  if (act === 'mcp.prompts_get' || act === 'mcp.get_prompt') {
+    return {
+      verb: '调用 Prompt 模板',
+      title: target,
+      subtitle: '共享模板'
+    };
+  }
+  if (act === 'mcp.list_memories' || act === 'mcp.list_handoffs' || act === 'mcp.list_inbox' || act === 'mcp.list_prompts' || act === 'mcp.list_secrets') {
+    return {
+      verb: '浏览知识库列表',
+      title: act.replace('mcp.', ''),
+      subtitle: reason ? '返回 ' + reason : target
+    };
+  }
+  if (act === 'mcp.resolve_inbox') {
+    return {
+      verb: '处理收件箱',
+      title: target,
+      badges: kv.status ? [kv.status] : []
+    };
+  }
+  if (act === 'mcp.server_health' || act === 'mcp.docker_status' || act === 'mcp.ports_and_services' || act === 'mcp.recent_alerts') {
+    const map = {
+      'mcp.server_health': '巡检主机健康',
+      'mcp.docker_status': '查看容器状态',
+      'mcp.ports_and_services': '排查监听端口',
+      'mcp.recent_alerts': '拉取近期告警'
+    };
+    return {
+      verb: map[act] || '运维副驾驶巡检',
+      title: target || '本机实态',
+      subtitle: reason
+    };
+  }
+  return {
+    verb: act ? act.replace(/^mcp\./, '') : '知识库操作',
+    title: target || '-',
+    snippet: reason
+  };
+};
+const resolveLiveCardMeta = (entry, preview) => {
+  const p = preview || buildFallbackLivePreview(entry);
+  const act = entry && entry.action || '';
+  const deny = entry && entry.decision === 'deny';
+  let tone = 'read';
+  let icon = 'FileTextOutlined';
+  if (deny) {
+    tone = 'deny';
+    icon = 'SafetyCertificateOutlined';
+  } else if (act === 'mcp.flag_memory') {
+    tone = 'warn';
+    icon = 'FlagOutlined';
+  } else if (act === 'mcp.search') {
+    tone = p.hits_count === 0 ? 'warn' : 'search';
+    icon = 'SearchOutlined';
+  } else if (act === 'mcp.upsert_memory') {
+    tone = 'write';
+    icon = 'EditOutlined';
+  } else if (act === 'mcp.save_handoff' || act === 'mcp.resolve_inbox') {
+    tone = 'write';
+    icon = 'SwapOutlined';
+  } else if (act === 'mcp.get_secret') {
+    tone = 'warn';
+    icon = 'KeyOutlined';
+  } else if (act === 'mcp.session_bootstrap') {
+    tone = 'search';
+    icon = 'RocketOutlined';
+  } else if (act === 'mcp.get_server' || act === 'mcp.list_servers') {
+    tone = 'read';
+    icon = 'CloudServerOutlined';
+  } else if (act.startsWith('mcp.server_') || act.startsWith('mcp.docker_') || act.startsWith('mcp.ports_') || act.startsWith('mcp.recent_')) {
+    tone = 'read';
+    icon = 'DashboardOutlined';
+  }
+  const ttlMs = deny || tone === 'write' || act === 'mcp.search' || act === 'mcp.flag_memory' ? 9500 : 6800;
+  return {
+    preview: p,
+    tone,
+    icon,
+    ttlMs
+  };
 };
 const VALID_TABS = ['servers', 'memories', 'inbox', 'handoffs', 'prompts', 'secrets', 'tokens'];
 const readTabFromHash = () => {
@@ -1891,6 +2703,175 @@ function App() {
   const [cockpitEventModal, setCockpitEventModal] = useState(null);
   const cockpitRefreshTimerRef = useRef(null);
   const pulseClearTimerRef = useRef(null);
+  const [liveToastsEnabled, setLiveToastsEnabled] = useState(() => {
+    try {
+      return localStorage.getItem('vault_live_toast') !== '0';
+    } catch (e) {
+      return true;
+    }
+  });
+  const [liveToasts, setLiveToasts] = useState([]);
+  const [liveDockHovered, setLiveDockHovered] = useState(false);
+  const [liveOverflowCount, setLiveOverflowCount] = useState(0);
+  const liveToastExitTimersRef = useRef({});
+  const livePreviewCacheRef = useRef({});
+  const liveCatalogRef = useRef({
+    memories: [],
+    handoffs: []
+  });
+  const toggleLiveToasts = useCallback(() => {
+    setLiveToastsEnabled(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('vault_live_toast', next ? '1' : '0');
+      } catch (e) {}
+      if (!next) {
+        setLiveToasts([]);
+        setLiveOverflowCount(0);
+      }
+      message.info(next ? '已开启实时 Agent 操作浮窗' : '已静音实时操作浮窗（仍可在列表点击回放）');
+      return next;
+    });
+  }, []);
+  const dismissLiveToast = useCallback(uid => {
+    setLiveToasts(prev => prev.map(item => item.uid === uid ? {
+      ...item,
+      exiting: true
+    } : item));
+    if (liveToastExitTimersRef.current[uid]) clearTimeout(liveToastExitTimersRef.current[uid]);
+    liveToastExitTimersRef.current[uid] = setTimeout(() => {
+      delete liveToastExitTimersRef.current[uid];
+      setLiveToasts(prev => prev.filter(item => item.uid !== uid));
+    }, 230);
+  }, []);
+  const togglePinLiveToast = useCallback(uid => {
+    setLiveToasts(prev => prev.map(item => item.uid === uid ? {
+      ...item,
+      pinned: !item.pinned,
+      remainingMs: item.ttlMs
+    } : item));
+  }, []);
+  const clearAllLiveToasts = useCallback(() => {
+    Object.keys(liveToastExitTimersRef.current).forEach(k => {
+      clearTimeout(liveToastExitTimersRef.current[k]);
+      delete liveToastExitTimersRef.current[k];
+    });
+    setLiveToasts([]);
+    setLiveOverflowCount(0);
+  }, []);
+  const pushLiveToast = useCallback((entry, preview, opts) => {
+    if (!entry) return;
+    const force = !!(opts && opts.force);
+    const cached = entry.id && livePreviewCacheRef.current[entry.id] || null;
+    const finalPreview = preview || cached || null;
+    if (entry.id && preview) {
+      livePreviewCacheRef.current[entry.id] = preview;
+      const keys = Object.keys(livePreviewCacheRef.current);
+      if (keys.length > 120) {
+        delete livePreviewCacheRef.current[keys[0]];
+      }
+    }
+    if (!force && !shouldAutoPopLiveEvent(entry)) return;
+    const meta = resolveLiveCardMeta(entry, finalPreview);
+    if (!finalPreview && entry.decision !== 'deny') {
+      const cat = liveCatalogRef.current || {};
+      if (entry.target_type === 'memory' && Array.isArray(cat.memories)) {
+        const hitMem = cat.memories.find(m => m.slug === entry.target_name || m.id === entry.target_name);
+        if (hitMem) {
+          meta.preview = {
+            ...meta.preview,
+            title: hitMem.title || meta.preview.title,
+            subtitle: hitMem.slug + (hitMem.category ? ' · ' + hitMem.category : ''),
+            snippet: meta.preview.snippet || hitMem.summary || '',
+            target_id: hitMem.id
+          };
+        }
+      } else if (entry.target_type === 'handoff' && Array.isArray(cat.handoffs)) {
+        const hitH = cat.handoffs.find(h => h.project === entry.target_name || h.id === entry.target_name);
+        if (hitH) {
+          meta.preview = {
+            ...meta.preview,
+            title: hitH.title || meta.preview.title,
+            subtitle: hitH.project + (hitH.branch ? ' · ' + hitH.branch : ''),
+            snippet: meta.preview.snippet || hitH.summary || '',
+            target_id: hitH.id
+          };
+        }
+      }
+    }
+    const uid = (entry.id || 'live') + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+    const item = {
+      uid,
+      entry,
+      preview: meta.preview,
+      tone: meta.tone,
+      icon: meta.icon,
+      ttlMs: meta.ttlMs,
+      remainingMs: meta.ttlMs,
+      pinned: false,
+      exiting: false,
+      isReplay: !!(opts && opts.isReplay)
+    };
+    setLiveToasts(prev => {
+      const alive = prev.filter(x => !x.exiting);
+      const next = [...alive, item];
+      const maxVisible = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(max-width: 768px)').matches ? 1 : 3;
+      if (next.length > maxVisible) {
+        let trimmed = next.slice();
+        let dropped = 0;
+        while (trimmed.length > maxVisible) {
+          const dropIdx = trimmed.findIndex(x => !x.pinned && x.uid !== uid);
+          if (dropIdx >= 0) {
+            trimmed.splice(dropIdx, 1);
+            dropped++;
+          } else {
+            trimmed.shift();
+            dropped++;
+          }
+        }
+        if (dropped > 0) setLiveOverflowCount(c => c + dropped);
+        return trimmed;
+      }
+      return next;
+    });
+  }, []);
+  useEffect(() => {
+    if (liveToasts.length === 0) {
+      if (liveOverflowCount > 0) setLiveOverflowCount(0);
+      return;
+    }
+    if (liveDockHovered) return;
+    const timer = setInterval(() => {
+      const expired = [];
+      setLiveToasts(prev => prev.map(item => {
+        if (item.pinned || item.exiting) return item;
+        const nextMs = item.remainingMs - 200;
+        if (nextMs <= 0) {
+          expired.push(item.uid);
+          return {
+            ...item,
+            remainingMs: 0,
+            exiting: true
+          };
+        }
+        return {
+          ...item,
+          remainingMs: nextMs
+        };
+      }));
+      expired.forEach(uid => {
+        if (liveToastExitTimersRef.current[uid]) clearTimeout(liveToastExitTimersRef.current[uid]);
+        liveToastExitTimersRef.current[uid] = setTimeout(() => {
+          delete liveToastExitTimersRef.current[uid];
+          setLiveToasts(curr => curr.filter(x => x.uid !== uid));
+        }, 230);
+      });
+    }, 200);
+    return () => clearInterval(timer);
+  }, [liveToasts.length, liveDockHovered, liveOverflowCount]);
+  useEffect(() => () => {
+    Object.keys(liveToastExitTimersRef.current).forEach(k => clearTimeout(liveToastExitTimersRef.current[k]));
+  }, []);
   const switchViewMode = useCallback(mode => {
     const next = mode === 'cockpit' ? 'cockpit' : 'manage';
     setViewMode(next);
@@ -2567,6 +3548,12 @@ function App() {
       }
       if (ev.type === 'audit' && ev.audit && ev.audit.id) {
         const entry = ev.audit;
+        if (ev.preview && entry.id) {
+          livePreviewCacheRef.current[entry.id] = ev.preview;
+        }
+        if (st.liveToastsEnabled) {
+          st.pushLiveToast(entry, ev.preview || null);
+        }
         if (st.viewMode === 'cockpit') {
           st.triggerFlowPulse(entry);
           if (!cockpitRefreshTimerRef.current) {
@@ -2811,6 +3798,8 @@ function App() {
     inboxDetail,
     revDrawer,
     insightsDrawer,
+    liveToastsEnabled,
+    pushLiveToast,
     triggerFlowPulse,
     loadSummary,
     loadServers,
@@ -2821,6 +3810,10 @@ function App() {
     loadTokensAndAudit,
     loadInbox,
     loadBackup
+  };
+  liveCatalogRef.current = {
+    memories,
+    handoffs
   };
   useEffect(() => {
     if (tab === 'tokens' && canView) loadBackup();
@@ -3040,6 +4033,113 @@ function App() {
       setSecretTag(undefined);
       setSecretQuery(hit.key);
     }
+  };
+  const openLiveTarget = async (targetType, keyOrID, opts) => {
+    const wantDiff = !!(opts && opts.diff);
+    const tt = (targetType || '').toLowerCase();
+    if (!keyOrID) return;
+    if (tt === 'memory') {
+      try {
+        const full = await api('/api/vault/memories/' + encodeURIComponent(keyOrID));
+        if (full && full.id) {
+          if (wantDiff) {
+            openMemoryRevisions(full);
+          } else {
+            openMemoryDetail(full);
+          }
+          return;
+        }
+      } catch (e) {}
+      jumpManage('memories', () => setMemoryQuery(keyOrID));
+    } else if (tt === 'handoff') {
+      const found = handoffs.find(h => h.id === keyOrID || h.project === keyOrID);
+      if (found) {
+        setHandoffDetail(found);
+        return;
+      }
+      try {
+        const list = await api('/api/vault/handoffs?status=all&limit=50');
+        if (Array.isArray(list)) {
+          const hit = list.find(h => h.id === keyOrID || h.project === keyOrID);
+          if (hit) {
+            setHandoffDetail(hit);
+            return;
+          }
+        }
+      } catch (e) {}
+      jumpManage('handoffs', () => {
+        setHandoffStatus('all');
+        setHandoffQuery(keyOrID);
+      });
+    } else if (tt === 'server') {
+      const found = servers.find(s => s.id === keyOrID || s.alias === keyOrID);
+      if (found) {
+        setServerDetail(found);
+        return;
+      }
+      jumpManage('servers', () => setServerQuery(keyOrID));
+    } else if (tt === 'prompt') {
+      const found = prompts.find(p => p.id === keyOrID || p.name === keyOrID);
+      if (found) {
+        setPromptPreviewArgs({});
+        setPromptDetail(found);
+        return;
+      }
+      jumpManage('prompts', () => setPromptQuery(keyOrID));
+    } else if (tt === 'secret') {
+      jumpManage('secrets', () => {
+        setSecretQuickFilter('all');
+        setSecretQuery(keyOrID);
+      });
+    } else if (tt === 'inbox') {
+      jumpManage('inbox');
+    }
+  };
+  const replayLatestAgentEvent = () => {
+    const candidate = auditLogs.find(e => shouldAutoPopLiveEvent(e)) || auditLogs[0];
+    if (!candidate) {
+      const demoEntry = {
+        id: 'demo-' + Date.now(),
+        actor_type: 'agent_token',
+        actor_name: 'antigravity-win',
+        action: 'mcp.upsert_memory',
+        target_type: 'memory',
+        target_name: 'dev-standard-index',
+        decision: 'allow',
+        reason: 'op=update bytes=2480 purpose=同步演示实时 Diff 动画效果',
+        created_at: new Date().toISOString()
+      };
+      const demoPreview = {
+        verb: '修改共享记忆',
+        title: '全局开发规范与跨 Agent 协作总纲',
+        subtitle: 'dev-standard-index · standard',
+        snippet: '实时操作预览演示：真实 Agent 调用将展示实际检索词、Top 命中与行级 Diff',
+        diff_stats: '+2 行 / -1 行',
+        diff_lines: [{
+          op: '-',
+          text: '- 检索词拆分仅支持单语精确匹配'
+        }, {
+          op: '+',
+          text: '+ 已升级混合中英文分词、同义词扩展与 SQLite 向量 RRF'
+        }, {
+          op: '+',
+          text: '+ 每次 Agent 检索/修改实时推送动画预览浮窗'
+        }],
+        badges: ['演示回放', '已留快照'],
+        duration_ms: 14
+      };
+      triggerFlowPulse(demoEntry);
+      pushLiveToast(demoEntry, demoPreview, {
+        force: true,
+        isReplay: true
+      });
+      return;
+    }
+    triggerFlowPulse(candidate);
+    pushLiveToast(candidate, null, {
+      force: true,
+      isReplay: true
+    });
   };
   const openServerModal = (mode, record) => {
     setServerModal({
@@ -5777,7 +6877,23 @@ function App() {
     }, "\u63A5\u5165\u7AEF \u2192 \u5B89\u5168\u95F8\u95E8\u4E0E MCP \u8DEF\u7531 \u2192 \u77E5\u8BC6\u5E93\u5B58\u50A8\u6C60")), React.createElement(Space, {
       size: 6,
       wrap: true
+    }, React.createElement(Tooltip, {
+      title: liveToastsEnabled ? 'Agent 操作共享记忆库时自动弹出右下角实时动画浮窗（点击静音）' : '实时操作动画浮窗已静音（点击重新开启）'
     }, React.createElement(Button, {
+      size: "small",
+      className: 'live-toggle-btn' + (liveToastsEnabled ? ' is-on' : ''),
+      onClick: toggleLiveToasts
+    }, React.createElement("span", {
+      className: 'live-toggle-dot' + (liveToastsEnabled ? ' is-on' : '')
+    }), React.createElement("span", null, liveToastsEnabled ? '实时浮窗' : '浮窗静音'))), React.createElement(Tooltip, {
+      title: "\u7ACB\u5373\u56DE\u653E\u6700\u8FD1\u4E00\u6B21 Agent \u64CD\u4F5C\u52A8\u753B\u6D6E\u7A97"
+    }, React.createElement(Button, {
+      size: "small",
+      icon: React.createElement(UIIcon, {
+        name: "ThunderboltOutlined"
+      }),
+      onClick: replayLatestAgentEvent
+    }, "\u56DE\u653E\u52A8\u6548")), React.createElement(Button, {
       size: "small",
       icon: React.createElement(UIIcon, {
         name: "RocketOutlined"
@@ -6004,7 +7120,13 @@ function App() {
     }, filteredFeed.map(ev => React.createElement("div", {
       key: ev.id,
       className: 'ck-feed-item' + (pulse && pulse.id === ev.id ? ' is-selected' : ''),
-      onClick: () => triggerFlowPulse(ev)
+      onClick: () => {
+        triggerFlowPulse(ev);
+        pushLiveToast(ev, null, {
+          force: true,
+          isReplay: true
+        });
+      }
     }, React.createElement("span", {
       className: "mono",
       style: {
@@ -12124,7 +13246,213 @@ function App() {
     }
   }, React.createElement("li", null, "\u4E0A\u62A5\u7528 Agent \u4EE4\u724C\uFF08\u9700 memory:write\uFF09\uFF0C\u5931\u8D25\u9ED8\u8BA4\u9759\u9ED8\u8FD4\u56DE 0\uFF0C\u7EDD\u4E0D\u963B\u585E IDE \u9000\u51FA\u3002"), React.createElement("li", null, "\u8FDC\u7AEF\u4E0D\u53EF\u8FBE\u65F6\u5199\u672C\u5730 ", React.createElement("span", {
     className: "mono"
-  }, "~/.home-vault/inbox-fallback.jsonl"), "\uFF0C\u6062\u590D\u540E\u53EF\u8865\u6295\u3002"), React.createElement("li", null, "\u540C\u4E00 session + \u540C\u4E00\u4E8B\u4EF6\u91CD\u590D\u89E6\u53D1\u53EA\u66F4\u65B0\u4E00\u6761\uFF0C\u4E0D\u4F1A\u5237\u5C4F\u3002"))));
+  }, "~/.home-vault/inbox-fallback.jsonl"), "\uFF0C\u6062\u590D\u540E\u53EF\u8865\u6295\u3002"), React.createElement("li", null, "\u540C\u4E00 session + \u540C\u4E00\u4E8B\u4EF6\u91CD\u590D\u89E6\u53D1\u53EA\u66F4\u65B0\u4E00\u6761\uFF0C\u4E0D\u4F1A\u5237\u5C4F\u3002"))), auth.ok && canView && liveToasts.length > 0 && React.createElement("div", {
+    className: 'live-dock' + (liveDockHovered ? ' is-hovered' : ''),
+    onMouseEnter: () => setLiveDockHovered(true),
+    onMouseLeave: () => setLiveDockHovered(false),
+    "aria-live": "polite"
+  }, (liveToasts.length > 1 || liveOverflowCount > 0) && React.createElement("div", {
+    className: "live-dock-bar"
+  }, React.createElement("span", {
+    className: "live-dock-bar-meta"
+  }, React.createElement("span", {
+    className: "live-toggle-dot is-on"
+  }), React.createElement("span", null, "\u5B9E\u65F6\u9065\u6D4B \xB7 ", liveToasts.length, " \u6761"), liveOverflowCount > 0 && React.createElement("span", null, "\uFF08+", liveOverflowCount, " \u5DF2\u6298\u53E0\uFF09"), liveDockHovered && React.createElement("span", {
+    className: "live-dock-pause-tag"
+  }, "\u60AC\u505C\u6682\u505C")), React.createElement("span", {
+    className: "live-dock-bar-actions"
+  }, React.createElement("button", {
+    type: "button",
+    className: "live-mini-btn",
+    onClick: toggleLiveToasts
+  }, "\u9759\u97F3"), React.createElement("button", {
+    type: "button",
+    className: "live-mini-btn",
+    onClick: clearAllLiveToasts
+  }, "\u6E05\u7A7A"))), liveToasts.map((item, idx) => {
+    const ev = item.entry || {};
+    const pv = item.preview || {};
+    const isNewest = idx === liveToasts.length - 1;
+    const depth = liveToasts.length - 1 - idx;
+    const pct = item.ttlMs > 0 ? Math.max(0, Math.min(100, Math.round(item.remainingMs / item.ttlMs * 100))) : 0;
+    const act = ev.action || '';
+    const isDeny = ev.decision === 'deny';
+    const isSearch = act === 'mcp.search';
+    const isMemoryOp = act === 'mcp.get_memory' || act === 'mcp.upsert_memory' || act === 'mcp.flag_memory';
+    const isHandoffOp = act === 'mcp.save_handoff' || act === 'mcp.get_handoff';
+    const isServerOp = act === 'mcp.get_server';
+    const isPromptOp = act === 'mcp.prompts_get' || act === 'mcp.get_prompt';
+    const targetRef = pv.target_id || ev.target_name;
+    const diffLines = Array.isArray(pv.diff_lines) ? pv.diff_lines.slice(0, isMobile ? 4 : 6) : [];
+    const matches = Array.isArray(pv.matches) ? pv.matches.slice(0, 3) : [];
+    const badges = Array.isArray(pv.badges) ? pv.badges.slice(0, 3) : [];
+    return React.createElement("div", {
+      key: item.uid,
+      className: 'live-card tone-' + item.tone + (item.exiting ? ' is-exiting' : '') + (item.pinned ? ' is-pinned' : '') + (!isNewest && !liveDockHovered ? ' is-stacked depth-' + Math.min(depth, 2) : '')
+    }, React.createElement("div", {
+      className: "live-card-accent"
+    }, React.createElement("div", {
+      className: "live-card-sheen"
+    })), React.createElement("div", {
+      className: "live-card-hd"
+    }, React.createElement("div", {
+      className: "live-card-hd-left"
+    }, React.createElement("span", {
+      className: "live-sonar-wrap"
+    }, React.createElement("span", {
+      className: "live-sonar-ring"
+    }), React.createElement("span", {
+      className: "live-sonar-dot"
+    })), React.createElement("span", {
+      className: "live-actor-pill",
+      title: ev.actor_name || ev.actor_type
+    }, ev.actor_name || ev.actor_type || 'Agent'), React.createElement("span", {
+      className: "live-verb"
+    }, React.createElement(UIIcon, {
+      name: item.icon,
+      style: {
+        fontSize: 12,
+        opacity: 0.85
+      }
+    }), React.createElement("span", null, pv.verb || act))), React.createElement("div", {
+      className: "live-card-hd-right"
+    }, item.isReplay && React.createElement("span", {
+      className: "live-meta-chip"
+    }, "\u56DE\u653E"), !isDeny && typeof pv.duration_ms === 'number' && pv.duration_ms >= 0 && React.createElement("span", {
+      className: "live-meta-chip mono"
+    }, pv.duration_ms, "ms"), isDeny && React.createElement("span", {
+      className: "live-meta-chip is-deny"
+    }, "\u5DF2\u62E6\u622A"), React.createElement(Tooltip, {
+      title: item.pinned ? '取消钉住' : '钉住此浮窗'
+    }, React.createElement("button", {
+      type: "button",
+      className: 'live-icon-btn' + (item.pinned ? ' is-active' : ''),
+      "aria-label": item.pinned ? '取消钉住' : '钉住',
+      onClick: () => togglePinLiveToast(item.uid)
+    }, React.createElement(UIIcon, {
+      name: "PushpinOutlined"
+    }))), React.createElement("button", {
+      type: "button",
+      className: "live-icon-btn",
+      "aria-label": "\u5173\u95ED",
+      onClick: () => dismissLiveToast(item.uid)
+    }, React.createElement(UIIcon, {
+      name: "CloseOutlined"
+    })))), React.createElement("div", {
+      className: "live-card-body"
+    }, isSearch ? React.createElement("div", {
+      className: "live-search-block"
+    }, React.createElement("div", {
+      className: "live-query-row"
+    }, React.createElement("span", {
+      className: "live-query-pill",
+      title: pv.query || ev.target_name
+    }, React.createElement(UIIcon, {
+      name: "SearchOutlined",
+      style: {
+        fontSize: 11,
+        opacity: 0.7
+      }
+    }), React.createElement("span", null, pv.query || ev.target_name || '(空检索)')), typeof pv.hits_count === 'number' && React.createElement("span", {
+      className: 'live-hits-pill' + (pv.hits_count === 0 ? ' is-zero' : '')
+    }, pv.hits_count === 0 ? '0 命中' : `命中 ${pv.hits_count} 条`)), matches.length > 0 && React.createElement("div", {
+      className: "live-matches"
+    }, matches.map((m, mi) => React.createElement("button", {
+      key: (m.key || '') + '-' + mi,
+      type: "button",
+      className: "live-match-row",
+      onClick: () => openLiveTarget(m.type || 'memory', m.key)
+    }, React.createElement("span", {
+      className: "live-match-type"
+    }, m.type || 'mem'), React.createElement("span", {
+      className: "live-match-title"
+    }, m.title || m.key), m.reason && React.createElement("span", {
+      className: "live-match-reason"
+    }, m.reason))))) : React.createElement("div", {
+      className: "live-target-block"
+    }, React.createElement("div", {
+      className: "live-target-head"
+    }, React.createElement("span", {
+      className: "live-target-title",
+      title: pv.title || ev.target_name
+    }, pv.title || ev.target_name || '-'), pv.diff_stats && React.createElement("span", {
+      className: "live-diff-stat"
+    }, pv.diff_stats)), (pv.subtitle || badges.length > 0) && React.createElement("div", {
+      className: "live-sub-row"
+    }, pv.subtitle && React.createElement("span", {
+      className: "live-sub-text mono"
+    }, pv.subtitle), badges.map((b, bi) => React.createElement("span", {
+      key: bi,
+      className: "live-badge"
+    }, b)))), pv.snippet && React.createElement("div", {
+      className: "live-snippet"
+    }, pv.snippet), diffLines.length > 0 && React.createElement("div", {
+      className: "live-diff-box",
+      role: "region",
+      "aria-label": "\u53D8\u66F4\u5185\u5BB9\u9884\u89C8"
+    }, diffLines.map((dl, di) => React.createElement("div", {
+      key: di,
+      className: 'live-diff-line ' + (dl.op === '+' ? 'is-add' : dl.op === '-' ? 'is-del' : 'is-ctx')
+    }, React.createElement("span", {
+      className: "live-diff-sign"
+    }, dl.op || ' '), React.createElement("span", {
+      className: "live-diff-text"
+    }, dl.text)))), !isSearch && matches.length > 0 && React.createElement("div", {
+      className: "live-matches"
+    }, matches.map((m, mi) => React.createElement("button", {
+      key: (m.key || '') + '-' + mi,
+      type: "button",
+      className: "live-match-row",
+      onClick: () => openLiveTarget(m.type || 'memory', m.key)
+    }, React.createElement("span", {
+      className: "live-match-type"
+    }, m.type || 'std'), React.createElement("span", {
+      className: "live-match-title"
+    }, m.title || m.key))))), React.createElement("div", {
+      className: "live-card-ft"
+    }, React.createElement("span", {
+      className: "live-ft-time mono"
+    }, fmtClockTime(ev.created_at), item.pinned ? ' · 已钉住' : liveDockHovered ? ' · 已暂停' : ''), React.createElement("span", {
+      className: "live-ft-actions"
+    }, isSearch && pv.hits_count === 0 && React.createElement("button", {
+      type: "button",
+      className: "live-link-btn is-primary",
+      onClick: () => openInsightsDrawer(30, 'synonyms')
+    }, "\u8865\u540C\u4E49\u8BCD \u2192"), isMemoryOp && !isDeny && targetRef && React.createElement("button", {
+      type: "button",
+      className: "live-link-btn is-primary",
+      onClick: () => openLiveTarget('memory', targetRef)
+    }, "\u67E5\u770B\u8BB0\u5FC6"), act === 'mcp.upsert_memory' && !isDeny && targetRef && React.createElement("button", {
+      type: "button",
+      className: "live-link-btn",
+      onClick: () => openLiveTarget('memory', targetRef, {
+        diff: true
+      })
+    }, "\u7248\u672C\u5BF9\u6BD4"), isHandoffOp && !isDeny && targetRef && React.createElement("button", {
+      type: "button",
+      className: "live-link-btn is-primary",
+      onClick: () => openLiveTarget('handoff', targetRef)
+    }, "\u67E5\u770B\u63A5\u529B\u68D2"), isServerOp && !isDeny && targetRef && React.createElement("button", {
+      type: "button",
+      className: "live-link-btn is-primary",
+      onClick: () => openLiveTarget('server', targetRef)
+    }, "\u67E5\u770B\u8D44\u4EA7"), isPromptOp && !isDeny && targetRef && React.createElement("button", {
+      type: "button",
+      className: "live-link-btn is-primary",
+      onClick: () => openLiveTarget('prompt', targetRef)
+    }, "\u67E5\u770B\u6A21\u677F"), React.createElement("button", {
+      type: "button",
+      className: "live-link-btn",
+      onClick: () => setCockpitEventModal(ev)
+    }, "\u8BE6\u60C5"))), !item.pinned && React.createElement("div", {
+      className: "live-progress-track"
+    }, React.createElement("div", {
+      className: "live-progress-fill",
+      style: {
+        width: pct + '%'
+      }
+    })));
+  })));
 }
 ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(App, null));
 /*VAULT_APP_JS_END*/</script>

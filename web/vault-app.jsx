@@ -101,6 +101,178 @@
             return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
         };
 
+        // 实时操作浮窗：过滤高频握手机制噪声，仅弹出有实质观测价值的 Agent 操作与全部拦截事件
+        const LIVE_SILENT_ACTIONS = new Set([
+            'mcp.initialize', 'mcp.prompts_list'
+        ]);
+
+        const shouldAutoPopLiveEvent = (entry) => {
+            if (!entry) return false;
+            if (entry.decision === 'deny') return true;
+            if (entry.actor_type !== 'agent_token') return false;
+            if (LIVE_SILENT_ACTIONS.has(entry.action || '')) return false;
+            return true;
+        };
+
+        const parseReasonKV = (reason) => {
+            const out = {};
+            if (!reason) return out;
+            const mPurpose = reason.match(/purpose=(.+)$/);
+            if (mPurpose) out.purpose = mPurpose[1].trim();
+            const head = mPurpose ? reason.slice(0, mPurpose.index) : reason;
+            head.split(/\s+/).forEach(part => {
+                const idx = part.indexOf('=');
+                if (idx > 0) out[part.slice(0, idx)] = part.slice(idx + 1);
+            });
+            return out;
+        };
+
+        const buildFallbackLivePreview = (entry) => {
+            const act = (entry && entry.action) || '';
+            const target = (entry && entry.target_name) || '';
+            const reason = (entry && entry.reason) || '';
+            const deny = entry && entry.decision === 'deny';
+            const kv = parseReasonKV(reason);
+
+            if (deny) {
+                return {
+                    verb: act === 'mcp.get_secret' ? '拦截密钥取用' : (act === 'mcp.auth' ? '鉴权拦截' : '安全闸门拦截'),
+                    title: target || act,
+                    subtitle: act,
+                    snippet: reason || '请求被安全策略拒绝',
+                    badges: ['已拦截']
+                };
+            }
+            if (act === 'mcp.search') {
+                const hits = kv.hits !== undefined ? Number(kv.hits) : undefined;
+                const badges = [];
+                if (kv.type && kv.type !== 'all') badges.push(kv.type);
+                if (hits === 0) badges.push('0 命中盲区');
+                return {
+                    verb: '检索知识库',
+                    query: target,
+                    hits_count: Number.isFinite(hits) ? hits : undefined,
+                    badges
+                };
+            }
+            if (act === 'mcp.get_memory') {
+                const badges = [];
+                if (reason === 'outline_only') badges.push('目录大纲');
+                else if (reason.startsWith('section=')) badges.push('按节: ' + reason.slice(8));
+                else if (reason === 'auto_guard') badges.push('超长护栏');
+                else badges.push('全文读取');
+                return { verb: '读取共享记忆', title: target, subtitle: '共享记忆', badges };
+            }
+            if (act === 'mcp.upsert_memory') {
+                const isCreate = kv.op === 'create';
+                const bytes = Number(kv.bytes) || 0;
+                return {
+                    verb: isCreate ? '新建共享记忆' : '修改共享记忆',
+                    title: target,
+                    subtitle: '共享记忆',
+                    snippet: kv.purpose || '',
+                    diff_stats: bytes > 0 ? (bytes >= 1024 ? (bytes / 1024).toFixed(1) + ' KB' : bytes + ' B') : '',
+                    badges: [isCreate ? '新建条目' : '已留快照']
+                };
+            }
+            if (act === 'mcp.save_handoff' || act === 'mcp.get_handoff') {
+                return {
+                    verb: act === 'mcp.save_handoff' ? '更新任务接力棒' : '读取任务接力棒',
+                    title: target,
+                    subtitle: '项目任务接力棒',
+                    badges: kv.status ? [kv.status] : []
+                };
+            }
+            if (act === 'mcp.flag_memory') {
+                return {
+                    verb: '吹哨标记存疑',
+                    title: target,
+                    subtitle: '存疑待复核',
+                    snippet: reason.replace(/^(new|deduped):\s*/i, ''),
+                    badges: [reason.startsWith('deduped') ? '去重复用' : '新增存疑']
+                };
+            }
+            if (act === 'mcp.session_bootstrap') {
+                const badges = [];
+                if (kv.scene) badges.push(kv.scene);
+                if (kv.stds) badges.push(kv.stds + ' 条规范');
+                return { verb: '开工加载上下文', title: target === '*' ? '全局协作规范' : target, subtitle: '一键开工打包', badges };
+            }
+            if (act === 'mcp.get_secret') {
+                return {
+                    verb: '读取加密密钥',
+                    title: target,
+                    subtitle: kv.env ? ('环境 ' + kv.env) : '加密密钥库',
+                    snippet: kv.purpose || '',
+                    badges: [kv.env || 'secret', '零明文脱敏']
+                };
+            }
+            if (act === 'mcp.get_server' || act === 'mcp.list_servers') {
+                return { verb: act === 'mcp.get_server' ? '读取服务器资产' : '浏览服务器列表', title: target === '*' ? '全部服务器资产' : target, subtitle: reason };
+            }
+            if (act === 'mcp.prompts_get' || act === 'mcp.get_prompt') {
+                return { verb: '调用 Prompt 模板', title: target, subtitle: '共享模板' };
+            }
+            if (act === 'mcp.list_memories' || act === 'mcp.list_handoffs' || act === 'mcp.list_inbox' || act === 'mcp.list_prompts' || act === 'mcp.list_secrets') {
+                return { verb: '浏览知识库列表', title: act.replace('mcp.', ''), subtitle: reason ? ('返回 ' + reason) : target };
+            }
+            if (act === 'mcp.resolve_inbox') {
+                return { verb: '处理收件箱', title: target, badges: kv.status ? [kv.status] : [] };
+            }
+            if (act === 'mcp.server_health' || act === 'mcp.docker_status' || act === 'mcp.ports_and_services' || act === 'mcp.recent_alerts') {
+                const map = {
+                    'mcp.server_health': '巡检主机健康',
+                    'mcp.docker_status': '查看容器状态',
+                    'mcp.ports_and_services': '排查监听端口',
+                    'mcp.recent_alerts': '拉取近期告警'
+                };
+                return { verb: map[act] || '运维副驾驶巡检', title: target || '本机实态', subtitle: reason };
+            }
+            return {
+                verb: act ? act.replace(/^mcp\./, '') : '知识库操作',
+                title: target || '-',
+                snippet: reason
+            };
+        };
+
+        const resolveLiveCardMeta = (entry, preview) => {
+            const p = preview || buildFallbackLivePreview(entry);
+            const act = (entry && entry.action) || '';
+            const deny = entry && entry.decision === 'deny';
+            let tone = 'read';
+            let icon = 'FileTextOutlined';
+            if (deny) {
+                tone = 'deny';
+                icon = 'SafetyCertificateOutlined';
+            } else if (act === 'mcp.flag_memory') {
+                tone = 'warn';
+                icon = 'FlagOutlined';
+            } else if (act === 'mcp.search') {
+                tone = p.hits_count === 0 ? 'warn' : 'search';
+                icon = 'SearchOutlined';
+            } else if (act === 'mcp.upsert_memory') {
+                tone = 'write';
+                icon = 'EditOutlined';
+            } else if (act === 'mcp.save_handoff' || act === 'mcp.resolve_inbox') {
+                tone = 'write';
+                icon = 'SwapOutlined';
+            } else if (act === 'mcp.get_secret') {
+                tone = 'warn';
+                icon = 'KeyOutlined';
+            } else if (act === 'mcp.session_bootstrap') {
+                tone = 'search';
+                icon = 'RocketOutlined';
+            } else if (act === 'mcp.get_server' || act === 'mcp.list_servers') {
+                tone = 'read';
+                icon = 'CloudServerOutlined';
+            } else if (act.startsWith('mcp.server_') || act.startsWith('mcp.docker_') || act.startsWith('mcp.ports_') || act.startsWith('mcp.recent_')) {
+                tone = 'read';
+                icon = 'DashboardOutlined';
+            }
+            const ttlMs = (deny || tone === 'write' || act === 'mcp.search' || act === 'mcp.flag_memory') ? 9500 : 6800;
+            return { preview: p, tone, icon, ttlMs };
+        };
+
         const VALID_TABS = ['servers', 'memories', 'inbox', 'handoffs', 'prompts', 'secrets', 'tokens'];
         const readTabFromHash = () => {
             const h = (window.location.hash || '').replace(/^#/, '').trim();
@@ -564,6 +736,166 @@
             const [cockpitEventModal, setCockpitEventModal] = useState(null);
             const cockpitRefreshTimerRef = useRef(null);
             const pulseClearTimerRef = useRef(null);
+
+            // 实时 Agent 操作动画浮窗（右下角纵深堆叠遥测面板，全视图生效，悬停自动暂停）
+            const [liveToastsEnabled, setLiveToastsEnabled] = useState(() => {
+                try { return localStorage.getItem('vault_live_toast') !== '0'; }
+                catch (e) { return true; }
+            });
+            const [liveToasts, setLiveToasts] = useState([]);
+            const [liveDockHovered, setLiveDockHovered] = useState(false);
+            const [liveOverflowCount, setLiveOverflowCount] = useState(0);
+            const liveToastExitTimersRef = useRef({});
+            const livePreviewCacheRef = useRef({});
+            const liveCatalogRef = useRef({ memories: [], handoffs: [] });
+
+            const toggleLiveToasts = useCallback(() => {
+                setLiveToastsEnabled(prev => {
+                    const next = !prev;
+                    try { localStorage.setItem('vault_live_toast', next ? '1' : '0'); } catch (e) {}
+                    if (!next) {
+                        setLiveToasts([]);
+                        setLiveOverflowCount(0);
+                    }
+                    message.info(next ? '已开启实时 Agent 操作浮窗' : '已静音实时操作浮窗（仍可在列表点击回放）');
+                    return next;
+                });
+            }, []);
+
+            const dismissLiveToast = useCallback((uid) => {
+                setLiveToasts(prev => prev.map(item => (item.uid === uid ? { ...item, exiting: true } : item)));
+                if (liveToastExitTimersRef.current[uid]) clearTimeout(liveToastExitTimersRef.current[uid]);
+                liveToastExitTimersRef.current[uid] = setTimeout(() => {
+                    delete liveToastExitTimersRef.current[uid];
+                    setLiveToasts(prev => prev.filter(item => item.uid !== uid));
+                }, 230);
+            }, []);
+
+            const togglePinLiveToast = useCallback((uid) => {
+                setLiveToasts(prev => prev.map(item => (
+                    item.uid === uid ? { ...item, pinned: !item.pinned, remainingMs: item.ttlMs } : item
+                )));
+            }, []);
+
+            const clearAllLiveToasts = useCallback(() => {
+                Object.keys(liveToastExitTimersRef.current).forEach(k => {
+                    clearTimeout(liveToastExitTimersRef.current[k]);
+                    delete liveToastExitTimersRef.current[k];
+                });
+                setLiveToasts([]);
+                setLiveOverflowCount(0);
+            }, []);
+
+            const pushLiveToast = useCallback((entry, preview, opts) => {
+                if (!entry) return;
+                const force = !!(opts && opts.force);
+                const cached = (entry.id && livePreviewCacheRef.current[entry.id]) || null;
+                const finalPreview = preview || cached || null;
+                if (entry.id && preview) {
+                    livePreviewCacheRef.current[entry.id] = preview;
+                    const keys = Object.keys(livePreviewCacheRef.current);
+                    if (keys.length > 120) {
+                        delete livePreviewCacheRef.current[keys[0]];
+                    }
+                }
+                if (!force && !shouldAutoPopLiveEvent(entry)) return;
+                const meta = resolveLiveCardMeta(entry, finalPreview);
+                // 历史回放无瞬时 preview 时，用前端已加载的 memories/handoffs 补全中文标题与摘要，提升可读性
+                if (!finalPreview && entry.decision !== 'deny') {
+                    const cat = liveCatalogRef.current || {};
+                    if (entry.target_type === 'memory' && Array.isArray(cat.memories)) {
+                        const hitMem = cat.memories.find(m => m.slug === entry.target_name || m.id === entry.target_name);
+                        if (hitMem) {
+                            meta.preview = {
+                                ...meta.preview,
+                                title: hitMem.title || meta.preview.title,
+                                subtitle: hitMem.slug + (hitMem.category ? ' · ' + hitMem.category : ''),
+                                snippet: meta.preview.snippet || hitMem.summary || '',
+                                target_id: hitMem.id
+                            };
+                        }
+                    } else if (entry.target_type === 'handoff' && Array.isArray(cat.handoffs)) {
+                        const hitH = cat.handoffs.find(h => h.project === entry.target_name || h.id === entry.target_name);
+                        if (hitH) {
+                            meta.preview = {
+                                ...meta.preview,
+                                title: hitH.title || meta.preview.title,
+                                subtitle: hitH.project + (hitH.branch ? ' · ' + hitH.branch : ''),
+                                snippet: meta.preview.snippet || hitH.summary || '',
+                                target_id: hitH.id
+                            };
+                        }
+                    }
+                }
+                const uid = (entry.id || 'live') + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+                const item = {
+                    uid,
+                    entry,
+                    preview: meta.preview,
+                    tone: meta.tone,
+                    icon: meta.icon,
+                    ttlMs: meta.ttlMs,
+                    remainingMs: meta.ttlMs,
+                    pinned: false,
+                    exiting: false,
+                    isReplay: !!(opts && opts.isReplay)
+                };
+                setLiveToasts(prev => {
+                    const alive = prev.filter(x => !x.exiting);
+                    const next = [...alive, item];
+                    const maxVisible = (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(max-width: 768px)').matches) ? 1 : 3;
+                    if (next.length > maxVisible) {
+                        // 优先保留已钉住卡片，淘汰最早的非钉住卡片
+                        let trimmed = next.slice();
+                        let dropped = 0;
+                        while (trimmed.length > maxVisible) {
+                            const dropIdx = trimmed.findIndex(x => !x.pinned && x.uid !== uid);
+                            if (dropIdx >= 0) {
+                                trimmed.splice(dropIdx, 1);
+                                dropped++;
+                            } else {
+                                trimmed.shift();
+                                dropped++;
+                            }
+                        }
+                        if (dropped > 0) setLiveOverflowCount(c => c + dropped);
+                        return trimmed;
+                    }
+                    return next;
+                });
+            }, []);
+
+            useEffect(() => {
+                if (liveToasts.length === 0) {
+                    if (liveOverflowCount > 0) setLiveOverflowCount(0);
+                    return;
+                }
+                if (liveDockHovered) return;
+                const timer = setInterval(() => {
+                    const expired = [];
+                    setLiveToasts(prev => prev.map(item => {
+                        if (item.pinned || item.exiting) return item;
+                        const nextMs = item.remainingMs - 200;
+                        if (nextMs <= 0) {
+                            expired.push(item.uid);
+                            return { ...item, remainingMs: 0, exiting: true };
+                        }
+                        return { ...item, remainingMs: nextMs };
+                    }));
+                    expired.forEach(uid => {
+                        if (liveToastExitTimersRef.current[uid]) clearTimeout(liveToastExitTimersRef.current[uid]);
+                        liveToastExitTimersRef.current[uid] = setTimeout(() => {
+                            delete liveToastExitTimersRef.current[uid];
+                            setLiveToasts(curr => curr.filter(x => x.uid !== uid));
+                        }, 230);
+                    });
+                }, 200);
+                return () => clearInterval(timer);
+            }, [liveToasts.length, liveDockHovered, liveOverflowCount]);
+
+            useEffect(() => () => {
+                Object.keys(liveToastExitTimersRef.current).forEach(k => clearTimeout(liveToastExitTimersRef.current[k]));
+            }, []);
 
             const switchViewMode = useCallback((mode) => {
                 const next = mode === 'cockpit' ? 'cockpit' : 'manage';
@@ -1189,6 +1521,12 @@
 
                     if (ev.type === 'audit' && ev.audit && ev.audit.id) {
                         const entry = ev.audit;
+                        if (ev.preview && entry.id) {
+                            livePreviewCacheRef.current[entry.id] = ev.preview;
+                        }
+                        if (st.liveToastsEnabled) {
+                            st.pushLiveToast(entry, ev.preview || null);
+                        }
                         if (st.viewMode === 'cockpit') {
                             st.triggerFlowPulse(entry);
                             if (!cockpitRefreshTimerRef.current) {
@@ -1396,9 +1734,11 @@
             // 否则渲染期解构会命中 const 的暂时性死区（TDZ），导致整页白屏。
             rtStateRef.current = {
                 viewMode, tab, memoryDetail, handoffDetail, inboxDetail, revDrawer, insightsDrawer,
+                liveToastsEnabled, pushLiveToast,
                 triggerFlowPulse, loadSummary, loadServers, loadMemories, loadHandoffs,
                 loadPrompts, loadSecrets, loadTokensAndAudit, loadInbox, loadBackup
             };
+            liveCatalogRef.current = { memories, handoffs };
 
             useEffect(() => {
                 if (tab === 'tokens' && canView) loadBackup();
@@ -1580,6 +1920,99 @@
                     setSecretTag(undefined);
                     setSecretQuery(hit.key);
                 }
+            };
+
+            const openLiveTarget = async (targetType, keyOrID, opts) => {
+                const wantDiff = !!(opts && opts.diff);
+                const tt = (targetType || '').toLowerCase();
+                if (!keyOrID) return;
+                if (tt === 'memory') {
+                    try {
+                        const full = await api('/api/vault/memories/' + encodeURIComponent(keyOrID));
+                        if (full && full.id) {
+                            if (wantDiff) {
+                                openMemoryRevisions(full);
+                            } else {
+                                openMemoryDetail(full);
+                            }
+                            return;
+                        }
+                    } catch (e) {}
+                    jumpManage('memories', () => setMemoryQuery(keyOrID));
+                } else if (tt === 'handoff') {
+                    const found = handoffs.find(h => h.id === keyOrID || h.project === keyOrID);
+                    if (found) {
+                        setHandoffDetail(found);
+                        return;
+                    }
+                    try {
+                        const list = await api('/api/vault/handoffs?status=all&limit=50');
+                        if (Array.isArray(list)) {
+                            const hit = list.find(h => h.id === keyOrID || h.project === keyOrID);
+                            if (hit) {
+                                setHandoffDetail(hit);
+                                return;
+                            }
+                        }
+                    } catch (e) {}
+                    jumpManage('handoffs', () => { setHandoffStatus('all'); setHandoffQuery(keyOrID); });
+                } else if (tt === 'server') {
+                    const found = servers.find(s => s.id === keyOrID || s.alias === keyOrID);
+                    if (found) {
+                        setServerDetail(found);
+                        return;
+                    }
+                    jumpManage('servers', () => setServerQuery(keyOrID));
+                } else if (tt === 'prompt') {
+                    const found = prompts.find(p => p.id === keyOrID || p.name === keyOrID);
+                    if (found) {
+                        setPromptPreviewArgs({});
+                        setPromptDetail(found);
+                        return;
+                    }
+                    jumpManage('prompts', () => setPromptQuery(keyOrID));
+                } else if (tt === 'secret') {
+                    jumpManage('secrets', () => { setSecretQuickFilter('all'); setSecretQuery(keyOrID); });
+                } else if (tt === 'inbox') {
+                    jumpManage('inbox');
+                }
+            };
+
+            const replayLatestAgentEvent = () => {
+                const candidate = auditLogs.find(e => shouldAutoPopLiveEvent(e)) || auditLogs[0];
+                if (!candidate) {
+                    // 无历史流水时展示一次轻量演示，便于立即体验浮窗动效
+                    const demoEntry = {
+                        id: 'demo-' + Date.now(),
+                        actor_type: 'agent_token',
+                        actor_name: 'antigravity-win',
+                        action: 'mcp.upsert_memory',
+                        target_type: 'memory',
+                        target_name: 'dev-standard-index',
+                        decision: 'allow',
+                        reason: 'op=update bytes=2480 purpose=同步演示实时 Diff 动画效果',
+                        created_at: new Date().toISOString()
+                    };
+                    const demoPreview = {
+                        verb: '修改共享记忆',
+                        title: '全局开发规范与跨 Agent 协作总纲',
+                        subtitle: 'dev-standard-index · standard',
+                        snippet: '实时操作预览演示：真实 Agent 调用将展示实际检索词、Top 命中与行级 Diff',
+                        diff_stats: '+2 行 / -1 行',
+                        diff_lines: [
+                            { op: '-', text: '- 检索词拆分仅支持单语精确匹配' },
+                            { op: '+', text: '+ 已升级混合中英文分词、同义词扩展与 SQLite 向量 RRF' },
+                            { op: '+', text: '+ 每次 Agent 检索/修改实时推送动画预览浮窗' }
+                        ],
+                        badges: ['演示回放', '已留快照'],
+                        duration_ms: 14
+                    };
+                    triggerFlowPulse(demoEntry);
+                    pushLiveToast(demoEntry, demoPreview, { force: true, isReplay: true });
+                    return;
+                }
+                triggerFlowPulse(candidate);
+                pushLiveToast(candidate, null, { force: true, isReplay: true });
             };
 
             // ==================== CRUD 操作 ====================
@@ -3711,6 +4144,21 @@
                                                         </span>
                                                     </div>
                                                     <Space size={6} wrap>
+                                                        <Tooltip title={liveToastsEnabled ? 'Agent 操作共享记忆库时自动弹出右下角实时动画浮窗（点击静音）' : '实时操作动画浮窗已静音（点击重新开启）'}>
+                                                            <Button
+                                                                size="small"
+                                                                className={'live-toggle-btn' + (liveToastsEnabled ? ' is-on' : '')}
+                                                                onClick={toggleLiveToasts}
+                                                            >
+                                                                <span className={'live-toggle-dot' + (liveToastsEnabled ? ' is-on' : '')} />
+                                                                <span>{liveToastsEnabled ? '实时浮窗' : '浮窗静音'}</span>
+                                                            </Button>
+                                                        </Tooltip>
+                                                        <Tooltip title="立即回放最近一次 Agent 操作动画浮窗">
+                                                            <Button size="small" icon={<UIIcon name="ThunderboltOutlined" />} onClick={replayLatestAgentEvent}>
+                                                                回放动效
+                                                            </Button>
+                                                        </Tooltip>
                                                         <Button size="small" icon={<UIIcon name="RocketOutlined" />} onClick={() => openBootstrapDrawer()}>开工预览</Button>
                                                         <Button size="small" icon={<UIIcon name="BarChartOutlined" />} onClick={() => openInsightsDrawer(30)}>知识洞察</Button>
                                                         <Button size="small" onClick={() => switchViewMode('manage')}>切到管理视图</Button>
@@ -3879,7 +4327,7 @@
                                                                 <div
                                                                     key={ev.id}
                                                                     className={'ck-feed-item' + (pulse && pulse.id === ev.id ? ' is-selected' : '')}
-                                                                    onClick={() => triggerFlowPulse(ev)}
+                                                                    onClick={() => { triggerFlowPulse(ev); pushLiveToast(ev, null, { force: true, isReplay: true }); }}
                                                                 >
                                                                     <span className="mono" style={{ color: 'var(--color-text-tertiary)' }}>{fmtClockTime(ev.created_at)}</span>
                                                                     <span className={'ck-pill ' + (ev.actor_type === 'agent_token' ? 'agent' : '')} title={ev.actor_name}>{ev.actor_name || ev.actor_type}</span>
@@ -7460,6 +7908,265 @@
                             <li>同一 session + 同一事件重复触发只更新一条，不会刷屏。</li>
                         </ul>
                     </Modal>
+
+                    {/* 全局实时 Agent 操作动画浮窗（右下角纵深堆叠遥测面板，支持悬停暂停、钉住、直达详情/Diff） */}
+                    {auth.ok && canView && liveToasts.length > 0 && (
+                        <div
+                            className={'live-dock' + (liveDockHovered ? ' is-hovered' : '')}
+                            onMouseEnter={() => setLiveDockHovered(true)}
+                            onMouseLeave={() => setLiveDockHovered(false)}
+                            aria-live="polite"
+                        >
+                            {(liveToasts.length > 1 || liveOverflowCount > 0) && (
+                                <div className="live-dock-bar">
+                                    <span className="live-dock-bar-meta">
+                                        <span className="live-toggle-dot is-on" />
+                                        <span>实时遥测 · {liveToasts.length} 条</span>
+                                        {liveOverflowCount > 0 && <span>（+{liveOverflowCount} 已折叠）</span>}
+                                        {liveDockHovered && <span className="live-dock-pause-tag">悬停暂停</span>}
+                                    </span>
+                                    <span className="live-dock-bar-actions">
+                                        <button type="button" className="live-mini-btn" onClick={toggleLiveToasts}>静音</button>
+                                        <button type="button" className="live-mini-btn" onClick={clearAllLiveToasts}>清空</button>
+                                    </span>
+                                </div>
+                            )}
+
+                            {liveToasts.map((item, idx) => {
+                                const ev = item.entry || {};
+                                const pv = item.preview || {};
+                                const isNewest = idx === liveToasts.length - 1;
+                                const depth = liveToasts.length - 1 - idx;
+                                const pct = item.ttlMs > 0 ? Math.max(0, Math.min(100, Math.round((item.remainingMs / item.ttlMs) * 100))) : 0;
+                                const act = ev.action || '';
+                                const isDeny = ev.decision === 'deny';
+                                const isSearch = act === 'mcp.search';
+                                const isMemoryOp = act === 'mcp.get_memory' || act === 'mcp.upsert_memory' || act === 'mcp.flag_memory';
+                                const isHandoffOp = act === 'mcp.save_handoff' || act === 'mcp.get_handoff';
+                                const isServerOp = act === 'mcp.get_server';
+                                const isPromptOp = act === 'mcp.prompts_get' || act === 'mcp.get_prompt';
+                                const targetRef = pv.target_id || ev.target_name;
+                                const diffLines = Array.isArray(pv.diff_lines) ? pv.diff_lines.slice(0, isMobile ? 4 : 6) : [];
+                                const matches = Array.isArray(pv.matches) ? pv.matches.slice(0, 3) : [];
+                                const badges = Array.isArray(pv.badges) ? pv.badges.slice(0, 3) : [];
+
+                                return (
+                                    <div
+                                        key={item.uid}
+                                        className={
+                                            'live-card tone-' + item.tone +
+                                            (item.exiting ? ' is-exiting' : '') +
+                                            (item.pinned ? ' is-pinned' : '') +
+                                            (!isNewest && !liveDockHovered ? ' is-stacked depth-' + Math.min(depth, 2) : '')
+                                        }
+                                    >
+                                        <div className="live-card-accent">
+                                            <div className="live-card-sheen" />
+                                        </div>
+
+                                        <div className="live-card-hd">
+                                            <div className="live-card-hd-left">
+                                                <span className="live-sonar-wrap">
+                                                    <span className="live-sonar-ring" />
+                                                    <span className="live-sonar-dot" />
+                                                </span>
+                                                <span className="live-actor-pill" title={ev.actor_name || ev.actor_type}>
+                                                    {ev.actor_name || ev.actor_type || 'Agent'}
+                                                </span>
+                                                <span className="live-verb">
+                                                    <UIIcon name={item.icon} style={{ fontSize: 12, opacity: 0.85 }} />
+                                                    <span>{pv.verb || act}</span>
+                                                </span>
+                                            </div>
+                                            <div className="live-card-hd-right">
+                                                {item.isReplay && <span className="live-meta-chip">回放</span>}
+                                                {!isDeny && typeof pv.duration_ms === 'number' && pv.duration_ms >= 0 && (
+                                                    <span className="live-meta-chip mono">{pv.duration_ms}ms</span>
+                                                )}
+                                                {isDeny && <span className="live-meta-chip is-deny">已拦截</span>}
+                                                <Tooltip title={item.pinned ? '取消钉住' : '钉住此浮窗'}>
+                                                    <button
+                                                        type="button"
+                                                        className={'live-icon-btn' + (item.pinned ? ' is-active' : '')}
+                                                        aria-label={item.pinned ? '取消钉住' : '钉住'}
+                                                        onClick={() => togglePinLiveToast(item.uid)}
+                                                    >
+                                                        <UIIcon name="PushpinOutlined" />
+                                                    </button>
+                                                </Tooltip>
+                                                <button
+                                                    type="button"
+                                                    className="live-icon-btn"
+                                                    aria-label="关闭"
+                                                    onClick={() => dismissLiveToast(item.uid)}
+                                                >
+                                                    <UIIcon name="CloseOutlined" />
+                                                </button>
+                                            </div>
+                                        </div>
+
+                                        <div className="live-card-body">
+                                            {isSearch ? (
+                                                <div className="live-search-block">
+                                                    <div className="live-query-row">
+                                                        <span className="live-query-pill" title={pv.query || ev.target_name}>
+                                                            <UIIcon name="SearchOutlined" style={{ fontSize: 11, opacity: 0.7 }} />
+                                                            <span>{pv.query || ev.target_name || '(空检索)'}</span>
+                                                        </span>
+                                                        {typeof pv.hits_count === 'number' && (
+                                                            <span className={'live-hits-pill' + (pv.hits_count === 0 ? ' is-zero' : '')}>
+                                                                {pv.hits_count === 0 ? '0 命中' : `命中 ${pv.hits_count} 条`}
+                                                            </span>
+                                                        )}
+                                                    </div>
+                                                    {matches.length > 0 && (
+                                                        <div className="live-matches">
+                                                            {matches.map((m, mi) => (
+                                                                <button
+                                                                    key={(m.key || '') + '-' + mi}
+                                                                    type="button"
+                                                                    className="live-match-row"
+                                                                    onClick={() => openLiveTarget(m.type || 'memory', m.key)}
+                                                                >
+                                                                    <span className="live-match-type">{m.type || 'mem'}</span>
+                                                                    <span className="live-match-title">{m.title || m.key}</span>
+                                                                    {m.reason && <span className="live-match-reason">{m.reason}</span>}
+                                                                </button>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            ) : (
+                                                <div className="live-target-block">
+                                                    <div className="live-target-head">
+                                                        <span className="live-target-title" title={pv.title || ev.target_name}>
+                                                            {pv.title || ev.target_name || '-'}
+                                                        </span>
+                                                        {pv.diff_stats && <span className="live-diff-stat">{pv.diff_stats}</span>}
+                                                    </div>
+                                                    {(pv.subtitle || badges.length > 0) && (
+                                                        <div className="live-sub-row">
+                                                            {pv.subtitle && <span className="live-sub-text mono">{pv.subtitle}</span>}
+                                                            {badges.map((b, bi) => (
+                                                                <span key={bi} className="live-badge">{b}</span>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            )}
+
+                                            {pv.snippet && (
+                                                <div className="live-snippet">{pv.snippet}</div>
+                                            )}
+
+                                            {diffLines.length > 0 && (
+                                                <div className="live-diff-box" role="region" aria-label="变更内容预览">
+                                                    {diffLines.map((dl, di) => (
+                                                        <div key={di} className={'live-diff-line ' + (dl.op === '+' ? 'is-add' : (dl.op === '-' ? 'is-del' : 'is-ctx'))}>
+                                                            <span className="live-diff-sign">{dl.op || ' '}</span>
+                                                            <span className="live-diff-text">{dl.text}</span>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
+
+                                            {!isSearch && matches.length > 0 && (
+                                                <div className="live-matches">
+                                                    {matches.map((m, mi) => (
+                                                        <button
+                                                            key={(m.key || '') + '-' + mi}
+                                                            type="button"
+                                                            className="live-match-row"
+                                                            onClick={() => openLiveTarget(m.type || 'memory', m.key)}
+                                                        >
+                                                            <span className="live-match-type">{m.type || 'std'}</span>
+                                                            <span className="live-match-title">{m.title || m.key}</span>
+                                                        </button>
+                                                    ))}
+                                                </div>
+                                            )}
+                                        </div>
+
+                                        <div className="live-card-ft">
+                                            <span className="live-ft-time mono">
+                                                {fmtClockTime(ev.created_at)}
+                                                {item.pinned ? ' · 已钉住' : (liveDockHovered ? ' · 已暂停' : '')}
+                                            </span>
+                                            <span className="live-ft-actions">
+                                                {isSearch && pv.hits_count === 0 && (
+                                                    <button
+                                                        type="button"
+                                                        className="live-link-btn is-primary"
+                                                        onClick={() => openInsightsDrawer(30, 'synonyms')}
+                                                    >
+                                                        补同义词 →
+                                                    </button>
+                                                )}
+                                                {isMemoryOp && !isDeny && targetRef && (
+                                                    <button
+                                                        type="button"
+                                                        className="live-link-btn is-primary"
+                                                        onClick={() => openLiveTarget('memory', targetRef)}
+                                                    >
+                                                        查看记忆
+                                                    </button>
+                                                )}
+                                                {act === 'mcp.upsert_memory' && !isDeny && targetRef && (
+                                                    <button
+                                                        type="button"
+                                                        className="live-link-btn"
+                                                        onClick={() => openLiveTarget('memory', targetRef, { diff: true })}
+                                                    >
+                                                        版本对比
+                                                    </button>
+                                                )}
+                                                {isHandoffOp && !isDeny && targetRef && (
+                                                    <button
+                                                        type="button"
+                                                        className="live-link-btn is-primary"
+                                                        onClick={() => openLiveTarget('handoff', targetRef)}
+                                                    >
+                                                        查看接力棒
+                                                    </button>
+                                                )}
+                                                {isServerOp && !isDeny && targetRef && (
+                                                    <button
+                                                        type="button"
+                                                        className="live-link-btn is-primary"
+                                                        onClick={() => openLiveTarget('server', targetRef)}
+                                                    >
+                                                        查看资产
+                                                    </button>
+                                                )}
+                                                {isPromptOp && !isDeny && targetRef && (
+                                                    <button
+                                                        type="button"
+                                                        className="live-link-btn is-primary"
+                                                        onClick={() => openLiveTarget('prompt', targetRef)}
+                                                    >
+                                                        查看模板
+                                                    </button>
+                                                )}
+                                                <button
+                                                    type="button"
+                                                    className="live-link-btn"
+                                                    onClick={() => setCockpitEventModal(ev)}
+                                                >
+                                                    详情
+                                                </button>
+                                            </span>
+                                        </div>
+
+                                        {!item.pinned && (
+                                            <div className="live-progress-track">
+                                                <div className="live-progress-fill" style={{ width: pct + '%' }} />
+                                            </div>
+                                        )}
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    )}
 
                 </ConfigProvider>
             );

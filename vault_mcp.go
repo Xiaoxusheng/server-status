@@ -1280,7 +1280,25 @@ func buildSessionBootstrapData(project, scene string, includeFull, recordRead bo
 	return resp, len(standards)
 }
 
+func vaultMatchModeLabel(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "fts_and":
+		return "精确命中"
+	case "fts_or":
+		return "多词扩展"
+	case "token_fallback":
+		return "同义词/拆词"
+	case "semantic_rrf":
+		return "语义向量"
+	case "like_fallback":
+		return "模糊兜底"
+	default:
+		return ""
+	}
+}
+
 func execMCPSessionBootstrap(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	start := time.Now()
 	if !tok.HasScope("memory:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.session_bootstrap", "memory", "", "deny", "missing_scope_memory_read", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
@@ -1302,11 +1320,46 @@ func execMCPSessionBootstrap(ctx context.Context, raw json.RawMessage, tok *Vaul
 	if target == "" {
 		target = "*"
 	}
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.session_bootstrap", "memory", target, "allow", fmt.Sprintf("scene=%s stds=%d", strings.ToLower(strings.TrimSpace(args.Scene)), stdCount), false)
+	sceneClean := strings.ToLower(strings.TrimSpace(args.Scene))
+	badges := make([]string, 0, 3)
+	if sceneClean != "" {
+		badges = append(badges, sceneClean)
+	}
+	badges = append(badges, fmt.Sprintf("%d 条规范", stdCount))
+	matches := make([]VaultPreviewMatch, 0, 3)
+	if stds, ok := resp["standards"].([]map[string]interface{}); ok {
+		for _, item := range stds {
+			if len(matches) >= 3 {
+				break
+			}
+			slugStr, _ := item["slug"].(string)
+			titleStr, _ := item["title"].(string)
+			if slugStr != "" {
+				matches = append(matches, VaultPreviewMatch{Type: "memory", Key: slugStr, Title: titleStr})
+			}
+		}
+	}
+	title := target
+	if title == "*" {
+		title = "全局协作规范"
+	}
+	preview := &VaultLivePreview{
+		Verb:       "开工加载上下文",
+		Title:      title,
+		Subtitle:   fmt.Sprintf("场景 %s · 加载 %d 条规范", sceneClean, stdCount),
+		Matches:    matches,
+		Badges:     badges,
+		DurationMs: time.Since(start).Milliseconds(),
+	}
+	if h, ok := resp["handoff"].(*VaultHandoff); ok && h != nil && h.Summary != "" {
+		preview.Snippet = vaultPreviewSnippet(h.Summary, 160)
+	}
+	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.session_bootstrap", "memory", target, "allow", fmt.Sprintf("scene=%s stds=%d", sceneClean, stdCount), false, preview)
 	return mcpToolJSON(resp, false)
 }
 
 func execMCPVaultSearch(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	start := time.Now()
 	var args struct {
 		Query           string `json:"query"`
 		Type            string `json:"type"`
@@ -1321,12 +1374,46 @@ func execMCPVaultSearch(ctx context.Context, raw json.RawMessage, tok *VaultToke
 	if err != nil {
 		return mcpToolJSON(map[string]string{"error": "检索失败"}, true)
 	}
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.search", "vault", strings.TrimSpace(args.Query), "allow", fmt.Sprintf("type=%s hits=%d", args.Type, len(hits)), false)
+	qClean := strings.TrimSpace(args.Query)
+	hitCount := len(hits)
+	matches := make([]VaultPreviewMatch, 0, 3)
+	for i := 0; i < len(hits) && i < 3; i++ {
+		h := hits[i]
+		matches = append(matches, VaultPreviewMatch{
+			Type:   h.Type,
+			Key:    h.Key,
+			Title:  h.Title,
+			Reason: vaultMatchModeLabel(h.MatchMode),
+		})
+	}
+	badges := make([]string, 0, 3)
+	if args.Type != "" && args.Type != "all" {
+		badges = append(badges, args.Type)
+	}
+	if hitCount == 0 {
+		badges = append(badges, "0 命中盲区")
+	} else if len(hits) > 0 {
+		if lbl := vaultMatchModeLabel(hits[0].MatchMode); lbl != "" {
+			badges = append(badges, lbl)
+		}
+	}
+	if args.IncludeArchived {
+		badges = append(badges, "含归档")
+	}
+	preview := &VaultLivePreview{
+		Verb:       "检索知识库",
+		Query:      qClean,
+		HitsCount:  &hitCount,
+		Matches:    matches,
+		Badges:     badges,
+		DurationMs: time.Since(start).Milliseconds(),
+	}
+	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.search", "vault", qClean, "allow", fmt.Sprintf("type=%s hits=%d", args.Type, hitCount), false, preview)
 	payload := map[string]interface{}{
 		"count": len(hits),
 		"items": hits,
 	}
-	if len(hits) == 0 && strings.TrimSpace(args.Query) != "" {
+	if len(hits) == 0 && qClean != "" {
 		if sugg := vaultStore.SuggestSearchAlternatives(tok, args.Query); sugg != nil {
 			payload["suggestions"] = sugg
 		}
@@ -1374,6 +1461,7 @@ func execMCPListServers(ctx context.Context, raw json.RawMessage, tok *VaultToke
 }
 
 func execMCPGetServer(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	start := time.Now()
 	if !tok.HasScope("server:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_server", "server", "", "deny", "missing_scope_server_read", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 server:read 权限"}, true)
@@ -1392,7 +1480,20 @@ func execMCPGetServer(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_server", "server", args.Alias, "deny", "not_found", false)
 		return mcpToolJSON(map[string]string{"error": "未找到对应服务器资产: " + args.Alias}, true)
 	}
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_server", "server", sv.Alias, "allow", "", false)
+	sub := sv.Alias
+	if sv.Region != "" {
+		sub += " · " + sv.Region
+	}
+	preview := &VaultLivePreview{
+		Verb:       "读取服务器资产",
+		Title:      sv.Name,
+		Subtitle:   sub,
+		Snippet:    vaultPreviewSnippet(sv.Notes, 140),
+		Badges:     []string{fmt.Sprintf("%d 项服务", len(sv.Services))},
+		TargetID:   sv.ID,
+		DurationMs: time.Since(start).Milliseconds(),
+	}
+	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.get_server", "server", sv.Alias, "allow", "", false, preview)
 	return mcpToolJSON(sv, false)
 }
 
@@ -1484,6 +1585,7 @@ type mcpMemoryGetPayload struct {
 }
 
 func buildMCPMemoryPayload(slug string, outlineOnly bool, secQuery string, includeArchive, forceFull, noRedirect bool, tok *VaultToken, clientIP string) (*mcpMemoryGetPayload, map[string]interface{}, bool) {
+	start := time.Now()
 	m, err := vaultStore.GetMemoryBySlugOrID(slug)
 	if err != nil {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", slug, "deny", "not_found", false)
@@ -1538,7 +1640,49 @@ func buildMCPMemoryPayload(slug string, outlineOnly bool, secQuery string, inclu
 		m.ReadCount++
 		m.LastReadAt = vaultNowUTC()
 	}
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", m.Slug, "allow", modeReason, false)
+	readBadges := make([]string, 0, 3)
+	var readSnippet string
+	switch {
+	case outlineOnly:
+		readBadges = append(readBadges, "目录大纲")
+		if len(sections) > 0 {
+			heads := make([]string, 0, 4)
+			for i := 0; i < len(sections) && i < 4; i++ {
+				heads = append(heads, sections[i].Heading)
+			}
+			readSnippet = "章节：" + strings.Join(heads, " / ")
+		}
+	case matchedSection != "":
+		readBadges = append(readBadges, "按节读取")
+		readSnippet = vaultPreviewSnippet("["+matchedSection+"] "+m.Content, 170)
+	case truncatedGuard:
+		readBadges = append(readBadges, "超长护栏")
+		readSnippet = vaultPreviewSnippet(m.Content, 170)
+	default:
+		readBadges = append(readBadges, "全文读取")
+		if m.Summary != "" {
+			readSnippet = vaultPreviewSnippet(m.Summary, 170)
+		} else {
+			readSnippet = vaultPreviewSnippet(m.Content, 170)
+		}
+	}
+	if redirectedFrom != "" {
+		readBadges = append(readBadges, "已重定向")
+	}
+	memSub := m.Slug
+	if m.Category != "" {
+		memSub += " · " + m.Category
+	}
+	memPreview := &VaultLivePreview{
+		Verb:       "读取共享记忆",
+		Title:      m.Title,
+		Subtitle:   memSub,
+		Snippet:    readSnippet,
+		Badges:     readBadges,
+		TargetID:   m.ID,
+		DurationMs: time.Since(start).Milliseconds(),
+	}
+	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", m.Slug, "allow", modeReason, false, memPreview)
 
 	var archives []VaultMemoryArchive
 	if includeArchive {
@@ -1683,6 +1827,7 @@ func execMCPGetMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 }
 
 func execMCPFlagMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	start := time.Now()
 	if !tok.HasScope("memory:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.flag_memory", "memory", "", "deny", "missing_scope_memory_read", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
@@ -1715,10 +1860,29 @@ func execMCPFlagMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken
 		return mcpToolJSON(map[string]string{"error": err.Error()}, true)
 	}
 	detail := "new"
+	flagBadge := "新增存疑"
 	if !createdNew {
 		detail = "deduped"
+		flagBadge = "去重复用"
 	}
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.flag_memory", "memory", flag.Slug, "allow", detail+": "+flag.Reason, true)
+	var flagLines []VaultPreviewDiff
+	if ev := vaultPreviewSnippet(args.Evidence, 96); ev != "" {
+		flagLines = append(flagLines, VaultPreviewDiff{Op: "-", Text: "证据：" + ev})
+	}
+	if fix := vaultPreviewSnippet(args.SuggestedFix, 96); fix != "" {
+		flagLines = append(flagLines, VaultPreviewDiff{Op: "+", Text: "建议：" + fix})
+	}
+	flagPreview := &VaultLivePreview{
+		Verb:       "吹哨标记存疑",
+		Title:      flag.Slug,
+		Subtitle:   "存疑标记待复核",
+		Snippet:    vaultPreviewSnippet(flag.Reason, 170),
+		DiffLines:  flagLines,
+		Badges:     []string{flagBadge},
+		TargetID:   flag.MemoryID,
+		DurationMs: time.Since(start).Milliseconds(),
+	}
+	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.flag_memory", "memory", flag.Slug, "allow", detail+": "+flag.Reason, true, flagPreview)
 	msg := "已提交存疑吹哨标记，其他 Agent 读取该记忆时会收到警示，管理员可在 /vault.html 核实处理"
 	if !createdNew {
 		msg = "已存在相同的未处理存疑标记，已自动去重复用"
@@ -1750,6 +1914,7 @@ func execMCPAuditMemories(ctx context.Context, raw json.RawMessage, tok *VaultTo
 }
 
 func execMCPUpsertMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	start := time.Now()
 	var args struct {
 		Slug         string   `json:"slug"`
 		Title        string   `json:"title"`
@@ -1781,6 +1946,14 @@ func execMCPUpsertMemory(ctx context.Context, raw json.RawMessage, tok *VaultTok
 	if vaultContainsPrivateKey(args.Content) {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.upsert_memory", "memory", slug, "deny", "private_key_blocked", true)
 		return mcpToolJSON(map[string]string{"error": "检测到私钥内容，禁止写入普通共享记忆；请提示管理员在 Web 面板「加密密钥」中加密保存"}, true)
+	}
+
+	// 读取旧版快照用于生成实时修改 Diff 预览（只读、非阻塞、失败忽略）
+	beforeContent := ""
+	if slug != "" {
+		if oldMem, oerr := vaultStore.GetMemoryBySlugOrID(slug); oerr == nil && oldMem != nil {
+			beforeContent = oldMem.Content
+		}
 	}
 
 	verifiedAt := ""
@@ -1818,7 +1991,50 @@ func execMCPUpsertMemory(ctx context.Context, raw json.RawMessage, tok *VaultTok
 	if reasonNote != "" {
 		auditDetail += " purpose=" + reasonNote
 	}
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.upsert_memory", "memory", mem.Slug, "allow", auditDetail, true)
+	verb := "修改共享记忆"
+	var diffLines []VaultPreviewDiff
+	var diffStats string
+	badges := make([]string, 0, 3)
+	switch {
+	case op == "create":
+		verb = "新建共享记忆"
+		diffLines = vaultBuildAddedLinesPreview(mem.Content, 5)
+		diffStats = fmt.Sprintf("新建 %d 字", len([]rune(mem.Content)))
+		badges = append(badges, "新建条目")
+	case args.Append:
+		verb = "追加共享记忆"
+		diffLines = vaultBuildAddedLinesPreview(args.Content, 5)
+		diffStats = fmt.Sprintf("追加 +%d 字", len([]rune(strings.TrimSpace(args.Content))))
+		badges = append(badges, "追加写入", "已留快照")
+	default:
+		diffLines, diffStats = vaultBuildCompactDiff(beforeContent, mem.Content, 6)
+		badges = append(badges, "覆写更新", "已留快照")
+	}
+	if args.Verified {
+		badges = append(badges, "已核验")
+	} else if mem.Status != "" && mem.Status != "active" {
+		badges = append(badges, mem.Status)
+	}
+	upsertSnippet := vaultPreviewSnippet(reasonNote, 180)
+	if upsertSnippet == "" {
+		upsertSnippet = vaultPreviewSnippet(mem.Summary, 180)
+	}
+	upsertSub := mem.Slug
+	if mem.Category != "" {
+		upsertSub += " · " + mem.Category
+	}
+	upsertPreview := &VaultLivePreview{
+		Verb:       verb,
+		Title:      mem.Title,
+		Subtitle:   upsertSub,
+		Snippet:    upsertSnippet,
+		DiffLines:  diffLines,
+		DiffStats:  diffStats,
+		Badges:     badges,
+		TargetID:   mem.ID,
+		DurationMs: time.Since(start).Milliseconds(),
+	}
+	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.upsert_memory", "memory", mem.Slug, "allow", auditDetail, true, upsertPreview)
 	resp := map[string]interface{}{
 		"operation":       op,
 		"id":              mem.ID,
@@ -1902,6 +2118,7 @@ func execMCPListHandoffs(ctx context.Context, raw json.RawMessage, tok *VaultTok
 }
 
 func execMCPGetHandoff(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	start := time.Now()
 	if !tok.HasScope("memory:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_handoff", "handoff", "", "deny", "missing_scope_memory_read", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
@@ -1925,11 +2142,25 @@ func execMCPGetHandoff(ctx context.Context, raw json.RawMessage, tok *VaultToken
 	if fuzzy {
 		reason = "fuzzy_from=" + key
 	}
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_handoff", "handoff", h.Project, "allow", reason, false)
+	hSub := h.Project
+	if h.Branch != "" {
+		hSub += " · " + h.Branch
+	}
+	hPreview := &VaultLivePreview{
+		Verb:       "读取任务接力棒",
+		Title:      h.Title,
+		Subtitle:   hSub,
+		Snippet:    vaultPreviewSnippet(h.Summary, 160),
+		Badges:     []string{h.Status, fmt.Sprintf("完成 %d · 待办 %d", len(h.Done), len(h.NextSteps))},
+		TargetID:   h.ID,
+		DurationMs: time.Since(start).Milliseconds(),
+	}
+	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.get_handoff", "handoff", h.Project, "allow", reason, false, hPreview)
 	return mcpToolJSON(h, false)
 }
 
 func execMCPSaveHandoff(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	start := time.Now()
 	var args struct {
 		Project      string    `json:"project"`
 		Title        *string   `json:"title"`
@@ -1992,7 +2223,37 @@ func execMCPSaveHandoff(ctx context.Context, raw json.RawMessage, tok *VaultToke
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.save_handoff", "handoff", project, "deny", "invalid_input", true)
 		return mcpToolJSON(map[string]string{"error": err.Error()}, true)
 	}
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.save_handoff", "handoff", saved.Project, "allow", fmt.Sprintf("op=%s status=%s", op, saved.Status), true)
+	hVerb := "更新任务接力棒"
+	if op == "create" {
+		hVerb = "新建任务接力棒"
+	}
+	hSub := saved.Project
+	if saved.Branch != "" {
+		hSub += " · " + saved.Branch
+	}
+	hLines := make([]VaultPreviewDiff, 0, 4)
+	for i := 0; i < len(saved.Done) && len(hLines) < 3; i++ {
+		if t := vaultPreviewSnippet(saved.Done[i], 96); t != "" {
+			hLines = append(hLines, VaultPreviewDiff{Op: "+", Text: t})
+		}
+	}
+	for i := 0; i < len(saved.Blockers) && len(hLines) < 5; i++ {
+		if t := vaultPreviewSnippet(saved.Blockers[i], 96); t != "" {
+			hLines = append(hLines, VaultPreviewDiff{Op: "-", Text: "阻塞：" + t})
+		}
+	}
+	hPreview := &VaultLivePreview{
+		Verb:       hVerb,
+		Title:      saved.Title,
+		Subtitle:   hSub,
+		Snippet:    vaultPreviewSnippet(saved.Summary, 170),
+		DiffLines:  hLines,
+		DiffStats:  fmt.Sprintf("完成 %d · 待办 %d", len(saved.Done), len(saved.NextSteps)),
+		Badges:     []string{saved.Status},
+		TargetID:   saved.ID,
+		DurationMs: time.Since(start).Milliseconds(),
+	}
+	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.save_handoff", "handoff", saved.Project, "allow", fmt.Sprintf("op=%s status=%s", op, saved.Status), true, hPreview)
 	payload := map[string]interface{}{
 		"operation": op,
 		"handoff":   saved,
@@ -2056,6 +2317,7 @@ func handleMCPPromptsList(req *mcpRequest, tok *VaultToken, clientIP string) *mc
 }
 
 func handleMCPPromptsGet(req *mcpRequest, tok *VaultToken, clientIP string) *mcpResponse {
+	start := time.Now()
 	if !tok.HasScope("memory:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.prompts_get", "prompt", "", "deny", "missing_scope_memory_read", true)
 		return &mcpResponse{JSONRPC: "2.0", ID: req.ID, Error: &mcpRPCError{Code: -32602, Message: "missing scope memory:read"}}
@@ -2080,7 +2342,15 @@ func handleMCPPromptsGet(req *mcpRequest, tok *VaultToken, clientIP string) *mcp
 	if desc == "" {
 		desc = p.Title
 	}
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.prompts_get", "prompt", p.Name, "allow", "", false)
+	pPreview := &VaultLivePreview{
+		Verb:       "调用 Prompt 模板",
+		Title:      p.Title,
+		Subtitle:   p.Name + " · " + p.Category,
+		Snippet:    vaultPreviewSnippet(desc, 150),
+		TargetID:   p.ID,
+		DurationMs: time.Since(start).Milliseconds(),
+	}
+	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.prompts_get", "prompt", p.Name, "allow", "", false, pPreview)
 	return &mcpResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,
@@ -2136,6 +2406,7 @@ func execMCPListPrompts(ctx context.Context, raw json.RawMessage, tok *VaultToke
 }
 
 func execMCPGetPrompt(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	start := time.Now()
 	if !tok.HasScope("memory:read") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_prompt", "prompt", "", "deny", "missing_scope_memory_read", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:read 权限"}, true)
@@ -2160,7 +2431,15 @@ func execMCPGetPrompt(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 	if err != nil {
 		return mcpToolJSON(map[string]string{"error": err.Error()}, true)
 	}
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_prompt", "prompt", p.Name, "allow", "", false)
+	pPreview := &VaultLivePreview{
+		Verb:       "调用 Prompt 模板",
+		Title:      p.Title,
+		Subtitle:   p.Name + " · " + p.Category,
+		Snippet:    vaultPreviewSnippet(p.Description, 150),
+		TargetID:   p.ID,
+		DurationMs: time.Since(start).Milliseconds(),
+	}
+	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.get_prompt", "prompt", p.Name, "allow", "", false, pPreview)
 	return mcpToolJSON(map[string]interface{}{
 		"name":        p.Name,
 		"title":       p.Title,
@@ -2203,6 +2482,7 @@ func execMCPListSecrets(ctx context.Context, raw json.RawMessage, tok *VaultToke
 }
 
 func execMCPGetSecret(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	start := time.Now()
 	var args struct {
 		Name   string `json:"name"`
 		Reason string `json:"reason"`
@@ -2219,7 +2499,15 @@ func execMCPGetSecret(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 		return mcpToolJSON(map[string]string{"error": "name 参数不能为空"}, true)
 	}
 	if !tok.HasScope("secret:read") {
-		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_secret", "secret", name, "deny", "missing_scope_secret_read", true)
+		denyPreview := &VaultLivePreview{
+			Verb:       "拦截密钥取用",
+			Title:      name,
+			Subtitle:   "缺少 secret:read 权限",
+			Snippet:    vaultPreviewSnippet(reasonNote, 140),
+			Badges:     []string{"安全闸门拦截"},
+			DurationMs: time.Since(start).Milliseconds(),
+		}
+		vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.get_secret", "secret", name, "deny", "missing_scope_secret_read", true, denyPreview)
 		notifyVaultSecurityEvent("mcp.secret_denied", "warning", tok.Name+"|"+name+"|missing_scope", tok.Name, clientIP, name, "missing_scope_secret_read", reasonNote)
 		return mcpToolJSON(map[string]string{"error": "当前令牌未授予 secret:read 权限，禁止读取密钥"}, true)
 	}
@@ -2233,7 +2521,15 @@ func execMCPGetSecret(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 	// 四重闸门校验
 	allowed, denyReason := tok.CheckSecretAccess(meta)
 	if !allowed {
-		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_secret", "secret", meta.Name, "deny", denyReason, true)
+		denyPreview := &VaultLivePreview{
+			Verb:       "拦截密钥取用",
+			Title:      meta.Title,
+			Subtitle:   meta.Name + " · " + meta.Env,
+			Snippet:    denyReason,
+			Badges:     []string{meta.Env, "四重闸门拦截"},
+			DurationMs: time.Since(start).Milliseconds(),
+		}
+		vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.get_secret", "secret", meta.Name, "deny", denyReason, true, denyPreview)
 		sev := "warning"
 		if meta.Env == "prod" || meta.Env == "personal" {
 			sev = "critical"
@@ -2259,7 +2555,16 @@ func execMCPGetSecret(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 	if reasonNote != "" {
 		auditNote += " purpose=" + reasonNote
 	}
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.get_secret", "secret", rev.Name, "allow", auditNote, true)
+	// 安全红线：实时预览绝不包含密钥明文 rev.Value，仅展示元数据与用途
+	secPreview := &VaultLivePreview{
+		Verb:       "读取加密密钥",
+		Title:      rev.Title,
+		Subtitle:   rev.Name + " · " + rev.SecretType,
+		Snippet:    vaultPreviewSnippet(reasonNote, 140),
+		Badges:     []string{rev.Env, "零明文脱敏"},
+		DurationMs: time.Since(start).Milliseconds(),
+	}
+	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.get_secret", "secret", rev.Name, "allow", auditNote, true, secPreview)
 
 	return mcpToolJSON(map[string]interface{}{
 		"name":            rev.Name,
@@ -2765,6 +3070,7 @@ func execMCPListInbox(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 }
 
 func execMCPResolveInbox(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
+	start := time.Now()
 	if !tok.HasScope("memory:write") {
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.resolve_inbox", "inbox", "", "deny", "missing_scope_memory_write", true)
 		return mcpToolJSON(map[string]string{"error": "当前令牌缺少 memory:write 权限"}, true)
@@ -2794,6 +3100,19 @@ func execMCPResolveInbox(ctx context.Context, raw json.RawMessage, tok *VaultTok
 	if err != nil {
 		return mcpToolJSON(map[string]string{"error": err.Error()}, true)
 	}
-	vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.resolve_inbox", "inbox", item.ID, "allow", "status="+item.Status, false)
+	inboxTitle := vaultPreviewSnippet(item.Summary, 60)
+	if inboxTitle == "" {
+		inboxTitle = item.ID
+	}
+	inboxPreview := &VaultLivePreview{
+		Verb:       "处理收件箱",
+		Title:      inboxTitle,
+		Subtitle:   item.Project,
+		Snippet:    vaultPreviewSnippet(args.Note, 150),
+		Badges:     []string{item.Status},
+		TargetID:   item.ID,
+		DurationMs: time.Since(start).Milliseconds(),
+	}
+	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.resolve_inbox", "inbox", item.ID, "allow", "status="+item.Status, false, inboxPreview)
 	return mcpToolJSON(item, false)
 }
