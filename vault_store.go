@@ -1241,6 +1241,7 @@ func (s *VaultStore) CreateServer(in VaultServer) (*VaultServer, error) {
 		}
 		return nil, err
 	}
+	vaultEventsHub.publishChange("server", "create", in.ID, in.Alias, "", "")
 	return &in, nil
 }
 
@@ -1277,7 +1278,11 @@ func (s *VaultStore) UpdateServer(id string, in VaultServer) (*VaultServer, erro
 	if affected == 0 {
 		return nil, vaultErrNotFound
 	}
-	return s.GetServerByAliasOrID(id)
+	updated, gerr := s.GetServerByAliasOrID(id)
+	if gerr == nil && updated != nil {
+		vaultEventsHub.publishChange("server", "update", updated.ID, updated.Alias, "", "")
+	}
+	return updated, gerr
 }
 
 // DeleteServer 删除服务器资产
@@ -1295,6 +1300,7 @@ func (s *VaultStore) DeleteServer(id string) (*VaultServer, error) {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, vaultErrNotFound
 	}
+	vaultEventsHub.publishChange("server", "delete", existing.ID, existing.Alias, "", "")
 	return existing, nil
 }
 
@@ -1589,6 +1595,7 @@ func (s *VaultStore) CreateMemoryWithActor(in VaultMemory, actorType, actorName 
 	s.syncMemoryLinksExec(s.db, in.ID, in.Slug, in.Content)
 	// 返回前补派生标记：创建路径不经 scanVaultMemory，不补会漏掉 AI 写入待复核标记
 	vaultApplyReviewState(&in)
+	vaultEventsHub.publishChange("memory", "create", in.ID, in.Slug, actorType, actorName)
 	return &in, nil
 }
 
@@ -1717,7 +1724,11 @@ func (s *VaultStore) updateMemoryWithExistingLocked(existing *VaultMemory, in Va
 		return nil, err
 	}
 	tx = nil
-	return s.GetMemoryBySlugOrID(existing.ID)
+	updated, gerr := s.GetMemoryBySlugOrID(existing.ID)
+	if gerr == nil && updated != nil {
+		vaultEventsHub.publishChange("memory", "update", updated.ID, updated.Slug, nextActorType, nextActorName)
+	}
+	return updated, gerr
 }
 
 // SetMemoryLocked 快捷切换核心记忆的锁定保护状态（不影响内容来源追踪与快照）
@@ -1736,7 +1747,11 @@ func (s *VaultStore) SetMemoryLocked(idOrSlug string, locked bool) (*VaultMemory
 	if err != nil {
 		return nil, err
 	}
-	return s.GetMemoryBySlugOrID(existing.ID)
+	updated, gerr := s.GetMemoryBySlugOrID(existing.ID)
+	if gerr == nil && updated != nil {
+		vaultEventsHub.publishChange("memory", "lock", updated.ID, updated.Slug, "", "")
+	}
+	return updated, gerr
 }
 
 // ListMemoryRevisions 列出单条记忆的历史版本快照（按版本号倒序）
@@ -2058,6 +2073,7 @@ func (s *VaultStore) CreateMemoryFlag(memoryIDOrSlug, reason, evidence, suggeste
 	if err != nil {
 		return nil, false, err
 	}
+	vaultEventsHub.publishChange("flag", "create", flag.MemoryID, flag.Slug, flag.ReporterType, flag.ReporterName)
 	return &flag, true, nil
 }
 
@@ -2151,6 +2167,9 @@ func (s *VaultStore) ResolveMemoryFlag(flagID, status, resolvedBy, resolveNote s
 	item, err := scanVaultMemoryFlag(row.Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, vaultErrNotFound
+	}
+	if err == nil && item != nil {
+		vaultEventsHub.publishChange("flag", "resolve", item.MemoryID, item.Slug, "web_user", resolvedBy)
 	}
 	return item, err
 }
@@ -2372,6 +2391,7 @@ func (s *VaultStore) UpsertHandoff(in VaultHandoff) (*VaultHandoff, string, erro
 			}
 			return nil, "", ierr
 		}
+		vaultEventsHub.publishChange("handoff", "create", in.ID, in.Project, "", in.SourceAgent)
 		return &in, "create", nil
 	}
 
@@ -2394,6 +2414,9 @@ func (s *VaultStore) UpsertHandoff(in VaultHandoff) (*VaultHandoff, string, erro
 		return nil, "", uerr
 	}
 	updated, gerr := s.GetHandoff(existing.ID)
+	if gerr == nil && updated != nil {
+		vaultEventsHub.publishChange("handoff", "update", updated.ID, updated.Project, "", updated.SourceAgent)
+	}
 	return updated, "update", gerr
 }
 
@@ -2464,7 +2487,11 @@ func (s *VaultStore) UpdateHandoffByID(id string, in VaultHandoff) (*VaultHandof
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, vaultErrNotFound
 	}
-	return s.GetHandoff(id)
+	updated, gerr := s.GetHandoff(id)
+	if gerr == nil && updated != nil {
+		vaultEventsHub.publishChange("handoff", "update", updated.ID, updated.Project, "", updated.SourceAgent)
+	}
+	return updated, gerr
 }
 
 // UpdateHandoffStatus 快捷变更接力状态（状态流转同样记录时间线）
@@ -2485,7 +2512,11 @@ func (s *VaultStore) UpdateHandoffStatus(idOrProject, status string) (*VaultHand
 	if err != nil {
 		return nil, err
 	}
-	return s.GetHandoff(existing.ID)
+	updated, gerr := s.GetHandoff(existing.ID)
+	if gerr == nil && updated != nil {
+		vaultEventsHub.publishChange("handoff", "status", updated.ID, updated.Project, "", "")
+	}
+	return updated, gerr
 }
 
 // DeleteHandoff 删除接力棒
@@ -2503,6 +2534,7 @@ func (s *VaultStore) DeleteHandoff(idOrProject string) (*VaultHandoff, error) {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, vaultErrNotFound
 	}
+	vaultEventsHub.publishChange("handoff", "delete", existing.ID, existing.Project, "", "")
 	return existing, nil
 }
 
@@ -2699,6 +2731,7 @@ func (s *VaultStore) CreatePrompt(in VaultPrompt) (*VaultPrompt, error) {
 		}
 		return nil, err
 	}
+	vaultEventsHub.publishChange("prompt", "create", in.ID, in.Name, "", "")
 	return &in, nil
 }
 
@@ -2736,7 +2769,11 @@ func (s *VaultStore) UpdatePrompt(id string, in VaultPrompt) (*VaultPrompt, erro
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, vaultErrNotFound
 	}
-	return s.GetPromptByNameOrID(id)
+	updated, gerr := s.GetPromptByNameOrID(id)
+	if gerr == nil && updated != nil {
+		vaultEventsHub.publishChange("prompt", "update", updated.ID, updated.Name, "", "")
+	}
+	return updated, gerr
 }
 
 // SetPromptEnabled 快捷启停 Prompt 模板
@@ -2755,7 +2792,11 @@ func (s *VaultStore) SetPromptEnabled(id string, enabled bool) (*VaultPrompt, er
 	if err != nil {
 		return nil, err
 	}
-	return s.GetPromptByNameOrID(existing.ID)
+	updated, gerr := s.GetPromptByNameOrID(existing.ID)
+	if gerr == nil && updated != nil {
+		vaultEventsHub.publishChange("prompt", "toggle", updated.ID, updated.Name, "", "")
+	}
+	return updated, gerr
 }
 
 // DeletePrompt 删除 Prompt 模板
@@ -2773,6 +2814,7 @@ func (s *VaultStore) DeletePrompt(id string) (*VaultPrompt, error) {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, vaultErrNotFound
 	}
+	vaultEventsHub.publishChange("prompt", "delete", existing.ID, existing.Name, "", "")
 	return existing, nil
 }
 
@@ -2824,6 +2866,7 @@ func (s *VaultStore) DeleteMemory(id string) (*VaultMemory, error) {
 		return nil, vaultErrNotFound
 	}
 	_, _ = s.db.Exec(`DELETE FROM vault_memory_links WHERE from_id = ?`, existing.ID)
+	vaultEventsHub.publishChange("memory", "delete", existing.ID, existing.Slug, "", "")
 	return existing, nil
 }
 
@@ -3171,7 +3214,11 @@ func (s *VaultStore) CreateSecret(in VaultSecretInput) (*VaultSecret, error) {
 		}
 		return nil, err
 	}
-	return s.GetSecretMetaByNameOrID(id)
+	created, gerr := s.GetSecretMetaByNameOrID(id)
+	if gerr == nil && created != nil {
+		vaultEventsHub.publishChange("secret", "create", created.ID, created.Name, "", "")
+	}
+	return created, gerr
 }
 
 // UpdateSecret 更新密钥元数据（若 Value 非空则重新加密替换）
@@ -3228,7 +3275,11 @@ func (s *VaultStore) UpdateSecret(id string, in VaultSecretInput) (*VaultSecret,
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, vaultErrNotFound
 	}
-	return s.GetSecretMetaByNameOrID(id)
+	updated, gerr := s.GetSecretMetaByNameOrID(id)
+	if gerr == nil && updated != nil {
+		vaultEventsHub.publishChange("secret", "update", updated.ID, updated.Name, "", "")
+	}
+	return updated, gerr
 }
 
 // SetSecretAgentReadable 快捷切换单条密钥是否允许 Agent 读取
@@ -3250,7 +3301,11 @@ func (s *VaultStore) SetSecretAgentReadable(id string, readable bool) (*VaultSec
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, vaultErrNotFound
 	}
-	return s.GetSecretMetaByNameOrID(id)
+	updated, gerr := s.GetSecretMetaByNameOrID(id)
+	if gerr == nil && updated != nil {
+		vaultEventsHub.publishChange("secret", "toggle", updated.ID, updated.Name, "", "")
+	}
+	return updated, gerr
 }
 
 // DeleteSecret 删除密钥
@@ -3268,6 +3323,7 @@ func (s *VaultStore) DeleteSecret(id string) (*VaultSecret, error) {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, vaultErrNotFound
 	}
+	vaultEventsHub.publishChange("secret", "delete", existing.ID, existing.Name, "", "")
 	return existing, nil
 }
 
@@ -3399,6 +3455,7 @@ func (s *VaultStore) CreateToken(in VaultTokenInput, createdBy string) (*VaultTo
 	if err != nil {
 		return nil, "", err
 	}
+	vaultEventsHub.publishChange("token", "create", tok.ID, tok.Name, "web_user", createdBy)
 	return tok, plainToken, nil
 }
 
@@ -3496,7 +3553,11 @@ func (s *VaultStore) UpdateToken(id string, in VaultTokenInput) (*VaultToken, er
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, vaultErrNotFound
 	}
-	return s.GetTokenByID(existing.ID)
+	updated, gerr := s.GetTokenByID(existing.ID)
+	if gerr == nil && updated != nil {
+		vaultEventsHub.publishChange("token", "update", updated.ID, updated.Name, "", "")
+	}
+	return updated, gerr
 }
 
 // RevokeToken 吊销令牌（不可逆）
@@ -3512,7 +3573,11 @@ func (s *VaultStore) RevokeToken(id string) (*VaultToken, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.GetTokenByID(existing.ID)
+	updated, gerr := s.GetTokenByID(existing.ID)
+	if gerr == nil && updated != nil {
+		vaultEventsHub.publishChange("token", "revoke", updated.ID, updated.Name, "", "")
+	}
+	return updated, gerr
 }
 
 // DeleteToken 删除令牌记录
@@ -3530,6 +3595,7 @@ func (s *VaultStore) DeleteToken(id string) (*VaultToken, error) {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, vaultErrNotFound
 	}
+	vaultEventsHub.publishChange("token", "delete", existing.ID, existing.Name, "", "")
 	return existing, nil
 }
 
@@ -3931,8 +3997,8 @@ func (s *VaultStore) RecordAccessLog(actorType, actorName, clientIP, action, tar
 
 	if err == nil {
 		// 落库成功后再推送，避免面板出现并未真正写入的记录；broadcast 非阻塞，
-		// 慢客户端只丢帧，绝不拖慢 MCP 主请求（见 vault_audit_stream.go）。
-		vaultAuditHub.broadcast(VaultAccessLog{
+		// 慢客户端只丢帧，绝不拖慢 MCP 主请求（见 vault_audit_stream.go / vault_realtime.go）。
+		entry := VaultAccessLog{
 			ID:         id,
 			CreatedAt:  now,
 			ActorType:  actorType,
@@ -3943,7 +4009,9 @@ func (s *VaultStore) RecordAccessLog(actorType, actorName, clientIP, action, tar
 			TargetName: targetName,
 			Decision:   decision,
 			Reason:     reason,
-		})
+		}
+		vaultAuditHub.broadcast(entry)
+		vaultEventsHub.broadcastAudit(entry)
 	}
 
 	if mirrorGlobal {
@@ -4639,6 +4707,7 @@ func (s *VaultStore) CreateCaptureInboxItem(in VaultCaptureInboxItem) (*VaultCap
 	if err != nil {
 		return nil, err
 	}
+	vaultEventsHub.publishChange("inbox", "create", in.ID, in.Project, "agent_token", in.SourceAgent)
 	return &in, nil
 }
 
@@ -4728,7 +4797,11 @@ func (s *VaultStore) ResolveCaptureInboxItem(id, status, promotedMemoryID, resol
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, vaultErrNotFound
 	}
-	return s.getCaptureInboxItemLocked(strings.TrimSpace(id))
+	updated, gerr := s.getCaptureInboxItemLocked(strings.TrimSpace(id))
+	if gerr == nil && updated != nil {
+		vaultEventsHub.publishChange("inbox", status, updated.ID, updated.Project, "web_user", resolvedBy)
+	}
+	return updated, gerr
 }
 
 func (s *VaultStore) DeleteCaptureInboxItem(id string) error {
@@ -4741,5 +4814,6 @@ func (s *VaultStore) DeleteCaptureInboxItem(id string) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return vaultErrNotFound
 	}
+	vaultEventsHub.publishChange("inbox", "delete", strings.TrimSpace(id), "", "", "")
 	return nil
 }

@@ -327,6 +327,7 @@ func (s *VaultStore) ArchiveMemorySections(id string, days int, selected []int, 
 		return nil, err
 	}
 	archive.Content = "" // 返回值只带元信息，正文按需经 GetMemoryArchive 获取
+	vaultEventsHub.publishChange("memory", "archive", archive.MemoryID, archive.Slug, actorType, actorName)
 	return archive, nil
 }
 

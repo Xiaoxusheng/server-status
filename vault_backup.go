@@ -226,7 +226,9 @@ func (s *VaultStore) SaveBackupConfig(cfg VaultBackupConfig) (VaultBackupConfig,
 			return VaultBackupConfig{}, err
 		}
 	}
-	return s.GetBackupConfig(), nil
+	cfgOut := s.GetBackupConfig()
+	vaultEventsHub.publishChange("backup", "config", "", "", "", "")
+	return cfgOut, nil
 }
 
 // ListBackupFiles 列出本地备份（按时间倒序）
@@ -572,6 +574,7 @@ func (s *VaultStore) RunVaultBackup(upload bool) (*VaultBackupResult, error) {
 	_ = s.SetMeta(vaultMetaBackupLastDay, now.Format("2006-01-02"))
 	_ = s.SetMeta(vaultMetaBackupLastAt, now.UTC().Format(time.RFC3339))
 	_ = s.SetMeta(vaultMetaBackupLastMsg, res.Message)
+	vaultEventsHub.publishChange("backup", "run", "", res.File, "", "")
 	return res, nil
 }
 

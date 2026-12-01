@@ -712,7 +712,9 @@ func (s *VaultStore) SaveDigestConfig(enabled bool, hour int) (VaultDigestConfig
 	if err := s.SetMeta(vaultMetaDigestHour, strconv.Itoa(hour)); err != nil {
 		return VaultDigestConfig{}, err
 	}
-	return s.GetDigestConfig(), nil
+	cfgOut := s.GetDigestConfig()
+	vaultEventsHub.publishChange("digest", "config", "", "", "", "")
+	return cfgOut, nil
 }
 
 // BuildAgentMemoryDigest 构造指定时间窗口内 Agent 记忆写入 Diff、未处理存疑及高危静态体检摘要

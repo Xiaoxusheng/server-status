@@ -30,8 +30,10 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/vault/summary", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultSummaryHandler))))
 	mux.HandleFunc("GET /api/vault/search", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultWebSearchHandler))))
 	mux.HandleFunc("GET /api/vault/audit", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultAuditHandler))))
-	// 审计流水实时推送：鉴权与 /api/vault/audit 保持一致，浏览器 Cookie 会话直接复用
+	// 审计流水实时推送（向后兼容旧订阅方）
 	mux.HandleFunc("GET /ws/vault-audit", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultAuditWSHandler))))
+	// 全量知识库实时事件推送（资源变更 + 审计流水统一通道，鉴权与 /ws/vault-audit 保持一致）
+	mux.HandleFunc("GET /ws/vault-events", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultEventsWSHandler))))
 
 	// 服务器资产 CRUD
 	mux.HandleFunc("GET /api/vault/servers", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListServersHandler))))

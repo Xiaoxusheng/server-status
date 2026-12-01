@@ -818,9 +818,10 @@
                 }
             }, []);
 
-            const loadServers = useCallback(async () => {
+            const loadServers = useCallback(async (opts) => {
+                const silent = !!(opts && opts.silent);
                 const seq = listSeqRef.current.servers = (listSeqRef.current.servers || 0) + 1;
-                setServersLoading(true);
+                if (!silent) setServersLoading(true);
                 try {
                     const qs = new URLSearchParams();
                     if (debouncedServerQuery.trim()) qs.set('q', debouncedServerQuery.trim());
@@ -829,15 +830,16 @@
                     setServers(Array.isArray(data) ? data : []);
                 } catch (e) {
                     if (listSeqRef.current.servers !== seq) return;
-                    message.error(e.message);
+                    if (!silent) message.error(e.message);
                 } finally {
-                    if (listSeqRef.current.servers === seq) setServersLoading(false);
+                    if (!silent && listSeqRef.current.servers === seq) setServersLoading(false);
                 }
             }, [debouncedServerQuery]);
 
-            const loadMemories = useCallback(async () => {
+            const loadMemories = useCallback(async (opts) => {
+                const silent = !!(opts && opts.silent);
                 const seq = listSeqRef.current.memories = (listSeqRef.current.memories || 0) + 1;
-                setMemoriesLoading(true);
+                if (!silent) setMemoriesLoading(true);
                 try {
                     const qs = new URLSearchParams();
                     if (debouncedMemoryQuery.trim()) qs.set('q', debouncedMemoryQuery.trim());
@@ -851,33 +853,41 @@
                     setMemories(Array.isArray(data) ? data : []);
                 } catch (e) {
                     if (listSeqRef.current.memories !== seq) return;
-                    message.error(e.message);
+                    if (!silent) message.error(e.message);
                 } finally {
-                    if (listSeqRef.current.memories === seq) setMemoriesLoading(false);
+                    if (!silent && listSeqRef.current.memories === seq) setMemoriesLoading(false);
                 }
             }, [debouncedMemoryQuery, memoryCategory, memoryTag, memoryQuickFilter]);
 
-            const loadHandoffs = useCallback(async () => {
+            const loadHandoffs = useCallback(async (opts) => {
+                const silent = !!(opts && opts.silent);
                 const seq = listSeqRef.current.handoffs = (listSeqRef.current.handoffs || 0) + 1;
-                setHandoffsLoading(true);
+                if (!silent) setHandoffsLoading(true);
                 try {
                     const qs = new URLSearchParams();
                     if (handoffStatus && handoffStatus !== 'all') qs.set('status', handoffStatus);
                     if (debouncedHandoffQuery.trim()) qs.set('q', debouncedHandoffQuery.trim());
                     const data = await api('/api/vault/handoffs' + (qs.toString() ? '?' + qs.toString() : ''));
                     if (listSeqRef.current.handoffs !== seq) return;
-                    setHandoffs(Array.isArray(data) ? data : []);
+                    const list = Array.isArray(data) ? data : [];
+                    setHandoffs(list);
+                    setHandoffDetail(prev => {
+                        if (!prev) return prev;
+                        const matched = list.find(x => x.id === prev.id);
+                        return matched ? matched : prev;
+                    });
                 } catch (e) {
                     if (listSeqRef.current.handoffs !== seq) return;
-                    message.error(e.message);
+                    if (!silent) message.error(e.message);
                 } finally {
-                    if (listSeqRef.current.handoffs === seq) setHandoffsLoading(false);
+                    if (!silent && listSeqRef.current.handoffs === seq) setHandoffsLoading(false);
                 }
             }, [handoffStatus, debouncedHandoffQuery]);
 
-            const loadPrompts = useCallback(async () => {
+            const loadPrompts = useCallback(async (opts) => {
+                const silent = !!(opts && opts.silent);
                 const seq = listSeqRef.current.prompts = (listSeqRef.current.prompts || 0) + 1;
-                setPromptsLoading(true);
+                if (!silent) setPromptsLoading(true);
                 try {
                     const qs = new URLSearchParams();
                     if (promptCategory) qs.set('category', promptCategory);
@@ -887,15 +897,16 @@
                     setPrompts(Array.isArray(data) ? data : []);
                 } catch (e) {
                     if (listSeqRef.current.prompts !== seq) return;
-                    message.error(e.message);
+                    if (!silent) message.error(e.message);
                 } finally {
-                    if (listSeqRef.current.prompts === seq) setPromptsLoading(false);
+                    if (!silent && listSeqRef.current.prompts === seq) setPromptsLoading(false);
                 }
             }, [promptCategory, debouncedPromptQuery]);
 
-            const loadSecrets = useCallback(async () => {
+            const loadSecrets = useCallback(async (opts) => {
+                const silent = !!(opts && opts.silent);
                 const seq = listSeqRef.current.secrets = (listSeqRef.current.secrets || 0) + 1;
-                setSecretsLoading(true);
+                if (!silent) setSecretsLoading(true);
                 try {
                     const qs = new URLSearchParams();
                     if (debouncedSecretQuery.trim()) qs.set('q', debouncedSecretQuery.trim());
@@ -906,16 +917,19 @@
                     setSecrets(Array.isArray(data) ? data : []);
                 } catch (e) {
                     if (listSeqRef.current.secrets !== seq) return;
-                    message.error(e.message);
+                    if (!silent) message.error(e.message);
                 } finally {
-                    if (listSeqRef.current.secrets === seq) setSecretsLoading(false);
+                    if (!silent && listSeqRef.current.secrets === seq) setSecretsLoading(false);
                 }
             }, [debouncedSecretQuery, secretEnv, secretTag]);
 
-            const loadTokensAndAudit = useCallback(async () => {
+            const loadTokensAndAudit = useCallback(async (opts) => {
+                const silent = !!(opts && opts.silent);
                 const seq = listSeqRef.current.tokens = (listSeqRef.current.tokens || 0) + 1;
-                setTokensLoading(true);
-                setAuditLoading(true);
+                if (!silent) {
+                    setTokensLoading(true);
+                    setAuditLoading(true);
+                }
                 try {
                     const qs = new URLSearchParams({ limit: '100' });
                     if (auditDecision) qs.set('decision', auditDecision);
@@ -929,18 +943,19 @@
                     setAuditLogs(Array.isArray(logs) ? logs : []);
                 } catch (e) {
                     if (listSeqRef.current.tokens !== seq) return;
-                    message.error(e.message);
+                    if (!silent) message.error(e.message);
                 } finally {
-                    if (listSeqRef.current.tokens === seq) {
+                    if (!silent && listSeqRef.current.tokens === seq) {
                         setTokensLoading(false);
                         setAuditLoading(false);
                     }
                 }
             }, [auditDecision, debouncedAuditQuery]);
 
-            const loadInbox = useCallback(async () => {
+            const loadInbox = useCallback(async (opts) => {
+                const silent = !!(opts && opts.silent);
                 const seq = listSeqRef.current.inbox = (listSeqRef.current.inbox || 0) + 1;
-                setInboxLoading(true);
+                if (!silent) setInboxLoading(true);
                 try {
                     const qs = new URLSearchParams({ limit: '100' });
                     if (inboxStatus) qs.set('status', inboxStatus);
@@ -951,9 +966,9 @@
                     if (inboxStatus === 'pending') setInboxPendingCount(items.length);
                 } catch (e) {
                     if (listSeqRef.current.inbox !== seq) return;
-                    message.error(e.message);
+                    if (!silent) message.error(e.message);
                 } finally {
-                    if (listSeqRef.current.inbox === seq) setInboxLoading(false);
+                    if (!silent && listSeqRef.current.inbox === seq) setInboxLoading(false);
                 }
             }, [inboxStatus]);
 
@@ -1053,55 +1068,219 @@
                 keepLocal: 14, keepRemote: 7, remoteDir: '/home/备份/AgentVault', remoteReady: false
             });
 
-            // 审计流水实时推送：只在「Agent 令牌与审计」页且已登录时订阅，切走/页面隐藏即断开，断线 3s 重连。
-            // 兜底仍保留「刷新流水」按钮（后端重启或多标签页并发时不会丢历史）。
+            // 全量知识库实时推送（/ws/vault-events）：登录后在主驾驶舱与管理视图所有页签全程保持单条长连接，
+            // 切换页签或修改筛选词均不重连；收到资源变更帧按资源域 250ms 防抖静默刷新（无 loading 闪烁），
+            // 断线重连或切回前台时对比 hello.seq 自动补拉，确保无需手动刷新即可看到最新状态。
+            const rtLastSeqRef = useRef(0);
+            const rtTimersRef = useRef({});
+            const rtStateRef = useRef({});
+
             useEffect(() => {
-                if ((viewMode !== 'cockpit' && tab !== 'tokens') || !auth.ok || !canView) return;
+                if (!auth.ok || !canView) return;
                 let ws = null;
                 let retryTimer = null;
                 let disposed = false;
+
+                const scheduleDebounced = (key, delayMs, fn) => {
+                    if (rtTimersRef.current[key]) clearTimeout(rtTimersRef.current[key]);
+                    rtTimersRef.current[key] = setTimeout(() => {
+                        delete rtTimersRef.current[key];
+                        if (!disposed) fn();
+                    }, delayMs);
+                };
+
+                const clearAllDebounce = () => {
+                    Object.keys(rtTimersRef.current).forEach(k => {
+                        clearTimeout(rtTimersRef.current[k]);
+                        delete rtTimersRef.current[k];
+                    });
+                };
+
+                const silentCatchUpAll = () => {
+                    const st = rtStateRef.current;
+                    st.loadSummary();
+                    st.loadServers({ silent: true });
+                    st.loadMemories({ silent: true });
+                    st.loadHandoffs({ silent: true });
+                    st.loadPrompts({ silent: true });
+                    st.loadSecrets({ silent: true });
+                    st.loadTokensAndAudit({ silent: true });
+                    st.loadInbox({ silent: true });
+                    if (st.tab === 'tokens') st.loadBackup({ silent: true });
+                    if (st.viewMode === 'cockpit') {
+                        api('/api/vault/insights?days=30').then(d => {
+                            if (d) {
+                                setCockpitInsights(d);
+                                if (Array.isArray(d.agent_activity)) setAgentActivityBar(d.agent_activity);
+                            }
+                        }).catch(() => {});
+                    }
+                };
+
                 const scheduleReconnect = () => {
                     if (disposed) return;
                     if (retryTimer) clearTimeout(retryTimer);
                     retryTimer = setTimeout(connect, 3000);
                 };
-                const matchFilter = (e) => {
+
+                const matchAuditFilter = (e) => {
                     const f = auditFilterRef.current;
                     if (f.decision && e.decision !== f.decision) return false;
                     if (!f.query) return true;
                     return [e.actor_name, e.action, e.target_name, e.target_type, e.client_ip, e.reason]
                         .some(v => (v || '').toLowerCase().includes(f.query));
                 };
+
+                const handleRealtimeEvent = (ev) => {
+                    if (!ev || !ev.type) return;
+                    const st = rtStateRef.current;
+
+                    if (ev.type === 'hello') {
+                        const serverSeq = Number(ev.seq) || 0;
+                        // 断线期间有新变更或服务端重启导致 seq 变化，自动做一次静默补拉
+                        if (rtLastSeqRef.current > 0 && serverSeq !== rtLastSeqRef.current) {
+                            scheduleDebounced('catchup', 200, silentCatchUpAll);
+                        }
+                        rtLastSeqRef.current = serverSeq;
+                        return;
+                    }
+
+                    if (typeof ev.seq === 'number' && ev.seq > rtLastSeqRef.current) {
+                        rtLastSeqRef.current = ev.seq;
+                    }
+
+                    if (ev.type === 'audit' && ev.audit && ev.audit.id) {
+                        const entry = ev.audit;
+                        if (st.viewMode === 'cockpit') {
+                            st.triggerFlowPulse(entry);
+                            if (!cockpitRefreshTimerRef.current) {
+                                cockpitRefreshTimerRef.current = setTimeout(() => {
+                                    cockpitRefreshTimerRef.current = null;
+                                    rtStateRef.current.loadSummary();
+                                    api('/api/vault/insights?days=30').then(d => {
+                                        if (d) {
+                                            setCockpitInsights(d);
+                                            if (Array.isArray(d.agent_activity)) setAgentActivityBar(d.agent_activity);
+                                        }
+                                    }).catch(() => {});
+                                }, 4000);
+                            }
+                        }
+                        if (!matchAuditFilter(entry) && st.viewMode !== 'cockpit') return;
+                        setAuditLogs(prev => {
+                            if (prev.some(x => x.id === entry.id)) return prev;
+                            return [entry, ...prev].slice(0, 100);
+                        });
+                        return;
+                    }
+
+                    if (ev.type !== 'change') return;
+                    const res = ev.resource;
+
+                    // 概览统计始终轻量防抖更新（徽标计数、待复核数等）
+                    scheduleDebounced('summary', 250, () => rtStateRef.current.loadSummary());
+
+                    if (res === 'memory' || res === 'flag') {
+                        scheduleDebounced('memory', 250, () => rtStateRef.current.loadMemories({ silent: true }));
+                        if (st.memoryDetail && ev.id && (st.memoryDetail.id === ev.id || (ev.slug && st.memoryDetail.slug === ev.slug))) {
+                            if (res === 'memory' && ev.action === 'delete') {
+                                setMemoryDetail(null);
+                                // 记忆被别处删除时，挂在它上面的历史版本抽屉一并关闭，避免留下指向已删数据的空壳
+                                setRevDrawer(prev => (prev.open && prev.memory && prev.memory.id === ev.id
+                                    ? { ...prev, open: false, memory: null, items: [], selected: null }
+                                    : prev));
+                            } else {
+                                scheduleDebounced('memoryDetail', 250, () => {
+                                    const cur = rtStateRef.current.memoryDetail;
+                                    if (!cur || !cur.id) return;
+                                    api('/api/vault/memories/' + encodeURIComponent(cur.id))
+                                        .then(full => {
+                                            if (full && full.id) {
+                                                setMemoryDetail(prev => (prev && prev.id === full.id ? full : prev));
+                                            }
+                                        })
+                                        .catch(() => {});
+                                });
+                            }
+                        }
+                        if (st.revDrawer && st.revDrawer.open && st.revDrawer.memory && ev.id && st.revDrawer.memory.id === ev.id) {
+                            scheduleDebounced('revDrawer', 300, () => {
+                                const cur = rtStateRef.current.revDrawer;
+                                if (!cur || !cur.open || !cur.memory) return;
+                                api('/api/vault/memories/' + encodeURIComponent(cur.memory.id) + '/revisions?limit=30')
+                                    .then(items => {
+                                        if (Array.isArray(items)) {
+                                            setRevDrawer(prev => (prev.open && prev.memory && prev.memory.id === cur.memory.id ? { ...prev, items } : prev));
+                                        }
+                                    })
+                                    .catch(() => {});
+                            });
+                        }
+                        if (st.viewMode === 'cockpit' || (st.insightsDrawer && st.insightsDrawer.open)) {
+                            scheduleDebounced('insights', 1200, () => {
+                                const days = (rtStateRef.current.insightsDrawer && rtStateRef.current.insightsDrawer.open)
+                                    ? (rtStateRef.current.insightsDrawer.days || 30) : 30;
+                                api('/api/vault/insights?days=' + days).then(d => {
+                                    if (!d) return;
+                                    setCockpitInsights(d);
+                                    if (Array.isArray(d.agent_activity)) setAgentActivityBar(d.agent_activity);
+                                    setInsightsDrawer(prev => (prev.open ? { ...prev, data: d } : prev));
+                                }).catch(() => {});
+                            });
+                        }
+                    } else if (res === 'handoff') {
+                        scheduleDebounced('handoff', 250, () => rtStateRef.current.loadHandoffs({ silent: true }));
+                        if (st.handoffDetail && ev.id && st.handoffDetail.id === ev.id && ev.action === 'delete') {
+                            setHandoffDetail(null);
+                        }
+                    } else if (res === 'inbox') {
+                        scheduleDebounced('inbox', 250, () => rtStateRef.current.loadInbox({ silent: true }));
+                        if (st.inboxDetail && ev.id && st.inboxDetail.id === ev.id) {
+                            if (ev.action === 'delete') {
+                                setInboxDetail(null);
+                            } else {
+                                scheduleDebounced('inboxDetail', 250, () => {
+                                    const cur = rtStateRef.current.inboxDetail;
+                                    if (!cur || !cur.id) return;
+                                    api('/api/vault/inbox/' + encodeURIComponent(cur.id))
+                                        .then(full => {
+                                            if (full && full.id) {
+                                                setInboxDetail(prev => (prev && prev.id === full.id ? { ...prev, ...full } : prev));
+                                            }
+                                        })
+                                        .catch(() => {});
+                                });
+                            }
+                        }
+                    } else if (res === 'server') {
+                        scheduleDebounced('server', 250, () => rtStateRef.current.loadServers({ silent: true }));
+                    } else if (res === 'prompt') {
+                        scheduleDebounced('prompt', 250, () => rtStateRef.current.loadPrompts({ silent: true }));
+                    } else if (res === 'secret') {
+                        scheduleDebounced('secret', 250, () => rtStateRef.current.loadSecrets({ silent: true }));
+                    } else if (res === 'token') {
+                        scheduleDebounced('token', 250, () => rtStateRef.current.loadTokensAndAudit({ silent: true }));
+                    } else if (res === 'backup') {
+                        scheduleDebounced('backup', 250, () => rtStateRef.current.loadBackup({ silent: true }));
+                    }
+                };
+
                 const connect = () => {
-                    if (disposed || document.hidden) return; // 后台标签页暂停订阅，回到前台自动重连
+                    if (disposed || document.hidden) return; // 后台标签页暂停订阅，回到前台自动重连并按 seq 补拉
+                    if (ws) return; // 已有连接时禁止重复建连（切回前台与 3s 重试可能同时触发，否则会叠出两条 socket）
                     try {
                         const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-                        ws = new WebSocket(proto + '://' + window.location.host + '/ws/vault-audit');
+                        ws = new WebSocket(proto + '://' + window.location.host + '/ws/vault-events');
                     } catch (e) {
                         ws = null;
                         scheduleReconnect();
                         return;
                     }
                     ws.onopen = () => setAuditLive(true);
-                    ws.onmessage = ev => {
-                        let entry = null;
-                        try { entry = JSON.parse(ev.data); } catch (e) { return; }
-                        if (!entry || !entry.id) return;
-                        if (viewMode === 'cockpit') {
-                            triggerFlowPulse(entry);
-                            if (!cockpitRefreshTimerRef.current) {
-                                cockpitRefreshTimerRef.current = setTimeout(() => {
-                                    cockpitRefreshTimerRef.current = null;
-                                    loadSummary();
-                                    api('/api/vault/insights?days=30').then(d => { if (d) setCockpitInsights(d); }).catch(() => {});
-                                }, 4000);
-                            }
-                        }
-                        if (!matchFilter(entry) && viewMode !== 'cockpit') return;
-                        setAuditLogs(prev => {
-                            if (prev.some(x => x.id === entry.id)) return prev;
-                            return [entry, ...prev].slice(0, 100);
-                        });
+                    ws.onmessage = msg => {
+                        let ev = null;
+                        try { ev = JSON.parse(msg.data); } catch (e) { return; }
+                        handleRealtimeEvent(ev);
                     };
                     ws.onclose = () => {
                         ws = null;
@@ -1110,23 +1289,30 @@
                     };
                     ws.onerror = () => { try { ws.close(); } catch (e) { } };
                 };
+
                 const onVisible = () => {
-                    if (!document.hidden && !ws && !disposed) connect();
+                    if (document.hidden) {
+                        if (ws) { try { ws.close(); } catch (e) { } ws = null; }
+                        return;
+                    }
+                    if (!ws && !disposed) connect();
                 };
                 document.addEventListener('visibilitychange', onVisible);
                 connect();
                 return () => {
                     disposed = true;
                     setAuditLive(false);
+                    clearAllDebounce();
                     document.removeEventListener('visibilitychange', onVisible);
                     if (retryTimer) clearTimeout(retryTimer);
                     if (ws) { try { ws.close(); } catch (e) { } }
                 };
-            }, [tab, viewMode, auth.ok, canView, triggerFlowPulse, loadSummary]);
+            }, [auth.ok, canView]);
 
-            const loadBackup = useCallback(async () => {
+            const loadBackup = useCallback(async (opts) => {
+                const silent = !!(opts && opts.silent);
                 const seq = listSeqRef.current.backup = (listSeqRef.current.backup || 0) + 1;
-                setBackupInfo(prev => ({ ...prev, loading: true }));
+                if (!silent) setBackupInfo(prev => ({ ...prev, loading: true }));
                 try {
                     const d = await api('/api/vault/backup');
                     if (listSeqRef.current.backup !== seq) return;
@@ -1142,6 +1328,14 @@
                     setBackupInfo(prev => ({ ...prev, loading: false }));
                 }
             }, []);
+
+            // 事件回调只在异步触发时读取该快照，故必须放在 loadBackup 等 useCallback 声明之后，
+            // 否则渲染期解构会命中 const 的暂时性死区（TDZ），导致整页白屏。
+            rtStateRef.current = {
+                viewMode, tab, memoryDetail, handoffDetail, inboxDetail, revDrawer, insightsDrawer,
+                triggerFlowPulse, loadSummary, loadServers, loadMemories, loadHandoffs,
+                loadPrompts, loadSecrets, loadTokensAndAudit, loadInbox, loadBackup
+            };
 
             useEffect(() => {
                 if (tab === 'tokens' && canView) loadBackup();
@@ -2894,6 +3088,14 @@
                             <Button icon={<UIIcon name="ApiOutlined" />} onClick={() => setGuideOpen(true)}>
                                 <span className="tb-text">接入指南</span>
                             </Button>
+                            {canView && (
+                                <Tooltip title={auditLive ? '已连接 /ws/vault-events 全量实时推送，Agent 或其他终端的变更会自动同步，无需手动刷新' : '实时推送重连中，可点右侧按钮手动刷新'}>
+                                    <Tag className="rt-live-tag" color={auditLive ? 'success' : 'warning'} style={{ marginInlineEnd: 0, display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'default' }}>
+                                        <span className={'ck-dot ' + (auditLive ? 'live' : 'warn')} style={{ width: 6, height: 6 }} />
+                                        <span className="tb-text">{auditLive ? '实时同步' : '重连中'}</span>
+                                    </Tag>
+                                </Tooltip>
+                            )}
                             <Button icon={<UIIcon name="ReloadOutlined" />} onClick={reloadAll} title="刷新全部数据" />
                             <Button icon={<UIIcon name={isDark ? 'SunOutlined' : 'MoonOutlined'} />} onClick={toggleTheme} title="切换浅色/暗色主题" />
                             <Button icon={<UIIcon name="ArrowLeftOutlined" />} onClick={() => window.location.href = '/index.html'}>
@@ -3037,8 +3239,8 @@
                                             <div className="ck-kpi-grid">
                                                 <div className="ck-kpi">
                                                     <div className="ck-kpi-label">
-                                                        <span>实时通道</span>
-                                                        <span className="mono">/ws/vault-audit</span>
+                                                        <span>全量实时通道</span>
+                                                        <span className="mono">/ws/vault-events</span>
                                                     </div>
                                                     <div className="ck-kpi-val" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                                                         <span className={'ck-dot ' + (auditLive ? 'live' : 'warn')} />
@@ -4098,7 +4300,7 @@
                                                                 />
                                                             </div>
                                                             <Space size={6}>
-                                                                <Tooltip title={auditLive ? '已建立 WebSocket，新的 MCP 调用会实时插入表格顶部' : '实时通道未连接，可点「刷新流水」手动拉取'}>
+                                                                <Tooltip title={auditLive ? '已建立 /ws/vault-events 全量实时通道，新的 MCP 调用与知识库变更会实时同步' : '实时通道未连接，可点「刷新流水」手动拉取'}>
                                                                     <Tag color={auditLive ? 'green' : undefined} style={{ marginInlineEnd: 0 }}>
                                                                         {auditLive ? '实时' : '未连接'}
                                                                     </Tag>

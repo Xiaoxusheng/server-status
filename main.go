@@ -6182,6 +6182,7 @@ func main() {
 			}
 		}
 		vaultAuditHub.CloseAll()
+		vaultEventsHub.CloseAll()
 		StopVaultDigestLoop()
 		StopVaultBackupLoop()
 		if vaultStore != nil {
