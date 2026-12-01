@@ -876,13 +876,46 @@
                             if (hitH.summary) hLines.push('摘要: ' + hitH.summary.slice(0, 84));
                             (hitH.done || []).slice(0, 3).forEach(x => hLines.push('✓ ' + String(x).slice(0, 84)));
                             (hitH.next_steps || []).slice(0, 2).forEach(x => hLines.push('→ ' + String(x).slice(0, 84)));
+                            const hDiff = [];
+                            (hitH.done || []).slice(0, 3).forEach(x => hDiff.push({ op: '+', text: String(x).slice(0, 88) }));
+                            (hitH.blockers || []).slice(0, 2).forEach(x => hDiff.push({ op: '-', text: '阻塞: ' + String(x).slice(0, 82) }));
                             pv = {
                                 ...pv,
                                 title: hitH.title || pv.title,
                                 subtitle: hitH.project + (hitH.branch ? ' · ' + hitH.branch : ''),
                                 snippet: pv.snippet || hitH.summary || '',
                                 content_lines: (pv.content_lines && pv.content_lines.length > 0) ? pv.content_lines : hLines,
+                                diff_lines: (pv.diff_lines && pv.diff_lines.length > 0) ? pv.diff_lines : hDiff,
+                                diff_stats: pv.diff_stats || `完成 ${(hitH.done || []).length} · 待办 ${(hitH.next_steps || []).length}`,
                                 target_id: hitH.id
+                            };
+                        }
+                    } else if (entry.target_type === 'server' && Array.isArray(cat.servers)) {
+                        const hitS = cat.servers.find(s => s.alias === entry.target_name || s.id === entry.target_name);
+                        if (hitS) {
+                            const sLines = [`SSH: ${hitS.ssh_user || 'root'}@${hitS.host}:${hitS.port || 22}`];
+                            if (hitS.proxy_jump) sLines.push('跳板链路: ' + hitS.proxy_jump);
+                            if (hitS.role_tags && hitS.role_tags.length) sLines.push('角色标签: ' + hitS.role_tags.join(' · '));
+                            (hitS.services || []).slice(0, 3).forEach(svc => sLines.push(`服务: ${svc.name}${svc.port ? ' (' + svc.port + ')' : ''}`));
+                            pv = {
+                                ...pv,
+                                title: hitS.name || pv.title,
+                                subtitle: hitS.alias + (hitS.region ? ' · ' + hitS.region : ''),
+                                snippet: pv.snippet || hitS.notes || '',
+                                content_lines: (pv.content_lines && pv.content_lines.length > 0) ? pv.content_lines : sLines,
+                                target_id: hitS.id
+                            };
+                        }
+                    } else if (entry.target_type === 'prompt' && Array.isArray(cat.prompts)) {
+                        const hitP = cat.prompts.find(p => p.name === entry.target_name || p.id === entry.target_name);
+                        if (hitP) {
+                            pv = {
+                                ...pv,
+                                title: hitP.title || pv.title,
+                                subtitle: hitP.name + (hitP.category ? ' · ' + hitP.category : ''),
+                                snippet: pv.snippet || hitP.description || '',
+                                content_lines: (pv.content_lines && pv.content_lines.length > 0) ? pv.content_lines : extractCleanLines(hitP.template || hitP.description || '', 6),
+                                target_id: hitP.id
                             };
                         }
                     }
@@ -890,6 +923,14 @@
                 const mode = resolveStageMode(entry);
                 const pool = mapAuditTargetPool(entry) || 'memory';
                 const uid = (entry.id || 'stage') + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+                let needsHydrate = '';
+                if (!finalPreview && entry.decision !== 'deny') {
+                    if (entry.target_type === 'memory' && entry.target_name && entry.target_name !== '*') {
+                        needsHydrate = 'memory';
+                    } else if (entry.action === 'mcp.search' && pv.hits_count !== 0 && (!pv.matches || pv.matches.length === 0) && (pv.query || entry.target_name)) {
+                        needsHydrate = 'search';
+                    }
+                }
                 return {
                     uid,
                     entry,
@@ -901,12 +942,44 @@
                     phase: 'opening',
                     isReplay: !!(opts && opts.isReplay),
                     anchor: measurePoolAnchor(pool),
-                    needsHydrate: !finalPreview && entry.decision !== 'deny' && entry.target_type === 'memory' && !!entry.target_name && entry.target_name !== '*'
+                    needsHydrate
                 };
             }, [measurePoolAnchor]);
 
             const hydrateStageMemoryIfNeeded = useCallback((item) => {
                 if (!item || !item.needsHydrate) return;
+                if (item.needsHydrate === 'search') {
+                    const q = String(item.preview.query || item.entry.target_name || '').trim();
+                    if (!q) return;
+                    const modeLabelMap = {
+                        fts_and: '精确命中',
+                        fts_or: '多词扩展',
+                        token_fallback: '同义词/拆词',
+                        semantic_rrf: '语义向量',
+                        like_fallback: '模糊兜底'
+                    };
+                    api('/api/vault/search?q=' + encodeURIComponent(q) + '&limit=3').then((list) => {
+                        if (!Array.isArray(list) || list.length === 0) return;
+                        const matches = list.slice(0, 3).map(h => ({
+                            type: h.type || 'memory',
+                            key: h.key || h.id,
+                            title: h.title || h.key,
+                            reason: modeLabelMap[h.match_mode] || ''
+                        }));
+                        setVaultStage(prev => {
+                            if (!prev || prev.uid !== item.uid) return prev;
+                            return {
+                                ...prev,
+                                needsHydrate: '',
+                                preview: {
+                                    ...prev.preview,
+                                    matches
+                                }
+                            };
+                        });
+                    }).catch(() => {});
+                    return;
+                }
                 const slugOrId = item.preview.target_id || item.entry.target_name;
                 if (!slugOrId) return;
                 api('/api/vault/memories/' + encodeURIComponent(slugOrId)).then(async (full) => {
@@ -933,7 +1006,7 @@
                         if (!prev || prev.uid !== item.uid) return prev;
                         return {
                             ...prev,
-                            needsHydrate: false,
+                            needsHydrate: '',
                             preview: {
                                 ...prev.preview,
                                 title: full.title || prev.preview.title,
@@ -2064,7 +2137,7 @@
                 triggerFlowPulse, loadSummary, loadServers, loadMemories, loadHandoffs,
                 loadPrompts, loadSecrets, loadTokensAndAudit, loadInbox, loadBackup
             };
-            liveCatalogRef.current = { memories, handoffs };
+            liveCatalogRef.current = { memories, handoffs, servers, prompts };
 
             useEffect(() => {
                 if (tab === 'tokens' && canView) loadBackup();
@@ -4809,14 +4882,16 @@
                                                                     </div>
                                                                 </div>
 
-                                                                {/* 文档元信息条 + 实时动作进度胶囊 */}
+                                                                {/* 文档元信息条 + 实时动作进度胶囊（检索模式直接复用下方搜索栏，避免关键词重复两行） */}
                                                                 <div className="vs-subbar">
-                                                                    <div className="vs-doc-meta">
-                                                                        <span className="vs-doc-title" title={pv.title || pv.query || ev.target_name}>
-                                                                            {mode === 'search' ? `检索：“${pv.query || ev.target_name || ''}”` : (pv.title || ev.target_name || '-')}
-                                                                        </span>
-                                                                        {pv.diff_stats && <span className="live-diff-stat">{pv.diff_stats}</span>}
-                                                                    </div>
+                                                                    {mode !== 'search' && (
+                                                                        <div className="vs-doc-meta">
+                                                                            <span className="vs-doc-title" title={pv.title || ev.target_name}>
+                                                                                {pv.title || ev.target_name || '-'}
+                                                                            </span>
+                                                                            {pv.diff_stats && <span className="live-diff-stat">{pv.diff_stats}</span>}
+                                                                        </div>
+                                                                    )}
                                                                     <div className="vs-status-row">
                                                                         <span className={'vs-status-pill' + (isDone ? (isDeny ? ' is-deny' : ' is-done') : '')}>
                                                                             {statusLabel}
