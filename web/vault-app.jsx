@@ -275,6 +275,18 @@
                         }
                     }
                 }, null, 2),
+                // Trae（字节 AI IDE）：走 Streamable HTTP，配置文件同样用 mcp.json 的 mcpServers 结构
+                trae: JSON.stringify({
+                    mcpServers: {
+                        'home-vault': {
+                            url: url,
+                            headers: {
+                                Authorization: 'Bearer ' + tok
+                            }
+                        }
+                    }
+                }, null, 2),
+                traePath: 'Trae CN：%APPDATA%\\Trae CN\\User\\mcp.json ｜ 国际版 Trae：%APPDATA%\\Trae\\User\\mcp.json ｜ macOS：~/Library/Application Support/Trae CN/User/mcp.json；也可在「设置 → MCP → 添加」里直接粘贴下面的 JSON。',
                 zeroPlain: `# 1. 多地址自动故障转移（逗号分隔：局域网直连 -> 公网IPv6 -> IPv4备用反代）\n#    连局域网 IP 时会自动借用同列表域名作 TLS SNI，无需跳过证书校验\nVAULT_MCP_URL="https://192.168.x.x:9000/mcp,${url},https://ipv4-fallback.example.com/mcp"\n\n# 2. 零明文进大模型：直接向子进程注入测试环境变量（且自动脱敏子进程输出）\nserver-status env-run --secrets db_dev,openai_dev -- go test ./...\n\n# 3. 安全同步 .env.local（0600 原子落盘 + .gitignore 检查，终端不打印任何明文）\nserver-status env-sync --tag my-project --env dev --out .env.local\n\n# 4. 可选：在 ~/.home-vault/cli.json 预存 urls 与 token，终端免配环境变量直接执行 env-run / env-sync`,
                 rule: AGENT_GLOBAL_RULE_TEXT
             };
@@ -1695,7 +1707,7 @@
                 const pack = [
                     '# Home-Vault 新客户端一键接入包',
                     '',
-                    '## 1. MCP 配置（mcp.json / Antigravity / Cursor / Claude Code）',
+                    '## 1. MCP 配置（mcp.json / Antigravity / Trae / Cursor / Claude Code）',
                     '```json',
                     wizardSnippets.antigravity,
                     '```',
@@ -3732,7 +3744,7 @@
                                                             type="info"
                                                             showIcon
                                                             style={{ marginBottom: 10 }}
-                                                            message="跨 Agent 无缝接力：一个 Agent 做到一半调用 save_handoff 保存当前进度后，点「接力口令」复制一句话发给另一个 Agent（Antigravity / Codex / WorkBuddy / ZCode），对方即刻接手继续干。"
+                                                            message="跨 Agent 无缝接力：一个 Agent 做到一半调用 save_handoff 保存当前进度后，点「接力口令」复制一句话发给另一个 Agent（Antigravity / Codex / WorkBuddy / ZCode / Trae），对方即刻接手继续干。"
                                                         />
                                                         {agentActivityBar.length > 0 && (
                                                             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 12, padding: '8px 10px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
@@ -5975,6 +5987,17 @@
                                             )
                                         },
                                         {
+                                            key: 'trae',
+                                            label: 'Trae (mcp.json)',
+                                            children: (
+                                                <div>
+                                                    <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(wizardSnippets.trae, 'Trae 配置')}>复制配置</Button>
+                                                    <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', margin: '6px 0 0' }}>{wizardSnippets.traePath}</div>
+                                                    <pre className="snippet-pre">{wizardSnippets.trae}</pre>
+                                                </div>
+                                            )
+                                        },
+                                        {
                                             key: 'http',
                                             label: 'Streamable HTTP',
                                             children: (
@@ -6044,6 +6067,17 @@
                                         <div>
                                             <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(guideSnippets.codex, 'Codex 模板')}>复制模板</Button>
                                             <pre className="snippet-pre">{guideSnippets.codex}</pre>
+                                        </div>
+                                    )
+                                },
+                                {
+                                    key: 'trae',
+                                    label: 'Trae (mcp.json)',
+                                    children: (
+                                        <div>
+                                            <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(guideSnippets.trae, 'Trae 模板')}>复制模板</Button>
+                                            <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', margin: '6px 0 0' }}>{guideSnippets.traePath}</div>
+                                            <pre className="snippet-pre">{guideSnippets.trae}</pre>
                                         </div>
                                     )
                                 },

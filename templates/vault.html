@@ -1496,6 +1496,17 @@ const buildClientSnippets = (mcpUrl, plainToken) => {
         }
       }
     }, null, 2),
+    trae: JSON.stringify({
+      mcpServers: {
+        'home-vault': {
+          url: url,
+          headers: {
+            Authorization: 'Bearer ' + tok
+          }
+        }
+      }
+    }, null, 2),
+    traePath: 'Trae CN：%APPDATA%\\Trae CN\\User\\mcp.json ｜ 国际版 Trae：%APPDATA%\\Trae\\User\\mcp.json ｜ macOS：~/Library/Application Support/Trae CN/User/mcp.json；也可在「设置 → MCP → 添加」里直接粘贴下面的 JSON。',
     zeroPlain: `# 1. 多地址自动故障转移（逗号分隔：局域网直连 -> 公网IPv6 -> IPv4备用反代）\n#    连局域网 IP 时会自动借用同列表域名作 TLS SNI，无需跳过证书校验\nVAULT_MCP_URL="https://192.168.x.x:9000/mcp,${url},https://ipv4-fallback.example.com/mcp"\n\n# 2. 零明文进大模型：直接向子进程注入测试环境变量（且自动脱敏子进程输出）\nserver-status env-run --secrets db_dev,openai_dev -- go test ./...\n\n# 3. 安全同步 .env.local（0600 原子落盘 + .gitignore 检查，终端不打印任何明文）\nserver-status env-sync --tag my-project --env dev --out .env.local\n\n# 4. 可选：在 ~/.home-vault/cli.json 预存 urls 与 token，终端免配环境变量直接执行 env-run / env-sync`,
     rule: AGENT_GLOBAL_RULE_TEXT
   };
@@ -3155,7 +3166,7 @@ function App() {
       const d = await api('/api/vault/rules-bundle');
       if (d && d.markdown) rulesMd = d.markdown;
     } catch (e) {}
-    const pack = ['# Home-Vault 新客户端一键接入包', '', '## 1. MCP 配置（mcp.json / Antigravity / Cursor / Claude Code）', '```json', wizardSnippets.antigravity, '```', '', '## 2. 跨 Agent 口语协作规则（贴入 CLAUDE.md / AGENTS.md / 全局规则）', rulesMd].join('\n');
+    const pack = ['# Home-Vault 新客户端一键接入包', '', '## 1. MCP 配置（mcp.json / Antigravity / Trae / Cursor / Claude Code）', '```json', wizardSnippets.antigravity, '```', '', '## 2. 跨 Agent 口语协作规则（贴入 CLAUDE.md / AGENTS.md / 全局规则）', rulesMd].join('\n');
     copyText(pack, '新客户端一键接入包（配置+口语规则）');
   };
   useEffect(() => {
@@ -5908,7 +5919,7 @@ function App() {
         style: {
           marginBottom: 10
         },
-        message: "\u8DE8 Agent \u65E0\u7F1D\u63A5\u529B\uFF1A\u4E00\u4E2A Agent \u505A\u5230\u4E00\u534A\u8C03\u7528 save_handoff \u4FDD\u5B58\u5F53\u524D\u8FDB\u5EA6\u540E\uFF0C\u70B9\u300C\u63A5\u529B\u53E3\u4EE4\u300D\u590D\u5236\u4E00\u53E5\u8BDD\u53D1\u7ED9\u53E6\u4E00\u4E2A Agent\uFF08Antigravity / Codex / WorkBuddy / ZCode\uFF09\uFF0C\u5BF9\u65B9\u5373\u523B\u63A5\u624B\u7EE7\u7EED\u5E72\u3002"
+        message: "\u8DE8 Agent \u65E0\u7F1D\u63A5\u529B\uFF1A\u4E00\u4E2A Agent \u505A\u5230\u4E00\u534A\u8C03\u7528 save_handoff \u4FDD\u5B58\u5F53\u524D\u8FDB\u5EA6\u540E\uFF0C\u70B9\u300C\u63A5\u529B\u53E3\u4EE4\u300D\u590D\u5236\u4E00\u53E5\u8BDD\u53D1\u7ED9\u53E6\u4E00\u4E2A Agent\uFF08Antigravity / Codex / WorkBuddy / ZCode / Trae\uFF09\uFF0C\u5BF9\u65B9\u5373\u523B\u63A5\u624B\u7EE7\u7EED\u5E72\u3002"
       }), agentActivityBar.length > 0 && React.createElement("div", {
         style: {
           display: 'flex',
@@ -9660,6 +9671,24 @@ function App() {
         className: "snippet-pre"
       }, wizardSnippets.codex))
     }, {
+      key: 'trae',
+      label: 'Trae (mcp.json)',
+      children: React.createElement("div", null, React.createElement(Button, {
+        size: "small",
+        icon: React.createElement(UIIcon, {
+          name: "CopyOutlined"
+        }),
+        onClick: () => copyText(wizardSnippets.trae, 'Trae 配置')
+      }, "\u590D\u5236\u914D\u7F6E"), React.createElement("div", {
+        style: {
+          fontSize: 12,
+          color: 'var(--color-text-tertiary)',
+          margin: '6px 0 0'
+        }
+      }, wizardSnippets.traePath), React.createElement("pre", {
+        className: "snippet-pre"
+      }, wizardSnippets.trae))
+    }, {
       key: 'http',
       label: 'Streamable HTTP',
       children: React.createElement("div", null, React.createElement(Button, {
@@ -9745,6 +9774,24 @@ function App() {
       }, "\u590D\u5236\u6A21\u677F"), React.createElement("pre", {
         className: "snippet-pre"
       }, guideSnippets.codex))
+    }, {
+      key: 'trae',
+      label: 'Trae (mcp.json)',
+      children: React.createElement("div", null, React.createElement(Button, {
+        size: "small",
+        icon: React.createElement(UIIcon, {
+          name: "CopyOutlined"
+        }),
+        onClick: () => copyText(guideSnippets.trae, 'Trae 模板')
+      }, "\u590D\u5236\u6A21\u677F"), React.createElement("div", {
+        style: {
+          fontSize: 12,
+          color: 'var(--color-text-tertiary)',
+          margin: '6px 0 0'
+        }
+      }, guideSnippets.traePath), React.createElement("pre", {
+        className: "snippet-pre"
+      }, guideSnippets.trae))
     }, {
       key: 'http',
       label: 'Cursor / Claude Code (HTTP)',
