@@ -273,6 +273,70 @@
             return { preview: p, tone, icon, ttlMs };
         };
 
+        const STAGE_POOL_NAMES = {
+            memory: '共享记忆库',
+            handoff: '任务接力棒',
+            secret: '加密密钥库',
+            asset_prompt: '服务器资产 & Prompt',
+            ops_backup: '日报 · 体检 · 加密备份'
+        };
+
+        const extractCleanLines = (text, maxLines) => {
+            if (!text) return [];
+            const raw = String(text).replace(/\r\n/g, '\n').split('\n');
+            const out = [];
+            for (let i = 0; i < raw.length; i++) {
+                const t = raw[i].trim();
+                if (!t || t === '---' || t.startsWith('```')) continue;
+                out.push(t.length > 88 ? t.slice(0, 88) + '…' : t);
+                if (out.length >= (maxLines || 7)) break;
+            }
+            return out;
+        };
+
+        const computeQuickLineDiff = (oldText, newText, maxLines) => {
+            const limit = maxLines || 6;
+            const split = (s) => String(s || '').replace(/\r\n/g, '\n').split('\n').map(x => x.trim()).filter(Boolean);
+            const a = split(oldText);
+            const b = split(newText);
+            const bCounts = {};
+            b.forEach(l => { bCounts[l] = (bCounts[l] || 0) + 1; });
+            const aCounts = {};
+            a.forEach(l => { aCounts[l] = (aCounts[l] || 0) + 1; });
+            const removed = [];
+            const remB = { ...bCounts };
+            a.forEach(l => {
+                if (remB[l] > 0) remB[l]--;
+                else removed.push(l);
+            });
+            const added = [];
+            const remA = { ...aCounts };
+            b.forEach(l => {
+                if (remA[l] > 0) remA[l]--;
+                else added.push(l);
+            });
+            const maxDel = Math.min(removed.length, Math.max(1, Math.floor(limit / 2)));
+            const maxAdd = Math.min(added.length, limit - maxDel);
+            const lines = [];
+            for (let i = 0; i < maxDel; i++) lines.push({ op: '-', text: removed[i].slice(0, 88) });
+            for (let i = 0; i < maxAdd; i++) lines.push({ op: '+', text: added[i].slice(0, 88) });
+            let stats = '';
+            if (added.length > 0 && removed.length > 0) stats = `+${added.length} 行 / -${removed.length} 行`;
+            else if (added.length > 0) stats = `新增 +${added.length} 行`;
+            else if (removed.length > 0) stats = `删减 -${removed.length} 行`;
+            return { lines, stats };
+        };
+
+        const resolveStageMode = (entry) => {
+            const act = (entry && entry.action) || '';
+            if (entry && entry.decision === 'deny') return 'gate';
+            if (act === 'mcp.get_secret') return 'gate';
+            if (act === 'mcp.upsert_memory' || act === 'mcp.save_handoff' || act === 'mcp.resolve_inbox') return 'edit';
+            if (act === 'mcp.search' || act === 'mcp.session_bootstrap') return 'search';
+            if (act === 'mcp.flag_memory') return 'flag';
+            return 'read';
+        };
+
         const VALID_TABS = ['servers', 'memories', 'inbox', 'handoffs', 'prompts', 'secrets', 'tokens'];
         const readTabFromHash = () => {
             const h = (window.location.hash || '').replace(/^#/, '').trim();
@@ -749,6 +813,263 @@
             const livePreviewCacheRef = useRef({});
             const liveCatalogRef = useRef({ memories: [], handoffs: [] });
 
+            // 主驾驶舱：从右侧「03 · 存储池与出口」对应卡片原地弹出、分场景演出（逐行阅读 / Diff 删改打字 / 检索扫描 / 闸门校验）、完成后缩回存储池
+            const topologyRef = useRef(null);
+            const poolNodeRefs = useRef({});
+            const stageQueueRef = useRef([]);
+            const stageReplayIdxRef = useRef(0);
+            const stageAbsorbTimerRef = useRef(null);
+            const [vaultStage, setVaultStage] = useState(null);
+            const [stageStep, setStageStep] = useState(0);
+            const [stageHovered, setStageHovered] = useState(false);
+            const [stagePinned, setStagePinned] = useState(false);
+            const [absorbedPool, setAbsorbedPool] = useState('');
+
+            const measurePoolAnchor = useCallback((poolKey) => {
+                const topo = topologyRef.current;
+                const node = poolNodeRefs.current && poolNodeRefs.current[poolKey];
+                if (!topo || !node) {
+                    return { top: 24, rightOffset: 240, arrowTop: 56, width: 440, compact: true };
+                }
+                const topoRect = topo.getBoundingClientRect();
+                const nodeRect = node.getBoundingClientRect();
+                const compact = topoRect.width < 760;
+                if (compact) {
+                    return { top: 8, rightOffset: 0, arrowTop: 40, width: topoRect.width, compact: true };
+                }
+                const relCenterY = (nodeRect.top - topoRect.top) + nodeRect.height / 2;
+                const estHeight = 296;
+                const maxTop = Math.max(8, topoRect.height - estHeight - 8);
+                const top = Math.max(8, Math.min(maxTop, Math.round(relCenterY - estHeight * 0.42)));
+                const arrowTop = Math.max(28, Math.min(estHeight - 36, Math.round(relCenterY - top)));
+                const rightOffset = Math.round(nodeRect.width + 18);
+                const maxAvailW = Math.max(300, Math.round(topoRect.width - nodeRect.width - 34));
+                const width = Math.min(470, maxAvailW);
+                return { top, rightOffset, arrowTop, width, compact: false };
+            }, []);
+
+            const buildStagePayload = useCallback((entry, preview, opts) => {
+                const cached = (entry.id && livePreviewCacheRef.current[entry.id]) || null;
+                const finalPreview = preview || cached || null;
+                if (entry.id && preview) {
+                    livePreviewCacheRef.current[entry.id] = preview;
+                }
+                const meta = resolveLiveCardMeta(entry, finalPreview);
+                let pv = { ...(meta.preview || {}) };
+                if (!finalPreview && entry.decision !== 'deny') {
+                    const cat = liveCatalogRef.current || {};
+                    if (entry.target_type === 'memory' && Array.isArray(cat.memories)) {
+                        const hitMem = cat.memories.find(m => m.slug === entry.target_name || m.id === entry.target_name);
+                        if (hitMem) {
+                            pv = {
+                                ...pv,
+                                title: hitMem.title || pv.title,
+                                subtitle: hitMem.slug + (hitMem.category ? ' · ' + hitMem.category : ''),
+                                snippet: pv.snippet || hitMem.summary || '',
+                                target_id: hitMem.id
+                            };
+                        }
+                    } else if (entry.target_type === 'handoff' && Array.isArray(cat.handoffs)) {
+                        const hitH = cat.handoffs.find(h => h.project === entry.target_name || h.id === entry.target_name);
+                        if (hitH) {
+                            const hLines = [];
+                            if (hitH.summary) hLines.push('摘要: ' + hitH.summary.slice(0, 84));
+                            (hitH.done || []).slice(0, 3).forEach(x => hLines.push('✓ ' + String(x).slice(0, 84)));
+                            (hitH.next_steps || []).slice(0, 2).forEach(x => hLines.push('→ ' + String(x).slice(0, 84)));
+                            pv = {
+                                ...pv,
+                                title: hitH.title || pv.title,
+                                subtitle: hitH.project + (hitH.branch ? ' · ' + hitH.branch : ''),
+                                snippet: pv.snippet || hitH.summary || '',
+                                content_lines: (pv.content_lines && pv.content_lines.length > 0) ? pv.content_lines : hLines,
+                                target_id: hitH.id
+                            };
+                        }
+                    }
+                }
+                const mode = resolveStageMode(entry);
+                const pool = mapAuditTargetPool(entry) || 'memory';
+                const uid = (entry.id || 'stage') + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+                return {
+                    uid,
+                    entry,
+                    preview: pv,
+                    tone: meta.tone,
+                    icon: meta.icon,
+                    mode,
+                    pool,
+                    phase: 'opening',
+                    isReplay: !!(opts && opts.isReplay),
+                    anchor: measurePoolAnchor(pool),
+                    needsHydrate: !finalPreview && entry.decision !== 'deny' && entry.target_type === 'memory' && !!entry.target_name && entry.target_name !== '*'
+                };
+            }, [measurePoolAnchor]);
+
+            const hydrateStageMemoryIfNeeded = useCallback((item) => {
+                if (!item || !item.needsHydrate) return;
+                const slugOrId = item.preview.target_id || item.entry.target_name;
+                if (!slugOrId) return;
+                api('/api/vault/memories/' + encodeURIComponent(slugOrId)).then(async (full) => {
+                    if (!full || !full.id) return;
+                    const lines = extractCleanLines(full.content || full.summary || '', 7);
+                    let diffLines = item.preview.diff_lines;
+                    let diffStats = item.preview.diff_stats;
+                    if (item.mode === 'edit' && (!diffLines || diffLines.length === 0)) {
+                        try {
+                            const revs = await api('/api/vault/memories/' + encodeURIComponent(full.id) + '/revisions?limit=2');
+                            if (Array.isArray(revs) && revs.length > 0 && revs[0].content) {
+                                const d = computeQuickLineDiff(revs[0].content, full.content || '', 6);
+                                if (d.lines.length > 0) {
+                                    diffLines = d.lines;
+                                    diffStats = d.stats || diffStats;
+                                }
+                            }
+                        } catch (e) {}
+                        if (!diffLines || diffLines.length === 0) {
+                            diffLines = lines.slice(0, 5).map(t => ({ op: '+', text: t }));
+                        }
+                    }
+                    setVaultStage(prev => {
+                        if (!prev || prev.uid !== item.uid) return prev;
+                        return {
+                            ...prev,
+                            needsHydrate: false,
+                            preview: {
+                                ...prev.preview,
+                                title: full.title || prev.preview.title,
+                                subtitle: full.slug + (full.category ? ' · ' + full.category : ''),
+                                snippet: prev.preview.snippet || full.summary || '',
+                                content_lines: (prev.preview.content_lines && prev.preview.content_lines.length > 0) ? prev.preview.content_lines : lines,
+                                diff_lines: (prev.preview.diff_lines && prev.preview.diff_lines.length > 0) ? prev.preview.diff_lines : diffLines,
+                                diff_stats: diffStats || prev.preview.diff_stats,
+                                target_id: full.id
+                            }
+                        };
+                    });
+                }).catch(() => {});
+            }, []);
+
+            const startStageItem = useCallback((item) => {
+                if (!item) return;
+                const freshAnchor = measurePoolAnchor(item.pool);
+                const next = { ...item, anchor: freshAnchor, phase: 'opening' };
+                setStageStep(0);
+                setStagePinned(false);
+                setVaultStage(next);
+                triggerFlowPulse(item.entry, 12000);
+                hydrateStageMemoryIfNeeded(next);
+            }, [measurePoolAnchor, hydrateStageMemoryIfNeeded]);
+
+            const enqueueVaultStage = useCallback((entry, preview, opts) => {
+                if (!entry) return;
+                const force = !!(opts && opts.force);
+                const immediate = !!(opts && opts.immediate);
+                if (!force && !shouldAutoPopLiveEvent(entry)) return;
+                const item = buildStagePayload(entry, preview, opts);
+                if (immediate) {
+                    stageQueueRef.current = [];
+                    startStageItem(item);
+                    return;
+                }
+                setVaultStage(cur => {
+                    if (!cur) {
+                        // 当前空闲：直接从对应存储池弹出
+                        setTimeout(() => startStageItem(item), 0);
+                        return null;
+                    }
+                    // 正在演出：按顺序排队（最多保留 5 条，避免突发调用积压过长）
+                    stageQueueRef.current = [...stageQueueRef.current.slice(-4), item];
+                    return cur;
+                });
+            }, [buildStagePayload, startStageItem]);
+
+            const closeVaultStage = useCallback(() => {
+                setStagePinned(false);
+                setVaultStage(prev => (prev && prev.phase !== 'closing' ? { ...prev, phase: 'closing' } : prev));
+            }, []);
+
+            // 舞台生命周期与逐行阅读 / Diff 删改打字 / 检索扫描 / 闸门校验步进引擎
+            useEffect(() => {
+                if (!vaultStage) return;
+
+                if (vaultStage.phase === 'opening') {
+                    const t = setTimeout(() => {
+                        setVaultStage(prev => (prev && prev.uid === vaultStage.uid && prev.phase === 'opening' ? { ...prev, phase: 'active' } : prev));
+                    }, 360);
+                    return () => clearTimeout(t);
+                }
+
+                if (vaultStage.phase === 'closing') {
+                    const closedPool = vaultStage.pool;
+                    const t = setTimeout(() => {
+                        setVaultStage(null);
+                        setStageStep(0);
+                        setStageHovered(false);
+                        setStagePinned(false);
+                        setAbsorbedPool(closedPool);
+                        if (stageAbsorbTimerRef.current) clearTimeout(stageAbsorbTimerRef.current);
+                        stageAbsorbTimerRef.current = setTimeout(() => setAbsorbedPool(''), 560);
+                        if (stageQueueRef.current.length > 0) {
+                            const nextItem = stageQueueRef.current.shift();
+                            setTimeout(() => startStageItem(nextItem), 180);
+                        } else {
+                            setLiveFlowPulse(null);
+                        }
+                    }, 350);
+                    return () => clearTimeout(t);
+                }
+
+                if (stageHovered || stagePinned) return;
+
+                if (vaultStage.phase === 'done') {
+                    const holdMs = stageQueueRef.current.length > 0 ? 520 : 1050;
+                    const t = setTimeout(() => {
+                        setVaultStage(prev => (prev && prev.uid === vaultStage.uid && prev.phase === 'done' ? { ...prev, phase: 'closing' } : prev));
+                    }, holdMs);
+                    return () => clearTimeout(t);
+                }
+
+                // phase === 'active'
+                const pv = vaultStage.preview || {};
+                const mode = vaultStage.mode;
+                const fast = stageQueueRef.current.length > 0;
+                let totalSteps = 4;
+                let stepMs = fast ? 360 : 540;
+                if (mode === 'read') {
+                    const cnt = (pv.content_lines && pv.content_lines.length) || 4;
+                    totalSteps = Math.max(3, Math.min(7, cnt));
+                    stepMs = fast ? 360 : 560;
+                } else if (mode === 'edit') {
+                    const cnt = (pv.diff_lines && pv.diff_lines.length) || 3;
+                    totalSteps = Math.max(3, Math.min(6, cnt));
+                    stepMs = fast ? 380 : 560;
+                } else if (mode === 'search') {
+                    const cnt = (pv.matches && pv.matches.length) || 1;
+                    totalSteps = 1 + Math.min(3, cnt);
+                    stepMs = stageStep === 0 ? (fast ? 520 : 760) : (fast ? 320 : 440);
+                } else if (mode === 'gate') {
+                    totalSteps = 4;
+                    stepMs = fast ? 260 : 340;
+                } else if (mode === 'flag') {
+                    totalSteps = 3;
+                    stepMs = fast ? 380 : 520;
+                }
+
+                const t = setTimeout(() => {
+                    if (stageStep + 1 >= totalSteps) {
+                        setStageStep(totalSteps);
+                        setVaultStage(prev => (prev && prev.uid === vaultStage.uid && prev.phase === 'active' ? { ...prev, phase: 'done' } : prev));
+                    } else {
+                        setStageStep(s => s + 1);
+                    }
+                }, stepMs);
+                return () => clearTimeout(t);
+            }, [vaultStage, stageStep, stageHovered, stagePinned, startStageItem]);
+
+            useEffect(() => () => {
+                if (stageAbsorbTimerRef.current) clearTimeout(stageAbsorbTimerRef.current);
+            }, []);
+
             const toggleLiveToasts = useCallback(() => {
                 setLiveToastsEnabled(prev => {
                     const next = !prev;
@@ -756,8 +1077,10 @@
                     if (!next) {
                         setLiveToasts([]);
                         setLiveOverflowCount(0);
+                        stageQueueRef.current = [];
+                        setVaultStage(null);
                     }
-                    message.info(next ? '已开启实时 Agent 操作浮窗' : '已静音实时操作浮窗（仍可在列表点击回放）');
+                    message.info(next ? '已开启实时存储池弹出动画' : '已静音实时弹出动画（仍可点击列表行或回放查看）');
                     return next;
                 });
             }, []);
@@ -915,7 +1238,7 @@
                 return 'memory';
             };
 
-            const triggerFlowPulse = useCallback((entry) => {
+            const triggerFlowPulse = useCallback((entry, durationMs) => {
                 if (!entry) return;
                 setLiveFlowPulse({
                     id: entry.id || String(Date.now()),
@@ -930,7 +1253,7 @@
                     at: entry.created_at || ''
                 });
                 if (pulseClearTimerRef.current) clearTimeout(pulseClearTimerRef.current);
-                pulseClearTimerRef.current = setTimeout(() => setLiveFlowPulse(null), 4000);
+                pulseClearTimerRef.current = setTimeout(() => setLiveFlowPulse(null), durationMs || 4000);
             }, []);
             const isMobile = useIsMobile();
 
@@ -1524,11 +1847,12 @@
                         if (ev.preview && entry.id) {
                             livePreviewCacheRef.current[entry.id] = ev.preview;
                         }
-                        if (st.liveToastsEnabled) {
-                            st.pushLiveToast(entry, ev.preview || null);
-                        }
                         if (st.viewMode === 'cockpit') {
-                            st.triggerFlowPulse(entry);
+                            if (st.liveToastsEnabled && shouldAutoPopLiveEvent(entry)) {
+                                st.enqueueVaultStage(entry, ev.preview || null);
+                            } else {
+                                st.triggerFlowPulse(entry);
+                            }
                             if (!cockpitRefreshTimerRef.current) {
                                 cockpitRefreshTimerRef.current = setTimeout(() => {
                                     cockpitRefreshTimerRef.current = null;
@@ -1541,6 +1865,8 @@
                                     }).catch(() => {});
                                 }, 4000);
                             }
+                        } else if (st.liveToastsEnabled) {
+                            st.pushLiveToast(entry, ev.preview || null);
                         }
                         if (!matchAuditFilter(entry) && st.viewMode !== 'cockpit') return;
                         setAuditLogs(prev => {
@@ -1734,7 +2060,7 @@
             // 否则渲染期解构会命中 const 的暂时性死区（TDZ），导致整页白屏。
             rtStateRef.current = {
                 viewMode, tab, memoryDetail, handoffDetail, inboxDetail, revDrawer, insightsDrawer,
-                liveToastsEnabled, pushLiveToast,
+                liveToastsEnabled, pushLiveToast, enqueueVaultStage,
                 triggerFlowPulse, loadSummary, loadServers, loadMemories, loadHandoffs,
                 loadPrompts, loadSecrets, loadTokensAndAudit, loadInbox, loadBackup
             };
@@ -1979,40 +2305,84 @@
             };
 
             const replayLatestAgentEvent = () => {
-                const candidate = auditLogs.find(e => shouldAutoPopLiveEvent(e)) || auditLogs[0];
-                if (!candidate) {
-                    // 无历史流水时展示一次轻量演示，便于立即体验浮窗动效
-                    const demoEntry = {
-                        id: 'demo-' + Date.now(),
-                        actor_type: 'agent_token',
-                        actor_name: 'antigravity-win',
-                        action: 'mcp.upsert_memory',
-                        target_type: 'memory',
-                        target_name: 'dev-standard-index',
-                        decision: 'allow',
-                        reason: 'op=update bytes=2480 purpose=同步演示实时 Diff 动画效果',
-                        created_at: new Date().toISOString()
-                    };
-                    const demoPreview = {
-                        verb: '修改共享记忆',
-                        title: '全局开发规范与跨 Agent 协作总纲',
-                        subtitle: 'dev-standard-index · standard',
-                        snippet: '实时操作预览演示：真实 Agent 调用将展示实际检索词、Top 命中与行级 Diff',
-                        diff_stats: '+2 行 / -1 行',
-                        diff_lines: [
-                            { op: '-', text: '- 检索词拆分仅支持单语精确匹配' },
-                            { op: '+', text: '+ 已升级混合中英文分词、同义词扩展与 SQLite 向量 RRF' },
-                            { op: '+', text: '+ 每次 Agent 检索/修改实时推送动画预览浮窗' }
-                        ],
-                        badges: ['演示回放', '已留快照'],
-                        duration_ms: 14
-                    };
-                    triggerFlowPulse(demoEntry);
-                    pushLiveToast(demoEntry, demoPreview, { force: true, isReplay: true });
-                    return;
+                // 连续点击「回放动效」时按 逐行阅读 → Diff修改 → 检索扫描 → 安全闸门 轮播，优先取真实历史流水
+                const slots = [
+                    {
+                        mode: 'read',
+                        match: e => e.action === 'mcp.get_memory' && e.decision !== 'deny',
+                        demo: {
+                            entry: { id: 'demo-read-' + Date.now(), actor_type: 'agent_token', actor_name: 'antigravity-win', action: 'mcp.get_memory', target_type: 'memory', target_name: 'dev-standard-index', decision: 'allow', reason: '', created_at: new Date().toISOString() },
+                            preview: {
+                                verb: '读取共享记忆', title: '全局开发规范与跨 Agent 协作总纲', subtitle: 'dev-standard-index · standard',
+                                content_lines: [
+                                    '# 全局开发规范与跨 Agent 协作总纲',
+                                    '1. 新会话开工先调 session_bootstrap 拉取接力棒与规范',
+                                    '2. 源码与实机事实永远高于记忆，发现冲突立即 flag_memory',
+                                    '3. 严禁把明文密码、Token、私钥写入共享记忆或代码仓库',
+                                    '4. 阶段完成收尾前调用 save_handoff 保留最近 5 次时间线',
+                                    '5. 长记忆先读大纲 outline_only 再按小节 section 精准拉取'
+                                ],
+                                badges: ['全文读取'], duration_ms: 9
+                            }
+                        }
+                    },
+                    {
+                        mode: 'edit',
+                        match: e => (e.action === 'mcp.upsert_memory' || e.action === 'mcp.save_handoff') && e.decision !== 'deny',
+                        demo: {
+                            entry: { id: 'demo-edit-' + Date.now(), actor_type: 'agent_token', actor_name: 'workbuddy-win', action: 'mcp.upsert_memory', target_type: 'memory', target_name: 'dev-standard-index', decision: 'allow', reason: 'op=update bytes=2480 purpose=更新部署与实时检索约定', created_at: new Date().toISOString() },
+                            preview: {
+                                verb: '修改共享记忆', title: '全局开发规范与跨 Agent 协作总纲', subtitle: 'dev-standard-index · standard',
+                                snippet: '更新部署与实时检索约定',
+                                diff_stats: '+3 行 / -2 行',
+                                diff_lines: [
+                                    { op: '-', text: '旧配置：检索仅依赖单语 FTS5 精确命中' },
+                                    { op: '-', text: '旧流程：变更后需手动刷新页面查看结果' },
+                                    { op: '+', text: '新配置：混合中英文分词 + 同义词扩展 + SQLite 向量 RRF' },
+                                    { op: '+', text: '新流程：/ws/vault-events 实时推送行级 Diff 与正文切片' },
+                                    { op: '+', text: '视觉：从对应存储池原地弹出动画窗口，完成后自动缩回' }
+                                ],
+                                badges: ['覆写更新', '已留快照'], duration_ms: 16
+                            }
+                        }
+                    },
+                    {
+                        mode: 'search',
+                        match: e => e.action === 'mcp.search' && e.decision !== 'deny',
+                        demo: {
+                            entry: { id: 'demo-search-' + Date.now(), actor_type: 'agent_token', actor_name: 'trae-cn-win', action: 'mcp.search', target_type: 'vault', target_name: '代理链路 部署规范', decision: 'allow', reason: 'type=all hits=3', created_at: new Date().toISOString() },
+                            preview: {
+                                verb: '检索知识库', query: '代理链路 部署规范', hits_count: 3,
+                                matches: [
+                                    { type: 'memory', key: 'dev-standard-index', title: '全局开发规范与跨 Agent 协作总纲', reason: '精确命中' },
+                                    { type: 'memory', key: 'proxy-chain-topology', title: '多跳代理链路与节点拓扑说明', reason: '同义词/拆词' },
+                                    { type: 'handoff', key: 'server-status', title: 'server-status 阶段交接接力棒', reason: '语义向量' }
+                                ],
+                                badges: ['精确命中'], duration_ms: 11
+                            }
+                        }
+                    },
+                    {
+                        mode: 'gate',
+                        match: e => e.action === 'mcp.get_secret' || e.decision === 'deny',
+                        demo: {
+                            entry: { id: 'demo-gate-' + Date.now(), actor_type: 'agent_token', actor_name: 'antigravity-win', action: 'mcp.get_secret', target_type: 'secret', target_name: 'dev_api_token', decision: 'allow', reason: 'env=dev purpose=本地联调测试', created_at: new Date().toISOString() },
+                            preview: {
+                                verb: '读取加密密钥', title: '开发环境联调令牌', subtitle: 'dev_api_token · api_key',
+                                snippet: '本地联调测试（仅演示安全闸门，全程零明文）',
+                                badges: ['dev', '零明文脱敏'], duration_ms: 7
+                            }
+                        }
+                    }
+                ];
+                const slot = slots[stageReplayIdxRef.current % slots.length];
+                stageReplayIdxRef.current = (stageReplayIdxRef.current + 1) % slots.length;
+                const realHit = auditLogs.find(slot.match);
+                if (realHit) {
+                    enqueueVaultStage(realHit, null, { force: true, isReplay: true, immediate: true });
+                } else {
+                    enqueueVaultStage(slot.demo.entry, slot.demo.preview, { force: true, isReplay: true, immediate: true });
                 }
-                triggerFlowPulse(candidate);
-                pushLiveToast(candidate, null, { force: true, isReplay: true });
             };
 
             // ==================== CRUD 操作 ====================
@@ -4144,17 +4514,17 @@
                                                         </span>
                                                     </div>
                                                     <Space size={6} wrap>
-                                                        <Tooltip title={liveToastsEnabled ? 'Agent 操作共享记忆库时自动弹出右下角实时动画浮窗（点击静音）' : '实时操作动画浮窗已静音（点击重新开启）'}>
+                                                        <Tooltip title={liveToastsEnabled ? 'Agent 操作时从对应存储池弹出动画窗口（点击静音）' : '实时弹出动画已静音（点击重新开启）'}>
                                                             <Button
                                                                 size="small"
                                                                 className={'live-toggle-btn' + (liveToastsEnabled ? ' is-on' : '')}
                                                                 onClick={toggleLiveToasts}
                                                             >
                                                                 <span className={'live-toggle-dot' + (liveToastsEnabled ? ' is-on' : '')} />
-                                                                <span>{liveToastsEnabled ? '实时浮窗' : '浮窗静音'}</span>
+                                                                <span>{liveToastsEnabled ? '实况动效' : '动效静音'}</span>
                                                             </Button>
                                                         </Tooltip>
-                                                        <Tooltip title="立即回放最近一次 Agent 操作动画浮窗">
+                                                        <Tooltip title="连续点击轮播演示：逐行阅读 → Diff 修改 → 检索扫描 → 安全闸门">
                                                             <Button size="small" icon={<UIIcon name="ThunderboltOutlined" />} onClick={replayLatestAgentEvent}>
                                                                 回放动效
                                                             </Button>
@@ -4165,7 +4535,7 @@
                                                     </Space>
                                                 </div>
 
-                                                <div className="ck-topology">
+                                                <div className="ck-topology" ref={topologyRef}>
                                                     {/* 左栏：接入端节点 */}
                                                     <div className="ck-col-stack">
                                                         <div className="ck-col-tag">
@@ -4281,22 +4651,367 @@
                                                             <span>03 · 存储池与出口</span>
                                                             <span>点击直达</span>
                                                         </div>
-                                                        {pools.map(pool => (
-                                                            <div
-                                                                key={pool.key}
-                                                                className={'ck-node' + (pulse && pulse.pool === pool.key ? ' ' + pulseStateCls : '')}
-                                                                onClick={pool.onClick}
-                                                            >
-                                                                <div className="ck-node-head">
-                                                                    <span><UIIcon name={pool.icon} style={{ marginRight: 6, color: 'var(--color-text-secondary)' }} />{pool.name}</span>
-                                                                    <span className="ck-num-pill">{pool.metric}</span>
+                                                        {pools.map(pool => {
+                                                            const isStageSource = !!(vaultStage && vaultStage.pool === pool.key && vaultStage.phase !== 'closing');
+                                                            const isAbsorbed = absorbedPool === pool.key;
+                                                            return (
+                                                                <div
+                                                                    key={pool.key}
+                                                                    ref={el => { poolNodeRefs.current[pool.key] = el; }}
+                                                                    className={
+                                                                        'ck-node' +
+                                                                        (pulse && pulse.pool === pool.key ? ' ' + pulseStateCls : '') +
+                                                                        (isStageSource ? ' is-stage-open' : '') +
+                                                                        (isAbsorbed ? ' is-absorbed' : '')
+                                                                    }
+                                                                    onClick={pool.onClick}
+                                                                >
+                                                                    <div className="ck-node-head">
+                                                                        <span><UIIcon name={pool.icon} style={{ marginRight: 6, color: 'var(--color-text-secondary)' }} />{pool.name}</span>
+                                                                        <span className="ck-num-pill">{isStageSource ? '展开中' : pool.metric}</span>
+                                                                    </div>
+                                                                    <div className="ck-node-meta">
+                                                                        <span>{pool.sub}</span>
+                                                                    </div>
                                                                 </div>
-                                                                <div className="ck-node-meta">
-                                                                    <span>{pool.sub}</span>
+                                                            );
+                                                        })}
+                                                    </div>
+
+                                                    {/* 从对应存储池原地弹出、分场景演出、完成后缩回的实时舞台窗口 */}
+                                                    {vaultStage && (() => {
+                                                        const stg = vaultStage;
+                                                        const ev = stg.entry || {};
+                                                        const pv = stg.preview || {};
+                                                        const anc = stg.anchor || { top: 24, rightOffset: 240, arrowTop: 56, width: 440, compact: false };
+                                                        const act = ev.action || '';
+                                                        const isDeny = ev.decision === 'deny';
+                                                        const mode = stg.mode;
+                                                        const isDone = stg.phase === 'done' || stg.phase === 'closing';
+                                                        const targetRef = pv.target_id || ev.target_name;
+                                                        const isMemoryOp = act === 'mcp.get_memory' || act === 'mcp.upsert_memory' || act === 'mcp.flag_memory';
+                                                        const isHandoffOp = act === 'mcp.save_handoff' || act === 'mcp.get_handoff';
+                                                        const isServerOp = act === 'mcp.get_server';
+                                                        const isPromptOp = act === 'mcp.prompts_get' || act === 'mcp.get_prompt';
+                                                        const queueLen = stageQueueRef.current.length;
+
+                                                        // 读取模式的真实正文行（兜底拆解 snippet，确保逐行阅读始终流畅丰满）
+                                                        let readLines = Array.isArray(pv.content_lines) && pv.content_lines.length > 0 ? pv.content_lines.slice(0, 7) : [];
+                                                        if (mode === 'read' && readLines.length === 0) {
+                                                            const fallbackText = pv.snippet || pv.subtitle || ev.target_name || '正在读取记忆条目内容...';
+                                                            const segs = String(fallbackText).split(/[。；;\n]+/).map(x => x.trim()).filter(Boolean);
+                                                            readLines = segs.length >= 2 ? segs.slice(0, 6) : [
+                                                                `标题：${pv.title || ev.target_name || '-'}`,
+                                                                `路径：${pv.subtitle || ev.target_type || 'vault'}`,
+                                                                fallbackText
+                                                            ];
+                                                        }
+
+                                                        // 修改/追加模式的真实行级 Diff（兜底拆解 snippet）
+                                                        let diffLines = Array.isArray(pv.diff_lines) && pv.diff_lines.length > 0 ? pv.diff_lines.slice(0, 6) : [];
+                                                        if (mode === 'edit' && diffLines.length === 0) {
+                                                            diffLines = [
+                                                                { op: '+', text: pv.title || ev.target_name || '更新共享记忆内容' },
+                                                                ...(pv.snippet ? [{ op: '+', text: pv.snippet }] : []),
+                                                                { op: '+', text: '已生成版本快照并同步至全量检索索引' }
+                                                            ];
+                                                        }
+
+                                                        const matches = Array.isArray(pv.matches) ? pv.matches.slice(0, 3) : [];
+                                                        const badges = Array.isArray(pv.badges) ? pv.badges.slice(0, 3) : [];
+                                                        const gateSteps = isDeny
+                                                            ? ['Token 鉴权校验', 'Scope 权限核验', '环境/白名单闸门', '触发安全拦截']
+                                                            : ['Token 鉴权通过', 'Scope 权限放行', '环境白名单校验', '零明文加密脱敏'];
+
+                                                        let statusLabel = '处理中';
+                                                        if (stg.phase === 'opening') {
+                                                            statusLabel = `从「${STAGE_POOL_NAMES[stg.pool] || '存储池'}」打开...`;
+                                                        } else if (stg.phase === 'closing') {
+                                                            statusLabel = '正在收合归档...';
+                                                        } else if (isDone) {
+                                                            statusLabel = isDeny ? '安全闸门已拦截' : (mode === 'read' ? '✓ 阅读完成' : (mode === 'edit' ? '✓ 写入并留存快照' : (mode === 'search' ? (pv.hits_count === 0 ? '检索完毕 · 0 命中' : `✓ 锁定 ${pv.hits_count || matches.length} 条命中`) : '✓ 校验完成')));
+                                                        } else if (mode === 'read') {
+                                                            statusLabel = `正在逐行阅读 · ${Math.min(stageStep + 1, readLines.length)}/${readLines.length} 行`;
+                                                        } else if (mode === 'edit') {
+                                                            const curLine = diffLines[Math.min(stageStep, diffLines.length - 1)];
+                                                            statusLabel = curLine && curLine.op === '-' ? `正在划除旧行 · ${stageStep + 1}/${diffLines.length}` : `正在写入变更 · ${Math.min(stageStep + 1, diffLines.length)}/${diffLines.length}`;
+                                                        } else if (mode === 'search') {
+                                                            statusLabel = stageStep === 0 ? '正在扫描 FTS5 · 同义词 · 向量索引...' : `已锁定第 ${Math.min(stageStep, Math.max(1, matches.length))} 条匹配`;
+                                                        } else if (mode === 'gate') {
+                                                            statusLabel = gateSteps[Math.min(stageStep, gateSteps.length - 1)];
+                                                        } else if (mode === 'flag') {
+                                                            statusLabel = stageStep === 0 ? '定位目标记忆...' : (stageStep === 1 ? '加盖存疑吹哨标记...' : '记录核实证据...');
+                                                        }
+
+                                                        const stageStyle = anc.compact
+                                                            ? { '--vs-origin-x': '50%', '--vs-origin-y': '0%' }
+                                                            : {
+                                                                top: anc.top + 'px',
+                                                                right: anc.rightOffset + 'px',
+                                                                width: anc.width + 'px',
+                                                                '--vs-origin-x': 'calc(100% + 22px)',
+                                                                '--vs-origin-y': anc.arrowTop + 'px',
+                                                                '--vs-arrow-top': anc.arrowTop + 'px'
+                                                            };
+
+                                                        return (
+                                                            <div
+                                                                key={stg.uid}
+                                                                className={
+                                                                    'vault-stage tone-' + stg.tone +
+                                                                    ' phase-' + stg.phase +
+                                                                    ' mode-' + mode +
+                                                                    (anc.compact ? ' is-compact' : '') +
+                                                                    (stagePinned ? ' is-pinned' : '') +
+                                                                    (isDeny && stg.phase === 'active' && stageStep >= 3 ? ' is-shake' : '')
+                                                                }
+                                                                style={stageStyle}
+                                                                onMouseEnter={() => setStageHovered(true)}
+                                                                onMouseLeave={() => setStageHovered(false)}
+                                                            >
+                                                                {!anc.compact && <div className="vs-pointer" aria-hidden="true" />}
+                                                                <div className="vs-accent"><div className="vs-accent-sheen" /></div>
+
+                                                                {/* 窗口顶栏：Agent + 动作 + 实时阶段状态 + 钉住/收起 */}
+                                                                <div className="vs-hd">
+                                                                    <div className="vs-hd-left">
+                                                                        <span className="live-sonar-wrap">
+                                                                            <span className="live-sonar-ring" />
+                                                                            <span className="live-sonar-dot" />
+                                                                        </span>
+                                                                        <span className="live-actor-pill" title={ev.actor_name}>{ev.actor_name || 'Agent'}</span>
+                                                                        <span className="vs-verb">
+                                                                            <UIIcon name={stg.icon} style={{ fontSize: 12, opacity: 0.85 }} />
+                                                                            <span>{pv.verb || act}</span>
+                                                                        </span>
+                                                                    </div>
+                                                                    <div className="vs-hd-right">
+                                                                        {typeof pv.duration_ms === 'number' && pv.duration_ms >= 0 && !isDeny && (
+                                                                            <span className="live-meta-chip mono">{pv.duration_ms}ms</span>
+                                                                        )}
+                                                                        {queueLen > 0 && (
+                                                                            <span className="live-meta-chip">队列 +{queueLen}</span>
+                                                                        )}
+                                                                        <Tooltip title={stagePinned ? '取消钉住（恢复自动缩回）' : '钉住窗口（不自动缩回）'}>
+                                                                            <button
+                                                                                type="button"
+                                                                                className={'live-icon-btn' + (stagePinned ? ' is-active' : '')}
+                                                                                onClick={() => setStagePinned(p => !p)}
+                                                                            >
+                                                                                <UIIcon name="PushpinOutlined" />
+                                                                            </button>
+                                                                        </Tooltip>
+                                                                        <Tooltip title="立刻缩回存储池">
+                                                                            <button type="button" className="live-icon-btn" onClick={closeVaultStage}>
+                                                                                <UIIcon name="CloseOutlined" />
+                                                                            </button>
+                                                                        </Tooltip>
+                                                                    </div>
+                                                                </div>
+
+                                                                {/* 文档元信息条 + 实时动作进度胶囊 */}
+                                                                <div className="vs-subbar">
+                                                                    <div className="vs-doc-meta">
+                                                                        <span className="vs-doc-title" title={pv.title || pv.query || ev.target_name}>
+                                                                            {mode === 'search' ? `检索：“${pv.query || ev.target_name || ''}”` : (pv.title || ev.target_name || '-')}
+                                                                        </span>
+                                                                        {pv.diff_stats && <span className="live-diff-stat">{pv.diff_stats}</span>}
+                                                                    </div>
+                                                                    <div className="vs-status-row">
+                                                                        <span className={'vs-status-pill' + (isDone ? (isDeny ? ' is-deny' : ' is-done') : '')}>
+                                                                            {statusLabel}
+                                                                        </span>
+                                                                        {badges.map((b, bi) => <span key={bi} className="live-badge">{b}</span>)}
+                                                                    </div>
+                                                                </div>
+
+                                                                {/* 核心动态内容舞台：5 种操作各自专属适配动效 */}
+                                                                <div className="vs-body">
+                                                                    {mode === 'read' && (
+                                                                        <div className="vs-reader" role="region" aria-label="逐行阅读视图">
+                                                                            {readLines.map((ln, li) => {
+                                                                                const isCurrent = stg.phase === 'active' && li === stageStep;
+                                                                                const isRead = isDone || (stg.phase === 'active' && li < stageStep);
+                                                                                return (
+                                                                                    <div
+                                                                                        key={li}
+                                                                                        className={'vs-read-line' + (isCurrent ? ' is-reading' : (isRead ? ' is-read' : ' is-pending'))}
+                                                                                    >
+                                                                                        <span className="vs-line-no mono">{String(li + 1).padStart(2, '0')}</span>
+                                                                                        <span className="vs-read-text">
+                                                                                            {ln}
+                                                                                            {isCurrent && <span className="vs-read-caret" />}
+                                                                                        </span>
+                                                                                        {isCurrent && <span className="vs-read-sweep" aria-hidden="true" />}
+                                                                                        {isRead && !isCurrent && <span className="vs-read-check">✓</span>}
+                                                                                    </div>
+                                                                                );
+                                                                            })}
+                                                                        </div>
+                                                                    )}
+
+                                                                    {mode === 'edit' && (
+                                                                        <div className="vs-editor" role="region" aria-label="实时变更视图">
+                                                                            {pv.snippet && (
+                                                                                <div className="vs-edit-reason">变更说明：{pv.snippet}</div>
+                                                                            )}
+                                                                            <div className="vs-diff-stream">
+                                                                                {diffLines.map((dl, di) => {
+                                                                                    const isDel = dl.op === '-';
+                                                                                    const reached = isDone || (stg.phase === 'active' && di <= stageStep);
+                                                                                    const isCurrent = stg.phase === 'active' && di === stageStep;
+                                                                                    const visible = isDel ? true : reached;
+                                                                                    return (
+                                                                                        <div
+                                                                                            key={di}
+                                                                                            className={
+                                                                                                'vs-diff-row ' +
+                                                                                                (isDel ? 'is-del' : 'is-add') +
+                                                                                                (reached ? ' is-applied' : ' is-waiting') +
+                                                                                                (isCurrent ? ' is-typing' : '') +
+                                                                                                (!visible ? ' is-hidden' : '')
+                                                                                            }
+                                                                                        >
+                                                                                            <span className="vs-diff-gutter mono">{dl.op || '+'}</span>
+                                                                                            <span className="vs-diff-content">
+                                                                                                <span className="vs-diff-inner">{dl.text}</span>
+                                                                                                {!isDel && isCurrent && <span className="vs-write-caret" />}
+                                                                                            </span>
+                                                                                        </div>
+                                                                                    );
+                                                                                })}
+                                                                            </div>
+                                                                        </div>
+                                                                    )}
+
+                                                                    {mode === 'search' && (
+                                                                        <div className="vs-search-stage">
+                                                                            <div className="vs-search-bar">
+                                                                                <UIIcon name="SearchOutlined" style={{ fontSize: 12, color: 'var(--vs-accent)' }} />
+                                                                                <span className="vs-search-typed">{pv.query || ev.target_name || '*'}</span>
+                                                                                {stg.phase === 'active' && stageStep === 0 && <span className="vs-read-caret" />}
+                                                                                {typeof pv.hits_count === 'number' && (isDone || stageStep >= 1) && (
+                                                                                    <span className={'live-hits-pill' + (pv.hits_count === 0 ? ' is-zero' : '')}>
+                                                                                        {pv.hits_count === 0 ? '0 命中' : `命中 ${pv.hits_count} 条`}
+                                                                                    </span>
+                                                                                )}
+                                                                            </div>
+                                                                            <div className={'vs-scan-track' + (stg.phase === 'active' && stageStep === 0 ? ' is-scanning' : '')}>
+                                                                                <div className="vs-scan-beam" />
+                                                                            </div>
+                                                                            {matches.length > 0 ? (
+                                                                                <div className="vs-search-hits">
+                                                                                    {matches.map((m, mi) => {
+                                                                                        const locked = isDone || (stg.phase === 'active' && stageStep >= mi + 1);
+                                                                                        return (
+                                                                                            <button
+                                                                                                key={(m.key || '') + '-' + mi}
+                                                                                                type="button"
+                                                                                                className={'vs-hit-item' + (locked ? ' is-locked' : ' is-dim')}
+                                                                                                onClick={() => openLiveTarget(m.type || 'memory', m.key)}
+                                                                                            >
+                                                                                                <span className="live-match-type">{m.type || 'mem'}</span>
+                                                                                                <span className="live-match-title">{m.title || m.key}</span>
+                                                                                                {m.reason && <span className="live-match-reason">{m.reason}</span>}
+                                                                                            </button>
+                                                                                        );
+                                                                                    })}
+                                                                                </div>
+                                                                            ) : (
+                                                                                <div className="vs-empty-hit">
+                                                                                    {stg.phase === 'active' && stageStep === 0
+                                                                                        ? '正在比对 FTS5 索引与同义词表...'
+                                                                                        : (pv.hits_count === 0 ? '未命中任何记忆条目，可一键补充同义词或绑定别名' : '已完成索引检索')}
+                                                                                </div>
+                                                                            )}
+                                                                        </div>
+                                                                    )}
+
+                                                                    {mode === 'gate' && (
+                                                                        <div className="vs-gate-stage">
+                                                                            <div className="vs-gate-grid">
+                                                                                {gateSteps.map((label, gi) => {
+                                                                                    const active = isDone || (stg.phase === 'active' && gi <= stageStep);
+                                                                                    const failed = isDeny && gi === gateSteps.length - 1 && active;
+                                                                                    return (
+                                                                                        <div key={gi} className={'vs-gate-step' + (failed ? ' is-fail' : (active ? ' is-pass' : ''))}>
+                                                                                            <span className="vs-gate-dot">{failed ? '×' : (active ? '✓' : gi + 1)}</span>
+                                                                                            <span>{label}</span>
+                                                                                        </div>
+                                                                                    );
+                                                                                })}
+                                                                            </div>
+                                                                            <div className={'vs-cipher-box' + (isDeny ? ' is-deny' : '')}>
+                                                                                <span className="mono">{isDeny ? `拒绝原因：${pv.snippet || ev.reason || '策略拦截'}` : '••••••••••••••  [零明文安全脱敏]'}</span>
+                                                                            </div>
+                                                                        </div>
+                                                                    )}
+
+                                                                    {mode === 'flag' && (
+                                                                        <div className="vs-flag-stage">
+                                                                            <div className={'vs-flag-banner' + (isDone || stageStep >= 1 ? ' is-stamped' : '')}>
+                                                                                <UIIcon name="FlagOutlined" />
+                                                                                <span>{pv.snippet || ev.reason || '标记为存疑待复核'}</span>
+                                                                            </div>
+                                                                            {diffLines.length > 0 && (
+                                                                                <div className="vs-diff-stream">
+                                                                                    {diffLines.map((dl, di) => (
+                                                                                        <div key={di} className={'vs-diff-row is-applied ' + (dl.op === '-' ? 'is-del' : 'is-add')}>
+                                                                                            <span className="vs-diff-gutter mono">{dl.op}</span>
+                                                                                            <span className="vs-diff-content"><span className="vs-diff-inner">{dl.text}</span></span>
+                                                                                        </div>
+                                                                                    ))}
+                                                                                </div>
+                                                                            )}
+                                                                        </div>
+                                                                    )}
+                                                                </div>
+
+                                                                {/* 底栏：源存储池标识 + 悬停状态 + 一键直达操作 */}
+                                                                <div className="vs-ft">
+                                                                    <span className="vs-ft-origin mono">
+                                                                        {STAGE_POOL_NAMES[stg.pool] || '知识库'} · {fmtClockTime(ev.created_at)}
+                                                                        {stagePinned ? ' · 已钉住' : (stageHovered ? ' · 悬停暂停' : '')}
+                                                                    </span>
+                                                                    <span className="live-ft-actions">
+                                                                        {mode === 'search' && pv.hits_count === 0 && (
+                                                                            <button type="button" className="live-link-btn is-primary" onClick={() => openInsightsDrawer(30, 'synonyms')}>
+                                                                                补同义词 →
+                                                                            </button>
+                                                                        )}
+                                                                        {isMemoryOp && !isDeny && targetRef && (
+                                                                            <button type="button" className="live-link-btn is-primary" onClick={() => openLiveTarget('memory', targetRef)}>
+                                                                                打开记忆
+                                                                            </button>
+                                                                        )}
+                                                                        {act === 'mcp.upsert_memory' && !isDeny && targetRef && (
+                                                                            <button type="button" className="live-link-btn" onClick={() => openLiveTarget('memory', targetRef, { diff: true })}>
+                                                                                版本对比
+                                                                            </button>
+                                                                        )}
+                                                                        {isHandoffOp && !isDeny && targetRef && (
+                                                                            <button type="button" className="live-link-btn is-primary" onClick={() => openLiveTarget('handoff', targetRef)}>
+                                                                                查看接力棒
+                                                                            </button>
+                                                                        )}
+                                                                        {isServerOp && !isDeny && targetRef && (
+                                                                            <button type="button" className="live-link-btn is-primary" onClick={() => openLiveTarget('server', targetRef)}>
+                                                                                查看资产
+                                                                            </button>
+                                                                        )}
+                                                                        {isPromptOp && !isDeny && targetRef && (
+                                                                            <button type="button" className="live-link-btn is-primary" onClick={() => openLiveTarget('prompt', targetRef)}>
+                                                                                查看模板
+                                                                            </button>
+                                                                        )}
+                                                                        <button type="button" className="live-link-btn" onClick={() => setCockpitEventModal(ev)}>
+                                                                            审计
+                                                                        </button>
+                                                                    </span>
                                                                 </div>
                                                             </div>
-                                                        ))}
-                                                    </div>
+                                                        );
+                                                    })()}
                                                 </div>
                                             </div>
 
@@ -4327,7 +5042,7 @@
                                                                 <div
                                                                     key={ev.id}
                                                                     className={'ck-feed-item' + (pulse && pulse.id === ev.id ? ' is-selected' : '')}
-                                                                    onClick={() => { triggerFlowPulse(ev); pushLiveToast(ev, null, { force: true, isReplay: true }); }}
+                                                                    onClick={() => enqueueVaultStage(ev, null, { force: true, isReplay: true, immediate: true })}
                                                                 >
                                                                     <span className="mono" style={{ color: 'var(--color-text-tertiary)' }}>{fmtClockTime(ev.created_at)}</span>
                                                                     <span className={'ck-pill ' + (ev.actor_type === 'agent_token' ? 'agent' : '')} title={ev.actor_name}>{ev.actor_name || ev.actor_type}</span>
@@ -7909,8 +8624,8 @@
                         </ul>
                     </Modal>
 
-                    {/* 全局实时 Agent 操作动画浮窗（右下角纵深堆叠遥测面板，支持悬停暂停、钉住、直达详情/Diff） */}
-                    {auth.ok && canView && liveToasts.length > 0 && (
+                    {/* 管理视图下的右下角轻量实时遥测浮窗（主驾驶舱已由存储池原地弹出舞台承接，避免重复弹窗） */}
+                    {auth.ok && canView && viewMode !== 'cockpit' && liveToasts.length > 0 && (
                         <div
                             className={'live-dock' + (liveDockHovered ? ' is-hovered' : '')}
                             onMouseEnter={() => setLiveDockHovered(true)}

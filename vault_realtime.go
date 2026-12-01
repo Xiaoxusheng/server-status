@@ -62,8 +62,9 @@ type VaultLivePreview struct {
 	Query      string              `json:"query,omitempty"`       // 检索关键词（mcp.search）
 	HitsCount  *int                `json:"hits_count,omitempty"`  // 检索命中数（指针区分 0 命中与未设置）
 	Matches    []VaultPreviewMatch `json:"matches,omitempty"`     // Top 3 命中或加载条目
-	Snippet    string              `json:"snippet,omitempty"`     // 变更原因 / 摘要 / 吹哨证据预览（截断 <= 240 字）
-	DiffLines  []VaultPreviewDiff  `json:"diff_lines,omitempty"`  // 最多 6 行真实修改片段
+	Snippet      string              `json:"snippet,omitempty"`       // 变更原因 / 摘要 / 吹哨证据预览（截断 <= 240 字）
+	ContentLines []string            `json:"content_lines,omitempty"` // 最多 7 行真实正文/大纲切片（供前端逐行阅读动画，严禁包含密钥明文）
+	DiffLines    []VaultPreviewDiff  `json:"diff_lines,omitempty"`    // 最多 6 行真实修改片段
 	DiffStats  string              `json:"diff_stats,omitempty"`  // 如 "+8 行 / -2 行" 或 "追加 +320 字"
 	Badges     []string            `json:"badges,omitempty"`      // 精炼标签（最多 3 个）
 	TargetID   string              `json:"target_id,omitempty"`   // 目标资源 ID（供前端直达详情/版本对比）
@@ -267,6 +268,26 @@ func vaultTrimDiffLine(s string, maxRunes int) string {
 		return s
 	}
 	return string(runes[:maxRunes]) + "…"
+}
+
+// vaultBuildContentLinesPreview 从正文提取最多 maxLines 行非空内容用于「逐行阅读」舞台动画（严禁含私钥）
+func vaultBuildContentLinesPreview(text string, maxLines int) []string {
+	if maxLines <= 0 || strings.TrimSpace(text) == "" {
+		return nil
+	}
+	rawLines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	out := make([]string, 0, maxLines)
+	for _, ln := range rawLines {
+		trimmed := strings.TrimSpace(ln)
+		if trimmed == "" || trimmed == "---" || trimmed == "```" {
+			continue
+		}
+		out = append(out, vaultTrimDiffLine(trimmed, 88))
+		if len(out) >= maxLines {
+			break
+		}
+	}
+	return out
 }
 
 // vaultBuildAddedLinesPreview 从新增/追加文本提取最多 maxLines 行非空变更预览

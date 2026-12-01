@@ -182,9 +182,15 @@ func execMCPServerHealth(ctx context.Context, tok *VaultToken, clientIP string) 
 	}
 
 	opsPreview := &VaultLivePreview{
-		Verb:       "巡检主机健康",
-		Title:      st.Hostname,
-		Subtitle:   fmt.Sprintf("CPU %.1f%% · 内存 %.1f%% · 磁盘 %.1f%%", st.CPUUsage, st.MemoryUsage, st.DiskUsage),
+		Verb:     "巡检主机健康",
+		Title:    st.Hostname,
+		Subtitle: fmt.Sprintf("CPU %.1f%% · 内存 %.1f%% · 磁盘 %.1f%%", st.CPUUsage, st.MemoryUsage, st.DiskUsage),
+		ContentLines: []string{
+			fmt.Sprintf("系统平台: %s (%s) · 运行 %s", st.Platform, st.Architecture, st.Uptime),
+			fmt.Sprintf("CPU 使用率: %.1f%% · 负载 %.2f / %.2f / %.2f", st.CPUUsage, st.Load1, st.Load5, st.Load15),
+			fmt.Sprintf("内存占用: %.1f%% · 根磁盘占用: %.1f%%", st.MemoryUsage, st.DiskUsage),
+			fmt.Sprintf("活跃告警: %d 条 · 未解决安全发现: %d 项", firingAlerts, openFindings),
+		},
 		Badges:     []string{fmt.Sprintf("告警 %d", firingAlerts), fmt.Sprintf("发现 %d", openFindings)},
 		DurationMs: time.Since(start).Milliseconds(),
 	}

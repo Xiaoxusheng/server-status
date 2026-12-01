@@ -1712,6 +1712,665 @@
                 transition: opacity 150ms ease !important;
             }
         }
+    
+        /* ==================== Vault Pool Pop-Out Stage（存储池原地弹出舞台动画） ==================== */
+        .ck-topology {
+            position: relative;
+        }
+        .ck-node.is-stage-open {
+            border-color: var(--color-primary);
+            box-shadow: 0 0 0 3px rgba(22, 119, 255, 0.15), 0 6px 18px -6px rgba(22, 119, 255, 0.22);
+            transform: translateX(2px);
+        }
+        .ck-node.is-stage-open .ck-num-pill {
+            border-color: rgba(22, 119, 255, 0.35);
+            color: var(--color-primary);
+            background: rgba(22, 119, 255, 0.08);
+        }
+        @keyframes vsPoolAbsorb {
+            0% { transform: scale(1); box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.35); }
+            40% { transform: scale(1.022); border-color: #10b981; box-shadow: 0 0 0 5px rgba(16, 185, 129, 0.18); }
+            100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+        }
+        .ck-node.is-absorbed {
+            animation: vsPoolAbsorb 540ms cubic-bezier(0.22, 1, 0.36, 1);
+        }
+
+        @keyframes vsStagePopOut {
+            0% {
+                opacity: 0;
+                transform: translate3d(26px, 0, 0) scale(0.14, 0.18);
+                filter: blur(3px);
+            }
+            68% {
+                opacity: 1;
+            }
+            100% {
+                opacity: 1;
+                transform: translate3d(0, 0, 0) scale(1, 1);
+                filter: blur(0);
+            }
+        }
+        @keyframes vsStageFoldBack {
+            0% {
+                opacity: 1;
+                transform: translate3d(0, 0, 0) scale(1, 1);
+                filter: blur(0);
+            }
+            100% {
+                opacity: 0;
+                transform: translate3d(26px, 0, 0) scale(0.14, 0.18);
+                filter: blur(2px);
+            }
+        }
+        @keyframes vsDenyShake {
+            0%, 100% { transform: translate3d(0, 0, 0); }
+            22% { transform: translate3d(-4px, 0, 0); }
+            48% { transform: translate3d(4px, 0, 0); }
+            72% { transform: translate3d(-2px, 0, 0); }
+        }
+        @keyframes vsReadSweep {
+            0% { transform: translateX(-100%); opacity: 0.85; }
+            100% { transform: translateX(130%); opacity: 0; }
+        }
+        @keyframes vsCaretBlink {
+            0%, 48% { opacity: 1; }
+            52%, 100% { opacity: 0.15; }
+        }
+        @keyframes vsTypeWipe {
+            0% { clip-path: inset(0 100% 0 0); opacity: 0.65; }
+            100% { clip-path: inset(0 0 0 0); opacity: 1; }
+        }
+        @keyframes vsStrikeDraw {
+            0% { transform: scaleX(0); }
+            100% { transform: scaleX(1); }
+        }
+        @keyframes vsScanSweep {
+            0% { transform: translateX(-60%); }
+            50% { transform: translateX(140%); }
+            100% { transform: translateX(-60%); }
+        }
+        @keyframes vsFlagStamp {
+            0% { transform: scale(1.06); }
+            100% { transform: scale(1); }
+        }
+
+        .vault-stage {
+            --vs-accent: #1677ff;
+            --vs-accent-soft: rgba(22, 119, 255, 0.11);
+            --live-accent: var(--vs-accent);
+            --live-accent-soft: var(--vs-accent-soft);
+            position: absolute;
+            z-index: 35;
+            border-radius: 11px;
+            background: var(--live-card-bg);
+            border: 1px solid var(--live-card-border);
+            box-shadow: 0 20px 48px -12px rgba(15, 23, 42, 0.20), 0 4px 14px rgba(15, 23, 42, 0.08);
+            backdrop-filter: blur(18px) saturate(165%);
+            -webkit-backdrop-filter: blur(18px) saturate(165%);
+            color: var(--color-text);
+            transform-origin: var(--vs-origin-x, 100%) var(--vs-origin-y, 40%);
+            will-change: transform, opacity;
+        }
+        html.dark .vault-stage {
+            box-shadow: 0 22px 54px -10px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.06);
+        }
+        .vault-stage.tone-search,
+        .vault-stage.tone-read {
+            --vs-accent: #1677ff;
+            --vs-accent-soft: rgba(22, 119, 255, 0.11);
+        }
+        .vault-stage.tone-write {
+            --vs-accent: #10b981;
+            --vs-accent-soft: rgba(16, 185, 129, 0.13);
+        }
+        .vault-stage.tone-warn {
+            --vs-accent: #f59e0b;
+            --vs-accent-soft: rgba(245, 158, 11, 0.14);
+        }
+        .vault-stage.tone-deny {
+            --vs-accent: #ef4444;
+            --vs-accent-soft: rgba(239, 68, 68, 0.14);
+        }
+        .vault-stage.phase-opening {
+            animation: vsStagePopOut 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+        .vault-stage.phase-closing {
+            animation: vsStageFoldBack 340ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+            pointer-events: none;
+        }
+        .vault-stage.is-shake {
+            animation: vsDenyShake 320ms ease-in-out;
+        }
+        .vault-stage.is-pinned {
+            border-color: var(--vs-accent);
+        }
+        .vault-stage.is-compact {
+            position: relative;
+            top: auto !important;
+            right: auto !important;
+            width: 100% !important;
+            margin-top: 10px;
+        }
+
+        .vs-pointer {
+            position: absolute;
+            right: -6px;
+            top: calc(var(--vs-arrow-top, 48px) - 6px);
+            width: 11px;
+            height: 11px;
+            background: var(--live-card-bg);
+            border-top: 1px solid var(--live-card-border);
+            border-right: 1px solid var(--live-card-border);
+            transform: rotate(45deg);
+            pointer-events: none;
+        }
+        .vault-stage.is-pinned .vs-pointer {
+            border-top-color: var(--vs-accent);
+            border-right-color: var(--vs-accent);
+        }
+
+        .vs-accent {
+            position: relative;
+            height: 2.5px;
+            width: 100%;
+            border-radius: 11px 11px 0 0;
+            background: var(--vs-accent);
+            overflow: hidden;
+        }
+        .vs-accent-sheen {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 46%;
+            height: 100%;
+            background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.9), transparent);
+            animation: liveAccentSheen 780ms cubic-bezier(0.22, 1, 0.36, 1) 120ms 1 both;
+        }
+
+        .vs-hd {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 10px 13px 6px;
+        }
+        .vs-hd-left {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            min-width: 0;
+            flex: 1;
+        }
+        .vs-hd-right {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            flex-shrink: 0;
+        }
+        .vs-verb {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            font-size: 12.5px;
+            font-weight: 600;
+            color: var(--color-text);
+            white-space: nowrap;
+        }
+
+        .vs-subbar {
+            padding: 0 13px 8px;
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            border-bottom: 1px solid var(--live-card-border);
+        }
+        .vs-doc-meta {
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .vs-doc-title {
+            font-size: 13.5px;
+            font-weight: 600;
+            color: var(--color-text);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            min-width: 0;
+            flex: 1;
+        }
+        .vs-status-row {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            flex-wrap: wrap;
+        }
+        .vs-status-pill {
+            font-size: 11px;
+            font-weight: 500;
+            font-variant-numeric: tabular-nums;
+            padding: 1px 7px;
+            border-radius: 99px;
+            background: var(--vs-accent-soft);
+            color: var(--vs-accent);
+            white-space: nowrap;
+            transition: background-color 0.2s, color 0.2s;
+        }
+        .vs-status-pill.is-done {
+            background: rgba(16, 185, 129, 0.14);
+            color: #059669;
+        }
+        html.dark .vs-status-pill.is-done {
+            background: rgba(16, 185, 129, 0.2);
+            color: #34d399;
+        }
+        .vs-status-pill.is-deny {
+            background: rgba(239, 68, 68, 0.15);
+            color: #dc2626;
+        }
+
+        .vs-body {
+            padding: 9px 13px;
+        }
+
+        /* 1) 逐行阅读舞台 */
+        .vs-reader {
+            border-radius: 7px;
+            border: 1px solid var(--live-card-border);
+            background: var(--live-diff-bg);
+            padding: 5px 0;
+            display: flex;
+            flex-direction: column;
+            gap: 1px;
+            overflow: hidden;
+        }
+        .vs-read-line {
+            position: relative;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 3.5px 10px 3.5px 8px;
+            border-left: 2.5px solid transparent;
+            font-size: 12px;
+            line-height: 1.5;
+            overflow: hidden;
+            transition: opacity 220ms ease, background-color 220ms ease, border-color 220ms ease, color 220ms ease;
+        }
+        .vs-read-line.is-pending {
+            opacity: 0.40;
+            color: var(--color-text-secondary);
+        }
+        .vs-read-line.is-read {
+            opacity: 0.90;
+            color: var(--color-text);
+        }
+        .vs-read-line.is-reading {
+            opacity: 1;
+            background: var(--vs-accent-soft);
+            border-left-color: var(--vs-accent);
+            color: var(--color-text);
+            font-weight: 500;
+        }
+        .vs-line-no {
+            font-size: 10px;
+            color: var(--color-text-tertiary);
+            width: 16px;
+            text-align: right;
+            flex-shrink: 0;
+            font-variant-numeric: tabular-nums;
+            opacity: 0.7;
+        }
+        .vs-read-line.is-reading .vs-line-no {
+            color: var(--vs-accent);
+            opacity: 1;
+            font-weight: 600;
+        }
+        .vs-read-text {
+            position: relative;
+            z-index: 1;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            flex: 1;
+            min-width: 0;
+        }
+        .vs-read-sweep {
+            position: absolute;
+            inset: 0;
+            background: linear-gradient(90deg, transparent 0%, rgba(22, 119, 255, 0.16) 50%, transparent 100%);
+            animation: vsReadSweep 540ms cubic-bezier(0.25, 0.1, 0.25, 1) both;
+            pointer-events: none;
+        }
+        html.dark .vs-read-sweep {
+            background: linear-gradient(90deg, transparent 0%, rgba(96, 165, 250, 0.22) 50%, transparent 100%);
+        }
+        .vs-read-caret {
+            display: inline-block;
+            width: 2px;
+            height: 12px;
+            margin-left: 3px;
+            vertical-align: -2px;
+            border-radius: 1px;
+            background: var(--vs-accent);
+            animation: vsCaretBlink 720ms infinite;
+        }
+        .vs-read-check {
+            font-size: 10px;
+            color: #10b981;
+            flex-shrink: 0;
+            opacity: 0.78;
+        }
+
+        /* 2) 实时修改 / 追加 Diff 舞台 */
+        .vs-editor {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+        .vs-edit-reason {
+            font-size: 11.5px;
+            color: var(--color-text-secondary);
+            padding-left: 8px;
+            border-left: 2px solid var(--vs-accent-soft);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .vs-diff-stream {
+            border-radius: 7px;
+            border: 1px solid var(--live-card-border);
+            background: var(--live-diff-bg);
+            padding: 4px 0;
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 11.5px;
+            line-height: 1.55;
+            overflow: hidden;
+        }
+        .vs-diff-row {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            padding: 2px 9px;
+            max-height: 28px;
+            opacity: 1;
+            transition: max-height 260ms ease, opacity 220ms ease, padding 220ms ease, background-color 220ms ease;
+            overflow: hidden;
+        }
+        .vs-diff-row.is-hidden {
+            max-height: 0;
+            opacity: 0;
+            padding-top: 0;
+            padding-bottom: 0;
+        }
+        .vs-diff-row.is-del.is-waiting {
+            color: var(--color-text-secondary);
+        }
+        .vs-diff-row.is-del.is-applied {
+            background: var(--live-diff-del-bg);
+            color: var(--live-diff-del-fg);
+        }
+        .vs-diff-row.is-add.is-applied {
+            background: var(--live-diff-add-bg);
+            color: var(--live-diff-add-fg);
+        }
+        .vs-diff-gutter {
+            width: 11px;
+            font-weight: 700;
+            text-align: center;
+            flex-shrink: 0;
+        }
+        .vs-diff-content {
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+            min-width: 0;
+            flex: 1;
+            overflow: hidden;
+        }
+        .vs-diff-inner {
+            position: relative;
+            display: inline-block;
+            max-width: 100%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .vs-diff-row.is-del.is-applied .vs-diff-inner::after {
+            content: '';
+            position: absolute;
+            left: 0;
+            right: 0;
+            top: 52%;
+            height: 1.25px;
+            background: currentColor;
+            opacity: 0.72;
+            transform-origin: left center;
+            animation: vsStrikeDraw 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+        .vs-diff-row.is-add.is-typing .vs-diff-inner {
+            animation: vsTypeWipe 440ms cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+        .vs-write-caret {
+            display: inline-block;
+            width: 2px;
+            height: 12px;
+            margin-left: 3px;
+            border-radius: 1px;
+            background: #10b981;
+            flex-shrink: 0;
+            animation: vsCaretBlink 620ms infinite;
+        }
+
+        /* 3) 检索扫描 & 命中锁定舞台 */
+        .vs-search-stage {
+            display: flex;
+            flex-direction: column;
+            gap: 7px;
+        }
+        .vs-search-bar {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            padding: 6px 10px;
+            border-radius: 7px;
+            background: var(--live-diff-bg);
+            border: 1px solid var(--live-card-border);
+            font-size: 12.5px;
+            font-weight: 500;
+        }
+        .vs-search-typed {
+            flex: 1;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            animation: vsTypeWipe 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+        .vs-scan-track {
+            height: 2.5px;
+            border-radius: 99px;
+            background: var(--live-surface-soft);
+            overflow: hidden;
+        }
+        .vs-scan-beam {
+            width: 42%;
+            height: 100%;
+            border-radius: 99px;
+            background: var(--vs-accent);
+            opacity: 0;
+            transition: opacity 200ms ease;
+        }
+        .vs-scan-track.is-scanning .vs-scan-beam {
+            opacity: 0.9;
+            animation: vsScanSweep 950ms ease-in-out infinite;
+        }
+        .vs-search-hits {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+        }
+        .vs-hit-item {
+            width: 100%;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            padding: 5px 9px;
+            border-radius: 6px;
+            border: 1px solid var(--live-card-border);
+            background: var(--live-surface-soft);
+            color: var(--color-text);
+            font-size: 12px;
+            text-align: left;
+            cursor: pointer;
+            transition: opacity 280ms ease, transform 300ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms ease, background-color 150ms ease;
+        }
+        .vs-hit-item.is-dim {
+            opacity: 0.16;
+            transform: translateX(-8px);
+        }
+        .vs-hit-item.is-locked {
+            opacity: 1;
+            transform: translateX(0);
+        }
+        .vs-hit-item:hover {
+            border-color: var(--vs-accent);
+            background: var(--live-surface-hover);
+        }
+        .vs-empty-hit {
+            font-size: 12px;
+            color: var(--color-text-tertiary);
+            padding: 8px 10px;
+            border-radius: 6px;
+            background: var(--live-surface-soft);
+            text-align: center;
+        }
+
+        /* 4) 安全闸门 & 密钥脱敏舞台 */
+        .vs-gate-stage {
+            display: flex;
+            flex-direction: column;
+            gap: 7px;
+        }
+        .vs-gate-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 6px;
+        }
+        .vs-gate-step {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            padding: 5px 8px;
+            border-radius: 6px;
+            border: 1px solid var(--live-card-border);
+            background: var(--live-surface-soft);
+            font-size: 11.5px;
+            color: var(--color-text-tertiary);
+            transition: border-color 220ms ease, background-color 220ms ease, color 220ms ease;
+        }
+        .vs-gate-step.is-pass {
+            border-color: rgba(16, 185, 129, 0.35);
+            background: rgba(16, 185, 129, 0.09);
+            color: var(--color-text);
+        }
+        .vs-gate-step.is-fail {
+            border-color: rgba(239, 68, 68, 0.45);
+            background: rgba(239, 68, 68, 0.12);
+            color: #ef4444;
+            font-weight: 600;
+        }
+        .vs-gate-dot {
+            width: 16px;
+            height: 16px;
+            border-radius: 50%;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 10px;
+            font-weight: 700;
+            background: var(--color-surface);
+            border: 1px solid var(--color-border);
+            flex-shrink: 0;
+        }
+        .vs-gate-step.is-pass .vs-gate-dot {
+            background: #10b981;
+            border-color: #10b981;
+            color: #fff;
+        }
+        .vs-gate-step.is-fail .vs-gate-dot {
+            background: #ef4444;
+            border-color: #ef4444;
+            color: #fff;
+        }
+        .vs-cipher-box {
+            padding: 7px 10px;
+            border-radius: 6px;
+            border: 1px dashed var(--live-card-border);
+            background: var(--live-diff-bg);
+            font-size: 11.5px;
+            color: var(--color-text-secondary);
+            text-align: center;
+        }
+        .vs-cipher-box.is-deny {
+            border-color: rgba(239, 68, 68, 0.4);
+            color: #ef4444;
+        }
+
+        /* 5) 存疑吹哨舞台 */
+        .vs-flag-stage {
+            display: flex;
+            flex-direction: column;
+            gap: 7px;
+        }
+        .vs-flag-banner {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            padding: 7px 10px;
+            border-radius: 7px;
+            background: rgba(245, 158, 11, 0.12);
+            border: 1px solid rgba(245, 158, 11, 0.35);
+            color: #b45309;
+            font-size: 12px;
+            font-weight: 500;
+        }
+        html.dark .vs-flag-banner {
+            color: #fbbf24;
+        }
+        .vs-flag-banner.is-stamped {
+            animation: vsFlagStamp 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+
+        .vs-ft {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 7px 13px 9px;
+            border-top: 1px solid var(--live-card-border);
+            font-size: 11px;
+        }
+        .vs-ft-origin {
+            color: var(--color-text-tertiary);
+            font-variant-numeric: tabular-nums;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .vault-stage,
+            .ck-node.is-absorbed,
+            .vs-read-sweep,
+            .vs-diff-row.is-add.is-typing .vs-diff-inner,
+            .vs-diff-row.is-del.is-applied .vs-diff-inner::after,
+            .vs-scan-beam,
+            .vs-accent-sheen {
+                animation: none !important;
+            }
+        }
     </style>
     <script>
         (function () {
@@ -2063,6 +2722,79 @@ const resolveLiveCardMeta = (entry, preview) => {
     icon,
     ttlMs
   };
+};
+const STAGE_POOL_NAMES = {
+  memory: '共享记忆库',
+  handoff: '任务接力棒',
+  secret: '加密密钥库',
+  asset_prompt: '服务器资产 & Prompt',
+  ops_backup: '日报 · 体检 · 加密备份'
+};
+const extractCleanLines = (text, maxLines) => {
+  if (!text) return [];
+  const raw = String(text).replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  for (let i = 0; i < raw.length; i++) {
+    const t = raw[i].trim();
+    if (!t || t === '---' || t.startsWith('```')) continue;
+    out.push(t.length > 88 ? t.slice(0, 88) + '…' : t);
+    if (out.length >= (maxLines || 7)) break;
+  }
+  return out;
+};
+const computeQuickLineDiff = (oldText, newText, maxLines) => {
+  const limit = maxLines || 6;
+  const split = s => String(s || '').replace(/\r\n/g, '\n').split('\n').map(x => x.trim()).filter(Boolean);
+  const a = split(oldText);
+  const b = split(newText);
+  const bCounts = {};
+  b.forEach(l => {
+    bCounts[l] = (bCounts[l] || 0) + 1;
+  });
+  const aCounts = {};
+  a.forEach(l => {
+    aCounts[l] = (aCounts[l] || 0) + 1;
+  });
+  const removed = [];
+  const remB = {
+    ...bCounts
+  };
+  a.forEach(l => {
+    if (remB[l] > 0) remB[l]--;else removed.push(l);
+  });
+  const added = [];
+  const remA = {
+    ...aCounts
+  };
+  b.forEach(l => {
+    if (remA[l] > 0) remA[l]--;else added.push(l);
+  });
+  const maxDel = Math.min(removed.length, Math.max(1, Math.floor(limit / 2)));
+  const maxAdd = Math.min(added.length, limit - maxDel);
+  const lines = [];
+  for (let i = 0; i < maxDel; i++) lines.push({
+    op: '-',
+    text: removed[i].slice(0, 88)
+  });
+  for (let i = 0; i < maxAdd; i++) lines.push({
+    op: '+',
+    text: added[i].slice(0, 88)
+  });
+  let stats = '';
+  if (added.length > 0 && removed.length > 0) stats = `+${added.length} 行 / -${removed.length} 行`;else if (added.length > 0) stats = `新增 +${added.length} 行`;else if (removed.length > 0) stats = `删减 -${removed.length} 行`;
+  return {
+    lines,
+    stats
+  };
+};
+const resolveStageMode = entry => {
+  const act = entry && entry.action || '';
+  if (entry && entry.decision === 'deny') return 'gate';
+  if (act === 'mcp.get_secret') return 'gate';
+  if (act === 'mcp.upsert_memory' || act === 'mcp.save_handoff' || act === 'mcp.resolve_inbox') return 'edit';
+  if (act === 'mcp.search' || act === 'mcp.session_bootstrap') return 'search';
+  if (act === 'mcp.flag_memory') return 'flag';
+  return 'read';
 };
 const VALID_TABS = ['servers', 'memories', 'inbox', 'handoffs', 'prompts', 'secrets', 'tokens'];
 const readTabFromHash = () => {
@@ -2719,6 +3451,282 @@ function App() {
     memories: [],
     handoffs: []
   });
+  const topologyRef = useRef(null);
+  const poolNodeRefs = useRef({});
+  const stageQueueRef = useRef([]);
+  const stageReplayIdxRef = useRef(0);
+  const stageAbsorbTimerRef = useRef(null);
+  const [vaultStage, setVaultStage] = useState(null);
+  const [stageStep, setStageStep] = useState(0);
+  const [stageHovered, setStageHovered] = useState(false);
+  const [stagePinned, setStagePinned] = useState(false);
+  const [absorbedPool, setAbsorbedPool] = useState('');
+  const measurePoolAnchor = useCallback(poolKey => {
+    const topo = topologyRef.current;
+    const node = poolNodeRefs.current && poolNodeRefs.current[poolKey];
+    if (!topo || !node) {
+      return {
+        top: 24,
+        rightOffset: 240,
+        arrowTop: 56,
+        width: 440,
+        compact: true
+      };
+    }
+    const topoRect = topo.getBoundingClientRect();
+    const nodeRect = node.getBoundingClientRect();
+    const compact = topoRect.width < 760;
+    if (compact) {
+      return {
+        top: 8,
+        rightOffset: 0,
+        arrowTop: 40,
+        width: topoRect.width,
+        compact: true
+      };
+    }
+    const relCenterY = nodeRect.top - topoRect.top + nodeRect.height / 2;
+    const estHeight = 296;
+    const maxTop = Math.max(8, topoRect.height - estHeight - 8);
+    const top = Math.max(8, Math.min(maxTop, Math.round(relCenterY - estHeight * 0.42)));
+    const arrowTop = Math.max(28, Math.min(estHeight - 36, Math.round(relCenterY - top)));
+    const rightOffset = Math.round(nodeRect.width + 18);
+    const maxAvailW = Math.max(300, Math.round(topoRect.width - nodeRect.width - 34));
+    const width = Math.min(470, maxAvailW);
+    return {
+      top,
+      rightOffset,
+      arrowTop,
+      width,
+      compact: false
+    };
+  }, []);
+  const buildStagePayload = useCallback((entry, preview, opts) => {
+    const cached = entry.id && livePreviewCacheRef.current[entry.id] || null;
+    const finalPreview = preview || cached || null;
+    if (entry.id && preview) {
+      livePreviewCacheRef.current[entry.id] = preview;
+    }
+    const meta = resolveLiveCardMeta(entry, finalPreview);
+    let pv = {
+      ...(meta.preview || {})
+    };
+    if (!finalPreview && entry.decision !== 'deny') {
+      const cat = liveCatalogRef.current || {};
+      if (entry.target_type === 'memory' && Array.isArray(cat.memories)) {
+        const hitMem = cat.memories.find(m => m.slug === entry.target_name || m.id === entry.target_name);
+        if (hitMem) {
+          pv = {
+            ...pv,
+            title: hitMem.title || pv.title,
+            subtitle: hitMem.slug + (hitMem.category ? ' · ' + hitMem.category : ''),
+            snippet: pv.snippet || hitMem.summary || '',
+            target_id: hitMem.id
+          };
+        }
+      } else if (entry.target_type === 'handoff' && Array.isArray(cat.handoffs)) {
+        const hitH = cat.handoffs.find(h => h.project === entry.target_name || h.id === entry.target_name);
+        if (hitH) {
+          const hLines = [];
+          if (hitH.summary) hLines.push('摘要: ' + hitH.summary.slice(0, 84));
+          (hitH.done || []).slice(0, 3).forEach(x => hLines.push('✓ ' + String(x).slice(0, 84)));
+          (hitH.next_steps || []).slice(0, 2).forEach(x => hLines.push('→ ' + String(x).slice(0, 84)));
+          pv = {
+            ...pv,
+            title: hitH.title || pv.title,
+            subtitle: hitH.project + (hitH.branch ? ' · ' + hitH.branch : ''),
+            snippet: pv.snippet || hitH.summary || '',
+            content_lines: pv.content_lines && pv.content_lines.length > 0 ? pv.content_lines : hLines,
+            target_id: hitH.id
+          };
+        }
+      }
+    }
+    const mode = resolveStageMode(entry);
+    const pool = mapAuditTargetPool(entry) || 'memory';
+    const uid = (entry.id || 'stage') + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+    return {
+      uid,
+      entry,
+      preview: pv,
+      tone: meta.tone,
+      icon: meta.icon,
+      mode,
+      pool,
+      phase: 'opening',
+      isReplay: !!(opts && opts.isReplay),
+      anchor: measurePoolAnchor(pool),
+      needsHydrate: !finalPreview && entry.decision !== 'deny' && entry.target_type === 'memory' && !!entry.target_name && entry.target_name !== '*'
+    };
+  }, [measurePoolAnchor]);
+  const hydrateStageMemoryIfNeeded = useCallback(item => {
+    if (!item || !item.needsHydrate) return;
+    const slugOrId = item.preview.target_id || item.entry.target_name;
+    if (!slugOrId) return;
+    api('/api/vault/memories/' + encodeURIComponent(slugOrId)).then(async full => {
+      if (!full || !full.id) return;
+      const lines = extractCleanLines(full.content || full.summary || '', 7);
+      let diffLines = item.preview.diff_lines;
+      let diffStats = item.preview.diff_stats;
+      if (item.mode === 'edit' && (!diffLines || diffLines.length === 0)) {
+        try {
+          const revs = await api('/api/vault/memories/' + encodeURIComponent(full.id) + '/revisions?limit=2');
+          if (Array.isArray(revs) && revs.length > 0 && revs[0].content) {
+            const d = computeQuickLineDiff(revs[0].content, full.content || '', 6);
+            if (d.lines.length > 0) {
+              diffLines = d.lines;
+              diffStats = d.stats || diffStats;
+            }
+          }
+        } catch (e) {}
+        if (!diffLines || diffLines.length === 0) {
+          diffLines = lines.slice(0, 5).map(t => ({
+            op: '+',
+            text: t
+          }));
+        }
+      }
+      setVaultStage(prev => {
+        if (!prev || prev.uid !== item.uid) return prev;
+        return {
+          ...prev,
+          needsHydrate: false,
+          preview: {
+            ...prev.preview,
+            title: full.title || prev.preview.title,
+            subtitle: full.slug + (full.category ? ' · ' + full.category : ''),
+            snippet: prev.preview.snippet || full.summary || '',
+            content_lines: prev.preview.content_lines && prev.preview.content_lines.length > 0 ? prev.preview.content_lines : lines,
+            diff_lines: prev.preview.diff_lines && prev.preview.diff_lines.length > 0 ? prev.preview.diff_lines : diffLines,
+            diff_stats: diffStats || prev.preview.diff_stats,
+            target_id: full.id
+          }
+        };
+      });
+    }).catch(() => {});
+  }, []);
+  const startStageItem = useCallback(item => {
+    if (!item) return;
+    const freshAnchor = measurePoolAnchor(item.pool);
+    const next = {
+      ...item,
+      anchor: freshAnchor,
+      phase: 'opening'
+    };
+    setStageStep(0);
+    setStagePinned(false);
+    setVaultStage(next);
+    triggerFlowPulse(item.entry, 12000);
+    hydrateStageMemoryIfNeeded(next);
+  }, [measurePoolAnchor, hydrateStageMemoryIfNeeded]);
+  const enqueueVaultStage = useCallback((entry, preview, opts) => {
+    if (!entry) return;
+    const force = !!(opts && opts.force);
+    const immediate = !!(opts && opts.immediate);
+    if (!force && !shouldAutoPopLiveEvent(entry)) return;
+    const item = buildStagePayload(entry, preview, opts);
+    if (immediate) {
+      stageQueueRef.current = [];
+      startStageItem(item);
+      return;
+    }
+    setVaultStage(cur => {
+      if (!cur) {
+        setTimeout(() => startStageItem(item), 0);
+        return null;
+      }
+      stageQueueRef.current = [...stageQueueRef.current.slice(-4), item];
+      return cur;
+    });
+  }, [buildStagePayload, startStageItem]);
+  const closeVaultStage = useCallback(() => {
+    setStagePinned(false);
+    setVaultStage(prev => prev && prev.phase !== 'closing' ? {
+      ...prev,
+      phase: 'closing'
+    } : prev);
+  }, []);
+  useEffect(() => {
+    if (!vaultStage) return;
+    if (vaultStage.phase === 'opening') {
+      const t = setTimeout(() => {
+        setVaultStage(prev => prev && prev.uid === vaultStage.uid && prev.phase === 'opening' ? {
+          ...prev,
+          phase: 'active'
+        } : prev);
+      }, 360);
+      return () => clearTimeout(t);
+    }
+    if (vaultStage.phase === 'closing') {
+      const closedPool = vaultStage.pool;
+      const t = setTimeout(() => {
+        setVaultStage(null);
+        setStageStep(0);
+        setStageHovered(false);
+        setStagePinned(false);
+        setAbsorbedPool(closedPool);
+        if (stageAbsorbTimerRef.current) clearTimeout(stageAbsorbTimerRef.current);
+        stageAbsorbTimerRef.current = setTimeout(() => setAbsorbedPool(''), 560);
+        if (stageQueueRef.current.length > 0) {
+          const nextItem = stageQueueRef.current.shift();
+          setTimeout(() => startStageItem(nextItem), 180);
+        } else {
+          setLiveFlowPulse(null);
+        }
+      }, 350);
+      return () => clearTimeout(t);
+    }
+    if (stageHovered || stagePinned) return;
+    if (vaultStage.phase === 'done') {
+      const holdMs = stageQueueRef.current.length > 0 ? 520 : 1050;
+      const t = setTimeout(() => {
+        setVaultStage(prev => prev && prev.uid === vaultStage.uid && prev.phase === 'done' ? {
+          ...prev,
+          phase: 'closing'
+        } : prev);
+      }, holdMs);
+      return () => clearTimeout(t);
+    }
+    const pv = vaultStage.preview || {};
+    const mode = vaultStage.mode;
+    const fast = stageQueueRef.current.length > 0;
+    let totalSteps = 4;
+    let stepMs = fast ? 360 : 540;
+    if (mode === 'read') {
+      const cnt = pv.content_lines && pv.content_lines.length || 4;
+      totalSteps = Math.max(3, Math.min(7, cnt));
+      stepMs = fast ? 360 : 560;
+    } else if (mode === 'edit') {
+      const cnt = pv.diff_lines && pv.diff_lines.length || 3;
+      totalSteps = Math.max(3, Math.min(6, cnt));
+      stepMs = fast ? 380 : 560;
+    } else if (mode === 'search') {
+      const cnt = pv.matches && pv.matches.length || 1;
+      totalSteps = 1 + Math.min(3, cnt);
+      stepMs = stageStep === 0 ? fast ? 520 : 760 : fast ? 320 : 440;
+    } else if (mode === 'gate') {
+      totalSteps = 4;
+      stepMs = fast ? 260 : 340;
+    } else if (mode === 'flag') {
+      totalSteps = 3;
+      stepMs = fast ? 380 : 520;
+    }
+    const t = setTimeout(() => {
+      if (stageStep + 1 >= totalSteps) {
+        setStageStep(totalSteps);
+        setVaultStage(prev => prev && prev.uid === vaultStage.uid && prev.phase === 'active' ? {
+          ...prev,
+          phase: 'done'
+        } : prev);
+      } else {
+        setStageStep(s => s + 1);
+      }
+    }, stepMs);
+    return () => clearTimeout(t);
+  }, [vaultStage, stageStep, stageHovered, stagePinned, startStageItem]);
+  useEffect(() => () => {
+    if (stageAbsorbTimerRef.current) clearTimeout(stageAbsorbTimerRef.current);
+  }, []);
   const toggleLiveToasts = useCallback(() => {
     setLiveToastsEnabled(prev => {
       const next = !prev;
@@ -2728,8 +3736,10 @@ function App() {
       if (!next) {
         setLiveToasts([]);
         setLiveOverflowCount(0);
+        stageQueueRef.current = [];
+        setVaultStage(null);
       }
-      message.info(next ? '已开启实时 Agent 操作浮窗' : '已静音实时操作浮窗（仍可在列表点击回放）');
+      message.info(next ? '已开启实时存储池弹出动画' : '已静音实时弹出动画（仍可点击列表行或回放查看）');
       return next;
     });
   }, []);
@@ -2890,7 +3900,7 @@ function App() {
     if (tt === 'ops' || tt === 'backup' || act.includes('backup') || act.includes('digest') || act.includes('docker') || act.includes('alert')) return 'ops_backup';
     return 'memory';
   };
-  const triggerFlowPulse = useCallback(entry => {
+  const triggerFlowPulse = useCallback((entry, durationMs) => {
     if (!entry) return;
     setLiveFlowPulse({
       id: entry.id || String(Date.now()),
@@ -2905,7 +3915,7 @@ function App() {
       at: entry.created_at || ''
     });
     if (pulseClearTimerRef.current) clearTimeout(pulseClearTimerRef.current);
-    pulseClearTimerRef.current = setTimeout(() => setLiveFlowPulse(null), 4000);
+    pulseClearTimerRef.current = setTimeout(() => setLiveFlowPulse(null), durationMs || 4000);
   }, []);
   const isMobile = useIsMobile();
   const [summary, setSummary] = useState(null);
@@ -3551,11 +4561,12 @@ function App() {
         if (ev.preview && entry.id) {
           livePreviewCacheRef.current[entry.id] = ev.preview;
         }
-        if (st.liveToastsEnabled) {
-          st.pushLiveToast(entry, ev.preview || null);
-        }
         if (st.viewMode === 'cockpit') {
-          st.triggerFlowPulse(entry);
+          if (st.liveToastsEnabled && shouldAutoPopLiveEvent(entry)) {
+            st.enqueueVaultStage(entry, ev.preview || null);
+          } else {
+            st.triggerFlowPulse(entry);
+          }
           if (!cockpitRefreshTimerRef.current) {
             cockpitRefreshTimerRef.current = setTimeout(() => {
               cockpitRefreshTimerRef.current = null;
@@ -3568,6 +4579,8 @@ function App() {
               }).catch(() => {});
             }, 4000);
           }
+        } else if (st.liveToastsEnabled) {
+          st.pushLiveToast(entry, ev.preview || null);
         }
         if (!matchAuditFilter(entry) && st.viewMode !== 'cockpit') return;
         setAuditLogs(prev => {
@@ -3800,6 +4813,7 @@ function App() {
     insightsDrawer,
     liveToastsEnabled,
     pushLiveToast,
+    enqueueVaultStage,
     triggerFlowPulse,
     loadSummary,
     loadServers,
@@ -4096,50 +5110,151 @@ function App() {
     }
   };
   const replayLatestAgentEvent = () => {
-    const candidate = auditLogs.find(e => shouldAutoPopLiveEvent(e)) || auditLogs[0];
-    if (!candidate) {
-      const demoEntry = {
-        id: 'demo-' + Date.now(),
-        actor_type: 'agent_token',
-        actor_name: 'antigravity-win',
-        action: 'mcp.upsert_memory',
-        target_type: 'memory',
-        target_name: 'dev-standard-index',
-        decision: 'allow',
-        reason: 'op=update bytes=2480 purpose=同步演示实时 Diff 动画效果',
-        created_at: new Date().toISOString()
-      };
-      const demoPreview = {
-        verb: '修改共享记忆',
-        title: '全局开发规范与跨 Agent 协作总纲',
-        subtitle: 'dev-standard-index · standard',
-        snippet: '实时操作预览演示：真实 Agent 调用将展示实际检索词、Top 命中与行级 Diff',
-        diff_stats: '+2 行 / -1 行',
-        diff_lines: [{
-          op: '-',
-          text: '- 检索词拆分仅支持单语精确匹配'
-        }, {
-          op: '+',
-          text: '+ 已升级混合中英文分词、同义词扩展与 SQLite 向量 RRF'
-        }, {
-          op: '+',
-          text: '+ 每次 Agent 检索/修改实时推送动画预览浮窗'
-        }],
-        badges: ['演示回放', '已留快照'],
-        duration_ms: 14
-      };
-      triggerFlowPulse(demoEntry);
-      pushLiveToast(demoEntry, demoPreview, {
+    const slots = [{
+      mode: 'read',
+      match: e => e.action === 'mcp.get_memory' && e.decision !== 'deny',
+      demo: {
+        entry: {
+          id: 'demo-read-' + Date.now(),
+          actor_type: 'agent_token',
+          actor_name: 'antigravity-win',
+          action: 'mcp.get_memory',
+          target_type: 'memory',
+          target_name: 'dev-standard-index',
+          decision: 'allow',
+          reason: '',
+          created_at: new Date().toISOString()
+        },
+        preview: {
+          verb: '读取共享记忆',
+          title: '全局开发规范与跨 Agent 协作总纲',
+          subtitle: 'dev-standard-index · standard',
+          content_lines: ['# 全局开发规范与跨 Agent 协作总纲', '1. 新会话开工先调 session_bootstrap 拉取接力棒与规范', '2. 源码与实机事实永远高于记忆，发现冲突立即 flag_memory', '3. 严禁把明文密码、Token、私钥写入共享记忆或代码仓库', '4. 阶段完成收尾前调用 save_handoff 保留最近 5 次时间线', '5. 长记忆先读大纲 outline_only 再按小节 section 精准拉取'],
+          badges: ['全文读取'],
+          duration_ms: 9
+        }
+      }
+    }, {
+      mode: 'edit',
+      match: e => (e.action === 'mcp.upsert_memory' || e.action === 'mcp.save_handoff') && e.decision !== 'deny',
+      demo: {
+        entry: {
+          id: 'demo-edit-' + Date.now(),
+          actor_type: 'agent_token',
+          actor_name: 'workbuddy-win',
+          action: 'mcp.upsert_memory',
+          target_type: 'memory',
+          target_name: 'dev-standard-index',
+          decision: 'allow',
+          reason: 'op=update bytes=2480 purpose=更新部署与实时检索约定',
+          created_at: new Date().toISOString()
+        },
+        preview: {
+          verb: '修改共享记忆',
+          title: '全局开发规范与跨 Agent 协作总纲',
+          subtitle: 'dev-standard-index · standard',
+          snippet: '更新部署与实时检索约定',
+          diff_stats: '+3 行 / -2 行',
+          diff_lines: [{
+            op: '-',
+            text: '旧配置：检索仅依赖单语 FTS5 精确命中'
+          }, {
+            op: '-',
+            text: '旧流程：变更后需手动刷新页面查看结果'
+          }, {
+            op: '+',
+            text: '新配置：混合中英文分词 + 同义词扩展 + SQLite 向量 RRF'
+          }, {
+            op: '+',
+            text: '新流程：/ws/vault-events 实时推送行级 Diff 与正文切片'
+          }, {
+            op: '+',
+            text: '视觉：从对应存储池原地弹出动画窗口，完成后自动缩回'
+          }],
+          badges: ['覆写更新', '已留快照'],
+          duration_ms: 16
+        }
+      }
+    }, {
+      mode: 'search',
+      match: e => e.action === 'mcp.search' && e.decision !== 'deny',
+      demo: {
+        entry: {
+          id: 'demo-search-' + Date.now(),
+          actor_type: 'agent_token',
+          actor_name: 'trae-cn-win',
+          action: 'mcp.search',
+          target_type: 'vault',
+          target_name: '代理链路 部署规范',
+          decision: 'allow',
+          reason: 'type=all hits=3',
+          created_at: new Date().toISOString()
+        },
+        preview: {
+          verb: '检索知识库',
+          query: '代理链路 部署规范',
+          hits_count: 3,
+          matches: [{
+            type: 'memory',
+            key: 'dev-standard-index',
+            title: '全局开发规范与跨 Agent 协作总纲',
+            reason: '精确命中'
+          }, {
+            type: 'memory',
+            key: 'proxy-chain-topology',
+            title: '多跳代理链路与节点拓扑说明',
+            reason: '同义词/拆词'
+          }, {
+            type: 'handoff',
+            key: 'server-status',
+            title: 'server-status 阶段交接接力棒',
+            reason: '语义向量'
+          }],
+          badges: ['精确命中'],
+          duration_ms: 11
+        }
+      }
+    }, {
+      mode: 'gate',
+      match: e => e.action === 'mcp.get_secret' || e.decision === 'deny',
+      demo: {
+        entry: {
+          id: 'demo-gate-' + Date.now(),
+          actor_type: 'agent_token',
+          actor_name: 'antigravity-win',
+          action: 'mcp.get_secret',
+          target_type: 'secret',
+          target_name: 'dev_api_token',
+          decision: 'allow',
+          reason: 'env=dev purpose=本地联调测试',
+          created_at: new Date().toISOString()
+        },
+        preview: {
+          verb: '读取加密密钥',
+          title: '开发环境联调令牌',
+          subtitle: 'dev_api_token · api_key',
+          snippet: '本地联调测试（仅演示安全闸门，全程零明文）',
+          badges: ['dev', '零明文脱敏'],
+          duration_ms: 7
+        }
+      }
+    }];
+    const slot = slots[stageReplayIdxRef.current % slots.length];
+    stageReplayIdxRef.current = (stageReplayIdxRef.current + 1) % slots.length;
+    const realHit = auditLogs.find(slot.match);
+    if (realHit) {
+      enqueueVaultStage(realHit, null, {
         force: true,
-        isReplay: true
+        isReplay: true,
+        immediate: true
       });
-      return;
+    } else {
+      enqueueVaultStage(slot.demo.entry, slot.demo.preview, {
+        force: true,
+        isReplay: true,
+        immediate: true
+      });
     }
-    triggerFlowPulse(candidate);
-    pushLiveToast(candidate, null, {
-      force: true,
-      isReplay: true
-    });
   };
   const openServerModal = (mode, record) => {
     setServerModal({
@@ -6878,15 +7993,15 @@ function App() {
       size: 6,
       wrap: true
     }, React.createElement(Tooltip, {
-      title: liveToastsEnabled ? 'Agent 操作共享记忆库时自动弹出右下角实时动画浮窗（点击静音）' : '实时操作动画浮窗已静音（点击重新开启）'
+      title: liveToastsEnabled ? 'Agent 操作时从对应存储池弹出动画窗口（点击静音）' : '实时弹出动画已静音（点击重新开启）'
     }, React.createElement(Button, {
       size: "small",
       className: 'live-toggle-btn' + (liveToastsEnabled ? ' is-on' : ''),
       onClick: toggleLiveToasts
     }, React.createElement("span", {
       className: 'live-toggle-dot' + (liveToastsEnabled ? ' is-on' : '')
-    }), React.createElement("span", null, liveToastsEnabled ? '实时浮窗' : '浮窗静音'))), React.createElement(Tooltip, {
-      title: "\u7ACB\u5373\u56DE\u653E\u6700\u8FD1\u4E00\u6B21 Agent \u64CD\u4F5C\u52A8\u753B\u6D6E\u7A97"
+    }), React.createElement("span", null, liveToastsEnabled ? '实况动效' : '动效静音'))), React.createElement(Tooltip, {
+      title: "\u8FDE\u7EED\u70B9\u51FB\u8F6E\u64AD\u6F14\u793A\uFF1A\u9010\u884C\u9605\u8BFB \u2192 Diff \u4FEE\u6539 \u2192 \u68C0\u7D22\u626B\u63CF \u2192 \u5B89\u5168\u95F8\u95E8"
     }, React.createElement(Button, {
       size: "small",
       icon: React.createElement(UIIcon, {
@@ -6909,7 +8024,8 @@ function App() {
       size: "small",
       onClick: () => switchViewMode('manage')
     }, "\u5207\u5230\u7BA1\u7406\u89C6\u56FE"))), React.createElement("div", {
-      className: "ck-topology"
+      className: "ck-topology",
+      ref: topologyRef
     }, React.createElement("div", {
       className: "ck-col-stack"
     }, React.createElement("div", {
@@ -7061,23 +8177,333 @@ function App() {
       className: "ck-col-stack"
     }, React.createElement("div", {
       className: "ck-col-tag"
-    }, React.createElement("span", null, "03 \xB7 \u5B58\u50A8\u6C60\u4E0E\u51FA\u53E3"), React.createElement("span", null, "\u70B9\u51FB\u76F4\u8FBE")), pools.map(pool => React.createElement("div", {
-      key: pool.key,
-      className: 'ck-node' + (pulse && pulse.pool === pool.key ? ' ' + pulseStateCls : ''),
-      onClick: pool.onClick
-    }, React.createElement("div", {
-      className: "ck-node-head"
-    }, React.createElement("span", null, React.createElement(UIIcon, {
-      name: pool.icon,
-      style: {
-        marginRight: 6,
-        color: 'var(--color-text-secondary)'
+    }, React.createElement("span", null, "03 \xB7 \u5B58\u50A8\u6C60\u4E0E\u51FA\u53E3"), React.createElement("span", null, "\u70B9\u51FB\u76F4\u8FBE")), pools.map(pool => {
+      const isStageSource = !!(vaultStage && vaultStage.pool === pool.key && vaultStage.phase !== 'closing');
+      const isAbsorbed = absorbedPool === pool.key;
+      return React.createElement("div", {
+        key: pool.key,
+        ref: el => {
+          poolNodeRefs.current[pool.key] = el;
+        },
+        className: 'ck-node' + (pulse && pulse.pool === pool.key ? ' ' + pulseStateCls : '') + (isStageSource ? ' is-stage-open' : '') + (isAbsorbed ? ' is-absorbed' : ''),
+        onClick: pool.onClick
+      }, React.createElement("div", {
+        className: "ck-node-head"
+      }, React.createElement("span", null, React.createElement(UIIcon, {
+        name: pool.icon,
+        style: {
+          marginRight: 6,
+          color: 'var(--color-text-secondary)'
+        }
+      }), pool.name), React.createElement("span", {
+        className: "ck-num-pill"
+      }, isStageSource ? '展开中' : pool.metric)), React.createElement("div", {
+        className: "ck-node-meta"
+      }, React.createElement("span", null, pool.sub)));
+    })), vaultStage && (() => {
+      const stg = vaultStage;
+      const ev = stg.entry || {};
+      const pv = stg.preview || {};
+      const anc = stg.anchor || {
+        top: 24,
+        rightOffset: 240,
+        arrowTop: 56,
+        width: 440,
+        compact: false
+      };
+      const act = ev.action || '';
+      const isDeny = ev.decision === 'deny';
+      const mode = stg.mode;
+      const isDone = stg.phase === 'done' || stg.phase === 'closing';
+      const targetRef = pv.target_id || ev.target_name;
+      const isMemoryOp = act === 'mcp.get_memory' || act === 'mcp.upsert_memory' || act === 'mcp.flag_memory';
+      const isHandoffOp = act === 'mcp.save_handoff' || act === 'mcp.get_handoff';
+      const isServerOp = act === 'mcp.get_server';
+      const isPromptOp = act === 'mcp.prompts_get' || act === 'mcp.get_prompt';
+      const queueLen = stageQueueRef.current.length;
+      let readLines = Array.isArray(pv.content_lines) && pv.content_lines.length > 0 ? pv.content_lines.slice(0, 7) : [];
+      if (mode === 'read' && readLines.length === 0) {
+        const fallbackText = pv.snippet || pv.subtitle || ev.target_name || '正在读取记忆条目内容...';
+        const segs = String(fallbackText).split(/[。；;\n]+/).map(x => x.trim()).filter(Boolean);
+        readLines = segs.length >= 2 ? segs.slice(0, 6) : [`标题：${pv.title || ev.target_name || '-'}`, `路径：${pv.subtitle || ev.target_type || 'vault'}`, fallbackText];
       }
-    }), pool.name), React.createElement("span", {
-      className: "ck-num-pill"
-    }, pool.metric)), React.createElement("div", {
-      className: "ck-node-meta"
-    }, React.createElement("span", null, pool.sub))))))), React.createElement("div", {
+      let diffLines = Array.isArray(pv.diff_lines) && pv.diff_lines.length > 0 ? pv.diff_lines.slice(0, 6) : [];
+      if (mode === 'edit' && diffLines.length === 0) {
+        diffLines = [{
+          op: '+',
+          text: pv.title || ev.target_name || '更新共享记忆内容'
+        }, ...(pv.snippet ? [{
+          op: '+',
+          text: pv.snippet
+        }] : []), {
+          op: '+',
+          text: '已生成版本快照并同步至全量检索索引'
+        }];
+      }
+      const matches = Array.isArray(pv.matches) ? pv.matches.slice(0, 3) : [];
+      const badges = Array.isArray(pv.badges) ? pv.badges.slice(0, 3) : [];
+      const gateSteps = isDeny ? ['Token 鉴权校验', 'Scope 权限核验', '环境/白名单闸门', '触发安全拦截'] : ['Token 鉴权通过', 'Scope 权限放行', '环境白名单校验', '零明文加密脱敏'];
+      let statusLabel = '处理中';
+      if (stg.phase === 'opening') {
+        statusLabel = `从「${STAGE_POOL_NAMES[stg.pool] || '存储池'}」打开...`;
+      } else if (stg.phase === 'closing') {
+        statusLabel = '正在收合归档...';
+      } else if (isDone) {
+        statusLabel = isDeny ? '安全闸门已拦截' : mode === 'read' ? '✓ 阅读完成' : mode === 'edit' ? '✓ 写入并留存快照' : mode === 'search' ? pv.hits_count === 0 ? '检索完毕 · 0 命中' : `✓ 锁定 ${pv.hits_count || matches.length} 条命中` : '✓ 校验完成';
+      } else if (mode === 'read') {
+        statusLabel = `正在逐行阅读 · ${Math.min(stageStep + 1, readLines.length)}/${readLines.length} 行`;
+      } else if (mode === 'edit') {
+        const curLine = diffLines[Math.min(stageStep, diffLines.length - 1)];
+        statusLabel = curLine && curLine.op === '-' ? `正在划除旧行 · ${stageStep + 1}/${diffLines.length}` : `正在写入变更 · ${Math.min(stageStep + 1, diffLines.length)}/${diffLines.length}`;
+      } else if (mode === 'search') {
+        statusLabel = stageStep === 0 ? '正在扫描 FTS5 · 同义词 · 向量索引...' : `已锁定第 ${Math.min(stageStep, Math.max(1, matches.length))} 条匹配`;
+      } else if (mode === 'gate') {
+        statusLabel = gateSteps[Math.min(stageStep, gateSteps.length - 1)];
+      } else if (mode === 'flag') {
+        statusLabel = stageStep === 0 ? '定位目标记忆...' : stageStep === 1 ? '加盖存疑吹哨标记...' : '记录核实证据...';
+      }
+      const stageStyle = anc.compact ? {
+        '--vs-origin-x': '50%',
+        '--vs-origin-y': '0%'
+      } : {
+        top: anc.top + 'px',
+        right: anc.rightOffset + 'px',
+        width: anc.width + 'px',
+        '--vs-origin-x': 'calc(100% + 22px)',
+        '--vs-origin-y': anc.arrowTop + 'px',
+        '--vs-arrow-top': anc.arrowTop + 'px'
+      };
+      return React.createElement("div", {
+        key: stg.uid,
+        className: 'vault-stage tone-' + stg.tone + ' phase-' + stg.phase + ' mode-' + mode + (anc.compact ? ' is-compact' : '') + (stagePinned ? ' is-pinned' : '') + (isDeny && stg.phase === 'active' && stageStep >= 3 ? ' is-shake' : ''),
+        style: stageStyle,
+        onMouseEnter: () => setStageHovered(true),
+        onMouseLeave: () => setStageHovered(false)
+      }, !anc.compact && React.createElement("div", {
+        className: "vs-pointer",
+        "aria-hidden": "true"
+      }), React.createElement("div", {
+        className: "vs-accent"
+      }, React.createElement("div", {
+        className: "vs-accent-sheen"
+      })), React.createElement("div", {
+        className: "vs-hd"
+      }, React.createElement("div", {
+        className: "vs-hd-left"
+      }, React.createElement("span", {
+        className: "live-sonar-wrap"
+      }, React.createElement("span", {
+        className: "live-sonar-ring"
+      }), React.createElement("span", {
+        className: "live-sonar-dot"
+      })), React.createElement("span", {
+        className: "live-actor-pill",
+        title: ev.actor_name
+      }, ev.actor_name || 'Agent'), React.createElement("span", {
+        className: "vs-verb"
+      }, React.createElement(UIIcon, {
+        name: stg.icon,
+        style: {
+          fontSize: 12,
+          opacity: 0.85
+        }
+      }), React.createElement("span", null, pv.verb || act))), React.createElement("div", {
+        className: "vs-hd-right"
+      }, typeof pv.duration_ms === 'number' && pv.duration_ms >= 0 && !isDeny && React.createElement("span", {
+        className: "live-meta-chip mono"
+      }, pv.duration_ms, "ms"), queueLen > 0 && React.createElement("span", {
+        className: "live-meta-chip"
+      }, "\u961F\u5217 +", queueLen), React.createElement(Tooltip, {
+        title: stagePinned ? '取消钉住（恢复自动缩回）' : '钉住窗口（不自动缩回）'
+      }, React.createElement("button", {
+        type: "button",
+        className: 'live-icon-btn' + (stagePinned ? ' is-active' : ''),
+        onClick: () => setStagePinned(p => !p)
+      }, React.createElement(UIIcon, {
+        name: "PushpinOutlined"
+      }))), React.createElement(Tooltip, {
+        title: "\u7ACB\u523B\u7F29\u56DE\u5B58\u50A8\u6C60"
+      }, React.createElement("button", {
+        type: "button",
+        className: "live-icon-btn",
+        onClick: closeVaultStage
+      }, React.createElement(UIIcon, {
+        name: "CloseOutlined"
+      }))))), React.createElement("div", {
+        className: "vs-subbar"
+      }, React.createElement("div", {
+        className: "vs-doc-meta"
+      }, React.createElement("span", {
+        className: "vs-doc-title",
+        title: pv.title || pv.query || ev.target_name
+      }, mode === 'search' ? `检索：“${pv.query || ev.target_name || ''}”` : pv.title || ev.target_name || '-'), pv.diff_stats && React.createElement("span", {
+        className: "live-diff-stat"
+      }, pv.diff_stats)), React.createElement("div", {
+        className: "vs-status-row"
+      }, React.createElement("span", {
+        className: 'vs-status-pill' + (isDone ? isDeny ? ' is-deny' : ' is-done' : '')
+      }, statusLabel), badges.map((b, bi) => React.createElement("span", {
+        key: bi,
+        className: "live-badge"
+      }, b)))), React.createElement("div", {
+        className: "vs-body"
+      }, mode === 'read' && React.createElement("div", {
+        className: "vs-reader",
+        role: "region",
+        "aria-label": "\u9010\u884C\u9605\u8BFB\u89C6\u56FE"
+      }, readLines.map((ln, li) => {
+        const isCurrent = stg.phase === 'active' && li === stageStep;
+        const isRead = isDone || stg.phase === 'active' && li < stageStep;
+        return React.createElement("div", {
+          key: li,
+          className: 'vs-read-line' + (isCurrent ? ' is-reading' : isRead ? ' is-read' : ' is-pending')
+        }, React.createElement("span", {
+          className: "vs-line-no mono"
+        }, String(li + 1).padStart(2, '0')), React.createElement("span", {
+          className: "vs-read-text"
+        }, ln, isCurrent && React.createElement("span", {
+          className: "vs-read-caret"
+        })), isCurrent && React.createElement("span", {
+          className: "vs-read-sweep",
+          "aria-hidden": "true"
+        }), isRead && !isCurrent && React.createElement("span", {
+          className: "vs-read-check"
+        }, "\u2713"));
+      })), mode === 'edit' && React.createElement("div", {
+        className: "vs-editor",
+        role: "region",
+        "aria-label": "\u5B9E\u65F6\u53D8\u66F4\u89C6\u56FE"
+      }, pv.snippet && React.createElement("div", {
+        className: "vs-edit-reason"
+      }, "\u53D8\u66F4\u8BF4\u660E\uFF1A", pv.snippet), React.createElement("div", {
+        className: "vs-diff-stream"
+      }, diffLines.map((dl, di) => {
+        const isDel = dl.op === '-';
+        const reached = isDone || stg.phase === 'active' && di <= stageStep;
+        const isCurrent = stg.phase === 'active' && di === stageStep;
+        const visible = isDel ? true : reached;
+        return React.createElement("div", {
+          key: di,
+          className: 'vs-diff-row ' + (isDel ? 'is-del' : 'is-add') + (reached ? ' is-applied' : ' is-waiting') + (isCurrent ? ' is-typing' : '') + (!visible ? ' is-hidden' : '')
+        }, React.createElement("span", {
+          className: "vs-diff-gutter mono"
+        }, dl.op || '+'), React.createElement("span", {
+          className: "vs-diff-content"
+        }, React.createElement("span", {
+          className: "vs-diff-inner"
+        }, dl.text), !isDel && isCurrent && React.createElement("span", {
+          className: "vs-write-caret"
+        })));
+      }))), mode === 'search' && React.createElement("div", {
+        className: "vs-search-stage"
+      }, React.createElement("div", {
+        className: "vs-search-bar"
+      }, React.createElement(UIIcon, {
+        name: "SearchOutlined",
+        style: {
+          fontSize: 12,
+          color: 'var(--vs-accent)'
+        }
+      }), React.createElement("span", {
+        className: "vs-search-typed"
+      }, pv.query || ev.target_name || '*'), stg.phase === 'active' && stageStep === 0 && React.createElement("span", {
+        className: "vs-read-caret"
+      }), typeof pv.hits_count === 'number' && (isDone || stageStep >= 1) && React.createElement("span", {
+        className: 'live-hits-pill' + (pv.hits_count === 0 ? ' is-zero' : '')
+      }, pv.hits_count === 0 ? '0 命中' : `命中 ${pv.hits_count} 条`)), React.createElement("div", {
+        className: 'vs-scan-track' + (stg.phase === 'active' && stageStep === 0 ? ' is-scanning' : '')
+      }, React.createElement("div", {
+        className: "vs-scan-beam"
+      })), matches.length > 0 ? React.createElement("div", {
+        className: "vs-search-hits"
+      }, matches.map((m, mi) => {
+        const locked = isDone || stg.phase === 'active' && stageStep >= mi + 1;
+        return React.createElement("button", {
+          key: (m.key || '') + '-' + mi,
+          type: "button",
+          className: 'vs-hit-item' + (locked ? ' is-locked' : ' is-dim'),
+          onClick: () => openLiveTarget(m.type || 'memory', m.key)
+        }, React.createElement("span", {
+          className: "live-match-type"
+        }, m.type || 'mem'), React.createElement("span", {
+          className: "live-match-title"
+        }, m.title || m.key), m.reason && React.createElement("span", {
+          className: "live-match-reason"
+        }, m.reason));
+      })) : React.createElement("div", {
+        className: "vs-empty-hit"
+      }, stg.phase === 'active' && stageStep === 0 ? '正在比对 FTS5 索引与同义词表...' : pv.hits_count === 0 ? '未命中任何记忆条目，可一键补充同义词或绑定别名' : '已完成索引检索')), mode === 'gate' && React.createElement("div", {
+        className: "vs-gate-stage"
+      }, React.createElement("div", {
+        className: "vs-gate-grid"
+      }, gateSteps.map((label, gi) => {
+        const active = isDone || stg.phase === 'active' && gi <= stageStep;
+        const failed = isDeny && gi === gateSteps.length - 1 && active;
+        return React.createElement("div", {
+          key: gi,
+          className: 'vs-gate-step' + (failed ? ' is-fail' : active ? ' is-pass' : '')
+        }, React.createElement("span", {
+          className: "vs-gate-dot"
+        }, failed ? '×' : active ? '✓' : gi + 1), React.createElement("span", null, label));
+      })), React.createElement("div", {
+        className: 'vs-cipher-box' + (isDeny ? ' is-deny' : '')
+      }, React.createElement("span", {
+        className: "mono"
+      }, isDeny ? `拒绝原因：${pv.snippet || ev.reason || '策略拦截'}` : '••••••••••••••  [零明文安全脱敏]'))), mode === 'flag' && React.createElement("div", {
+        className: "vs-flag-stage"
+      }, React.createElement("div", {
+        className: 'vs-flag-banner' + (isDone || stageStep >= 1 ? ' is-stamped' : '')
+      }, React.createElement(UIIcon, {
+        name: "FlagOutlined"
+      }), React.createElement("span", null, pv.snippet || ev.reason || '标记为存疑待复核')), diffLines.length > 0 && React.createElement("div", {
+        className: "vs-diff-stream"
+      }, diffLines.map((dl, di) => React.createElement("div", {
+        key: di,
+        className: 'vs-diff-row is-applied ' + (dl.op === '-' ? 'is-del' : 'is-add')
+      }, React.createElement("span", {
+        className: "vs-diff-gutter mono"
+      }, dl.op), React.createElement("span", {
+        className: "vs-diff-content"
+      }, React.createElement("span", {
+        className: "vs-diff-inner"
+      }, dl.text))))))), React.createElement("div", {
+        className: "vs-ft"
+      }, React.createElement("span", {
+        className: "vs-ft-origin mono"
+      }, STAGE_POOL_NAMES[stg.pool] || '知识库', " \xB7 ", fmtClockTime(ev.created_at), stagePinned ? ' · 已钉住' : stageHovered ? ' · 悬停暂停' : ''), React.createElement("span", {
+        className: "live-ft-actions"
+      }, mode === 'search' && pv.hits_count === 0 && React.createElement("button", {
+        type: "button",
+        className: "live-link-btn is-primary",
+        onClick: () => openInsightsDrawer(30, 'synonyms')
+      }, "\u8865\u540C\u4E49\u8BCD \u2192"), isMemoryOp && !isDeny && targetRef && React.createElement("button", {
+        type: "button",
+        className: "live-link-btn is-primary",
+        onClick: () => openLiveTarget('memory', targetRef)
+      }, "\u6253\u5F00\u8BB0\u5FC6"), act === 'mcp.upsert_memory' && !isDeny && targetRef && React.createElement("button", {
+        type: "button",
+        className: "live-link-btn",
+        onClick: () => openLiveTarget('memory', targetRef, {
+          diff: true
+        })
+      }, "\u7248\u672C\u5BF9\u6BD4"), isHandoffOp && !isDeny && targetRef && React.createElement("button", {
+        type: "button",
+        className: "live-link-btn is-primary",
+        onClick: () => openLiveTarget('handoff', targetRef)
+      }, "\u67E5\u770B\u63A5\u529B\u68D2"), isServerOp && !isDeny && targetRef && React.createElement("button", {
+        type: "button",
+        className: "live-link-btn is-primary",
+        onClick: () => openLiveTarget('server', targetRef)
+      }, "\u67E5\u770B\u8D44\u4EA7"), isPromptOp && !isDeny && targetRef && React.createElement("button", {
+        type: "button",
+        className: "live-link-btn is-primary",
+        onClick: () => openLiveTarget('prompt', targetRef)
+      }, "\u67E5\u770B\u6A21\u677F"), React.createElement("button", {
+        type: "button",
+        className: "live-link-btn",
+        onClick: () => setCockpitEventModal(ev)
+      }, "\u5BA1\u8BA1"))));
+    })())), React.createElement("div", {
       className: "ck-bottom"
     }, React.createElement("div", {
       className: "ck-panel"
@@ -7120,13 +8546,11 @@ function App() {
     }, filteredFeed.map(ev => React.createElement("div", {
       key: ev.id,
       className: 'ck-feed-item' + (pulse && pulse.id === ev.id ? ' is-selected' : ''),
-      onClick: () => {
-        triggerFlowPulse(ev);
-        pushLiveToast(ev, null, {
-          force: true,
-          isReplay: true
-        });
-      }
+      onClick: () => enqueueVaultStage(ev, null, {
+        force: true,
+        isReplay: true,
+        immediate: true
+      })
     }, React.createElement("span", {
       className: "mono",
       style: {
@@ -13246,7 +14670,7 @@ function App() {
     }
   }, React.createElement("li", null, "\u4E0A\u62A5\u7528 Agent \u4EE4\u724C\uFF08\u9700 memory:write\uFF09\uFF0C\u5931\u8D25\u9ED8\u8BA4\u9759\u9ED8\u8FD4\u56DE 0\uFF0C\u7EDD\u4E0D\u963B\u585E IDE \u9000\u51FA\u3002"), React.createElement("li", null, "\u8FDC\u7AEF\u4E0D\u53EF\u8FBE\u65F6\u5199\u672C\u5730 ", React.createElement("span", {
     className: "mono"
-  }, "~/.home-vault/inbox-fallback.jsonl"), "\uFF0C\u6062\u590D\u540E\u53EF\u8865\u6295\u3002"), React.createElement("li", null, "\u540C\u4E00 session + \u540C\u4E00\u4E8B\u4EF6\u91CD\u590D\u89E6\u53D1\u53EA\u66F4\u65B0\u4E00\u6761\uFF0C\u4E0D\u4F1A\u5237\u5C4F\u3002"))), auth.ok && canView && liveToasts.length > 0 && React.createElement("div", {
+  }, "~/.home-vault/inbox-fallback.jsonl"), "\uFF0C\u6062\u590D\u540E\u53EF\u8865\u6295\u3002"), React.createElement("li", null, "\u540C\u4E00 session + \u540C\u4E00\u4E8B\u4EF6\u91CD\u590D\u89E6\u53D1\u53EA\u66F4\u65B0\u4E00\u6761\uFF0C\u4E0D\u4F1A\u5237\u5C4F\u3002"))), auth.ok && canView && viewMode !== 'cockpit' && liveToasts.length > 0 && React.createElement("div", {
     className: 'live-dock' + (liveDockHovered ? ' is-hovered' : ''),
     onMouseEnter: () => setLiveDockHovered(true),
     onMouseLeave: () => setLiveDockHovered(false),

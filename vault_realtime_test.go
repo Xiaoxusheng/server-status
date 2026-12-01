@@ -329,6 +329,16 @@ func TestVaultRealtimeLivePreviewAndSecretRedaction(t *testing.T) {
 		t.Fatalf("search preview 不符预期: %+v", evSearch.Preview)
 	}
 
+	// 2b. get_memory（验证逐行阅读预览 ContentLines）
+	rawGet, _ := json.Marshal(map[string]interface{}{"slug": "live-diff-demo"})
+	if res := execMCPGetMemory(context.Background(), rawGet, tok, "127.0.0.1"); res.IsError {
+		t.Fatalf("get_memory failed: %+v", res)
+	}
+	evGet, _ := nextAuditFrame("mcp.get_memory")
+	if evGet.Preview == nil || len(evGet.Preview.ContentLines) < 3 {
+		t.Fatalf("get_memory preview 应携带正文行用于逐行阅读动画: %+v", evGet.Preview)
+	}
+
 	// 3. get_secret（核心安全红线：实时帧严禁出现任何密钥明文！）
 	const secretPlain = "SUPER_SECRET_NEVER_IN_WS_FRAME_987654321"
 	if _, err := st.CreateSecret(VaultSecretInput{
@@ -346,8 +356,8 @@ func TestVaultRealtimeLivePreviewAndSecretRedaction(t *testing.T) {
 		t.Fatalf("get_secret failed: %+v", res)
 	}
 	evSec, rawSecFrame := nextAuditFrame("mcp.get_secret")
-	if evSec.Preview == nil || evSec.Preview.Verb != "读取加密密钥" {
-		t.Fatalf("get_secret preview 不符预期: %+v", evSec.Preview)
+	if evSec.Preview == nil || evSec.Preview.Verb != "读取加密密钥" || len(evSec.Preview.ContentLines) != 0 {
+		t.Fatalf("get_secret preview 不符预期或误带正文行: %+v", evSec.Preview)
 	}
 	if strings.Contains(rawSecFrame, secretPlain) {
 		t.Fatalf("严重安全漏洞：/ws/vault-events 实时帧中泄露了密钥明文！")

@@ -1484,14 +1484,28 @@ func execMCPGetServer(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 	if sv.Region != "" {
 		sub += " · " + sv.Region
 	}
+	svLines := []string{
+		fmt.Sprintf("SSH: %s@%s:%d", sv.SSHUser, sv.Host, sv.Port),
+	}
+	if sv.ProxyJump != "" {
+		svLines = append(svLines, "跳板链路: "+sv.ProxyJump)
+	}
+	if len(sv.RoleTags) > 0 {
+		svLines = append(svLines, "角色标签: "+strings.Join(sv.RoleTags, " · "))
+	}
+	for i := 0; i < len(sv.Services) && len(svLines) < 6; i++ {
+		svc := sv.Services[i]
+		svLines = append(svLines, fmt.Sprintf("服务: %s (%s)", svc.Name, svc.Port))
+	}
 	preview := &VaultLivePreview{
-		Verb:       "读取服务器资产",
-		Title:      sv.Name,
-		Subtitle:   sub,
-		Snippet:    vaultPreviewSnippet(sv.Notes, 140),
-		Badges:     []string{fmt.Sprintf("%d 项服务", len(sv.Services))},
-		TargetID:   sv.ID,
-		DurationMs: time.Since(start).Milliseconds(),
+		Verb:         "读取服务器资产",
+		Title:        sv.Name,
+		Subtitle:     sub,
+		Snippet:      vaultPreviewSnippet(sv.Notes, 140),
+		ContentLines: svLines,
+		Badges:       []string{fmt.Sprintf("%d 项服务", len(sv.Services))},
+		TargetID:     sv.ID,
+		DurationMs:   time.Since(start).Milliseconds(),
 	}
 	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.get_server", "server", sv.Alias, "allow", "", false, preview)
 	return mcpToolJSON(sv, false)
@@ -1642,22 +1656,32 @@ func buildMCPMemoryPayload(slug string, outlineOnly bool, secQuery string, inclu
 	}
 	readBadges := make([]string, 0, 3)
 	var readSnippet string
+	var readLines []string
 	switch {
 	case outlineOnly:
 		readBadges = append(readBadges, "目录大纲")
 		if len(sections) > 0 {
 			heads := make([]string, 0, 4)
-			for i := 0; i < len(sections) && i < 4; i++ {
-				heads = append(heads, sections[i].Heading)
+			for i := 0; i < len(sections) && i < 7; i++ {
+				if i < 4 {
+					heads = append(heads, sections[i].Heading)
+				}
+				prefix := strings.Repeat("#", sections[i].Level)
+				if prefix == "" {
+					prefix = "##"
+				}
+				readLines = append(readLines, vaultTrimDiffLine(prefix+" "+sections[i].Heading, 88))
 			}
 			readSnippet = "章节：" + strings.Join(heads, " / ")
 		}
 	case matchedSection != "":
 		readBadges = append(readBadges, "按节读取")
 		readSnippet = vaultPreviewSnippet("["+matchedSection+"] "+m.Content, 170)
+		readLines = vaultBuildContentLinesPreview(m.Content, 7)
 	case truncatedGuard:
 		readBadges = append(readBadges, "超长护栏")
 		readSnippet = vaultPreviewSnippet(m.Content, 170)
+		readLines = vaultBuildContentLinesPreview(m.Content, 7)
 	default:
 		readBadges = append(readBadges, "全文读取")
 		if m.Summary != "" {
@@ -1665,6 +1689,7 @@ func buildMCPMemoryPayload(slug string, outlineOnly bool, secQuery string, inclu
 		} else {
 			readSnippet = vaultPreviewSnippet(m.Content, 170)
 		}
+		readLines = vaultBuildContentLinesPreview(m.Content, 7)
 	}
 	if redirectedFrom != "" {
 		readBadges = append(readBadges, "已重定向")
@@ -1674,13 +1699,14 @@ func buildMCPMemoryPayload(slug string, outlineOnly bool, secQuery string, inclu
 		memSub += " · " + m.Category
 	}
 	memPreview := &VaultLivePreview{
-		Verb:       "读取共享记忆",
-		Title:      m.Title,
-		Subtitle:   memSub,
-		Snippet:    readSnippet,
-		Badges:     readBadges,
-		TargetID:   m.ID,
-		DurationMs: time.Since(start).Milliseconds(),
+		Verb:         "读取共享记忆",
+		Title:        m.Title,
+		Subtitle:     memSub,
+		Snippet:      readSnippet,
+		ContentLines: readLines,
+		Badges:       readBadges,
+		TargetID:     m.ID,
+		DurationMs:   time.Since(start).Milliseconds(),
 	}
 	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.get_memory", "memory", m.Slug, "allow", modeReason, false, memPreview)
 
@@ -2146,14 +2172,29 @@ func execMCPGetHandoff(ctx context.Context, raw json.RawMessage, tok *VaultToken
 	if h.Branch != "" {
 		hSub += " · " + h.Branch
 	}
+	hLines := make([]string, 0, 6)
+	if h.Summary != "" {
+		hLines = append(hLines, "摘要: "+vaultPreviewSnippet(h.Summary, 84))
+	}
+	for i := 0; i < len(h.Done) && len(hLines) < 4; i++ {
+		if t := vaultPreviewSnippet(h.Done[i], 84); t != "" {
+			hLines = append(hLines, "✓ "+t)
+		}
+	}
+	for i := 0; i < len(h.NextSteps) && len(hLines) < 6; i++ {
+		if t := vaultPreviewSnippet(h.NextSteps[i], 84); t != "" {
+			hLines = append(hLines, "→ "+t)
+		}
+	}
 	hPreview := &VaultLivePreview{
-		Verb:       "读取任务接力棒",
-		Title:      h.Title,
-		Subtitle:   hSub,
-		Snippet:    vaultPreviewSnippet(h.Summary, 160),
-		Badges:     []string{h.Status, fmt.Sprintf("完成 %d · 待办 %d", len(h.Done), len(h.NextSteps))},
-		TargetID:   h.ID,
-		DurationMs: time.Since(start).Milliseconds(),
+		Verb:         "读取任务接力棒",
+		Title:        h.Title,
+		Subtitle:     hSub,
+		Snippet:      vaultPreviewSnippet(h.Summary, 160),
+		ContentLines: hLines,
+		Badges:       []string{h.Status, fmt.Sprintf("完成 %d · 待办 %d", len(h.Done), len(h.NextSteps))},
+		TargetID:     h.ID,
+		DurationMs:   time.Since(start).Milliseconds(),
 	}
 	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.get_handoff", "handoff", h.Project, "allow", reason, false, hPreview)
 	return mcpToolJSON(h, false)
@@ -2343,12 +2384,13 @@ func handleMCPPromptsGet(req *mcpRequest, tok *VaultToken, clientIP string) *mcp
 		desc = p.Title
 	}
 	pPreview := &VaultLivePreview{
-		Verb:       "调用 Prompt 模板",
-		Title:      p.Title,
-		Subtitle:   p.Name + " · " + p.Category,
-		Snippet:    vaultPreviewSnippet(desc, 150),
-		TargetID:   p.ID,
-		DurationMs: time.Since(start).Milliseconds(),
+		Verb:         "调用 Prompt 模板",
+		Title:        p.Title,
+		Subtitle:     p.Name + " · " + p.Category,
+		Snippet:      vaultPreviewSnippet(desc, 150),
+		ContentLines: vaultBuildContentLinesPreview(rendered, 6),
+		TargetID:     p.ID,
+		DurationMs:   time.Since(start).Milliseconds(),
 	}
 	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.prompts_get", "prompt", p.Name, "allow", "", false, pPreview)
 	return &mcpResponse{
@@ -2432,12 +2474,13 @@ func execMCPGetPrompt(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 		return mcpToolJSON(map[string]string{"error": err.Error()}, true)
 	}
 	pPreview := &VaultLivePreview{
-		Verb:       "调用 Prompt 模板",
-		Title:      p.Title,
-		Subtitle:   p.Name + " · " + p.Category,
-		Snippet:    vaultPreviewSnippet(p.Description, 150),
-		TargetID:   p.ID,
-		DurationMs: time.Since(start).Milliseconds(),
+		Verb:         "调用 Prompt 模板",
+		Title:        p.Title,
+		Subtitle:     p.Name + " · " + p.Category,
+		Snippet:      vaultPreviewSnippet(p.Description, 150),
+		ContentLines: vaultBuildContentLinesPreview(rendered, 6),
+		TargetID:     p.ID,
+		DurationMs:   time.Since(start).Milliseconds(),
 	}
 	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.get_prompt", "prompt", p.Name, "allow", "", false, pPreview)
 	return mcpToolJSON(map[string]interface{}{
