@@ -83,6 +83,13 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/vault/embedding/config", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultGetEmbeddingConfigHandler))))
 	mux.HandleFunc("PUT /api/vault/embedding/config", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultSaveEmbeddingConfigHandler))))
 	mux.HandleFunc("POST /api/vault/embedding/reindex", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultReindexEmbeddingHandler))))
+	mux.HandleFunc("GET /api/vault/graph", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultKnowledgeGraphHandler))))
+	mux.HandleFunc("GET /api/vault/distill/config", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultGetDistillConfigHandler))))
+	mux.HandleFunc("PUT /api/vault/distill/config", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultSaveDistillConfigHandler))))
+	mux.HandleFunc("GET /api/vault/distill/proposals", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultListDistillProposalsHandler))))
+	mux.HandleFunc("POST /api/vault/distill/run", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultRunDistillHandler))))
+	mux.HandleFunc("POST /api/vault/distill/proposals/{id}/approve", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultApproveDistillProposalHandler))))
+	mux.HandleFunc("POST /api/vault/distill/proposals/{id}/reject", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultRejectDistillProposalHandler))))
 	mux.HandleFunc("POST /api/vault/drift/scan", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDriftScanHandler))))
 	mux.HandleFunc("GET /api/vault/rules-bundle", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultRulesBundleHandler))))
 	mux.HandleFunc("PUT /api/vault/digest/config", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDigestConfigHandler))))
@@ -176,6 +183,8 @@ func vaultWriteStoreError(w http.ResponseWriter, err error) {
 	case errors.Is(err, vaultErrNotFound):
 		writeJSONError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, vaultErrConflict):
+		writeJSONError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, vaultErrVersionConflict):
 		writeJSONError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, vaultErrContentDrift):
 		writeJSONError(w, http.StatusConflict, err.Error())
@@ -1608,6 +1617,148 @@ func vaultReindexEmbeddingHandler(w http.ResponseWriter, r *http.Request) {
 	user, ip := vaultWebActor(r)
 	vaultStore.RecordAccessLog("web_user", user, ip, "embedding.reindex", "embedding", res.Model, "allow", fmt.Sprintf("indexed=%d skipped=%d failed=%d", res.Indexed, res.Skipped, res.Failed), true)
 	writeJSON(w, http.StatusOK, fmt.Sprintf("向量索引同步完成：新增/更新 %d，跳过 %d，失败 %d", res.Indexed, res.Skipped, res.Failed), res)
+}
+
+// ==================== 知识图谱 & LLM 自动蒸馏 ====================
+
+func vaultKnowledgeGraphHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	inc := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("include_archived")))
+	includeArchived := inc == "1" || inc == "true"
+	graph, err := vaultStore.BuildKnowledgeGraph(includeArchived)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "获取知识图谱成功", graph)
+}
+
+func vaultGetDistillConfigHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	writeJSON(w, http.StatusOK, "获取自动蒸馏配置成功", vaultStore.GetDistillConfig())
+}
+
+func vaultSaveDistillConfigHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var req VaultDistillConfigInput
+	if !vaultDecodeJSON(w, r, &req) {
+		return
+	}
+	cfg, err := vaultStore.SaveDistillConfig(req)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	user, ip := vaultWebActor(r)
+	vaultStore.RecordAccessLog("web_user", user, ip, "distill.config", "distill", cfg.Model, "allow", fmt.Sprintf("enabled=%v auto_daily=%v", cfg.Enabled, cfg.AutoDaily), true)
+	writeJSON(w, http.StatusOK, "已保存自动蒸馏配置", cfg)
+}
+
+func vaultListDistillProposalsHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	if status == "" {
+		status = "pending"
+	}
+	limit := 30
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 100 {
+			limit = n
+		}
+	}
+	items, err := vaultStore.ListDistillProposals(status, limit)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, "获取自动蒸馏待审卡片成功", map[string]interface{}{
+		"proposals": items,
+		"count":     len(items),
+		"config":    vaultStore.GetDistillConfig(),
+	})
+}
+
+func vaultRunDistillHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	var req struct {
+		Source string `json:"source"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
+	user, ip := vaultWebActor(r)
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+	res, err := vaultStore.RunDistillation(ctx, req.Source, user)
+	if err != nil {
+		if errors.Is(err, vaultErrInvalidArg) {
+			vaultWriteStoreError(w, err)
+			return
+		}
+		vaultStore.RecordAccessLog("web_user", user, ip, "distill.run", "distill", req.Source, "deny", err.Error(), true)
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	vaultStore.RecordAccessLog("web_user", user, ip, "distill.run", "distill", res.Source, "allow", fmt.Sprintf("in=%d created=%d skipped=%d", res.InputCount, res.CreatedCount, res.SkippedCount), true)
+	writeJSON(w, http.StatusOK, res.Message, res)
+}
+
+func vaultApproveDistillProposalHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	id := r.PathValue("id")
+	var req VaultDistillApproveInput
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, vaultMaxWebBodyBytes)).Decode(&req)
+	}
+	user, ip := vaultWebActor(r)
+	prop, mem, err := vaultStore.ApproveDistillProposal(id, req, user)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	vaultStore.RecordAccessLog("web_user", user, ip, "distill.approve", "memory", mem.Slug, "allow", fmt.Sprintf("proposal=%s op=%s", prop.ID, prop.Operation), true)
+	writeJSON(w, http.StatusOK, "已批准并写入正式记忆库", map[string]interface{}{
+		"proposal": prop,
+		"memory":   mem,
+	})
+}
+
+func vaultRejectDistillProposalHandler(w http.ResponseWriter, r *http.Request) {
+	recordAccess(r)
+	if !vaultRequireStore(w) {
+		return
+	}
+	id := r.PathValue("id")
+	var req struct {
+		Note string `json:"note"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req)
+	}
+	user, ip := vaultWebActor(r)
+	prop, err := vaultStore.RejectDistillProposal(id, req.Note, user)
+	if err != nil {
+		vaultWriteStoreError(w, err)
+		return
+	}
+	vaultStore.RecordAccessLog("web_user", user, ip, "distill.reject", "distill", prop.TargetSlug, "allow", fmt.Sprintf("proposal=%s", prop.ID), false)
+	writeJSON(w, http.StatusOK, "已驳回该待审卡片", prop)
 }
 
 // ==================== 实机端口漂移巡检 ====================

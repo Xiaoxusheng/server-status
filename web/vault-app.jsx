@@ -786,6 +786,421 @@
             );
         }
 
+        // 确定性知识图谱布局（零外部依赖）：
+        // 连通网络使用轻量力导向迭代收敛（服务器/高枢纽居中），孤岛记忆整齐排列在下方分区，避免飞散且一眼可识别。
+        function computeKnowledgeGraphLayout(nodes, edges, width, height) {
+            const W = width || 900;
+            const H = height || 600;
+            const pos = {};
+            if (!nodes || nodes.length === 0) return pos;
+
+            const connected = [];
+            const orphans = [];
+            nodes.forEach(n => {
+                if (n.is_orphan || (n.degree === 0 && n.kind === 'memory')) orphans.push(n);
+                else connected.push(n);
+            });
+
+            // 按度数降序，枢纽更靠中心
+            connected.sort((a, b) => (b.degree || 0) - (a.degree || 0) || String(a.id).localeCompare(String(b.id)));
+            orphans.sort((a, b) => (b.read_count || 0) - (a.read_count || 0) || String(a.slug).localeCompare(String(b.slug)));
+
+            const coreH = orphans.length > 0 ? Math.max(300, H * 0.72) : H;
+            const cx = W * 0.5;
+            const cy = coreH * 0.5;
+
+            const simNodes = connected.map((n, idx) => {
+                const angle = (idx / Math.max(1, connected.length)) * Math.PI * 2;
+                const ring = n.kind === 'server' ? 0.24 : (n.degree >= 4 ? 0.16 : 0.36 + ((idx % 3) * 0.08));
+                return {
+                    id: n.id,
+                    x: cx + Math.cos(angle) * (W * ring),
+                    y: cy + Math.sin(angle) * (coreH * ring),
+                    vx: 0,
+                    vy: 0,
+                    deg: n.degree || 0
+                };
+            });
+            const simMap = {};
+            simNodes.forEach(sn => { simMap[sn.id] = sn; });
+
+            const simEdges = (edges || []).filter(e => simMap[e.source] && simMap[e.target]);
+            const area = W * coreH;
+            const k = Math.max(58, Math.min(135, Math.sqrt(area / Math.max(6, simNodes.length)) * 0.78));
+            const iters = simNodes.length > 90 ? 75 : 110;
+
+            for (let it = 0; it < iters; it++) {
+                const cool = 1 - it / (iters + 8);
+                for (let i = 0; i < simNodes.length; i++) {
+                    const a = simNodes[i];
+                    for (let j = i + 1; j < simNodes.length; j++) {
+                        const b = simNodes[j];
+                        let dx = a.x - b.x;
+                        let dy = a.y - b.y;
+                        let distSq = dx * dx + dy * dy;
+                        if (distSq < 1) { dx = 1; dy = 0.5; distSq = 1.25; }
+                        const dist = Math.sqrt(distSq);
+                        const rep = (k * k) / dist;
+                        const fx = (dx / dist) * rep * 0.22;
+                        const fy = (dy / dist) * rep * 0.22;
+                        a.vx += fx; a.vy += fy;
+                        b.vx -= fx; b.vy -= fy;
+                    }
+                }
+                for (let eIdx = 0; eIdx < simEdges.length; eIdx++) {
+                    const e = simEdges[eIdx];
+                    const a = simMap[e.source];
+                    const b = simMap[e.target];
+                    const dx = b.x - a.x;
+                    const dy = b.y - a.y;
+                    const dist = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+                    const targetDist = e.kind === 'project_server' ? k * 1.15 : k * 0.92;
+                    const attract = (dist - targetDist) * 0.055;
+                    const fx = (dx / dist) * attract;
+                    const fy = (dy / dist) * attract;
+                    a.vx += fx; a.vy += fy;
+                    b.vx -= fx; b.vy -= fy;
+                }
+                for (let i = 0; i < simNodes.length; i++) {
+                    const a = simNodes[i];
+                    const pull = a.deg >= 4 ? 0.035 : 0.016;
+                    a.vx += (cx - a.x) * pull;
+                    a.vy += (cy - a.y) * pull;
+                    const step = Math.sqrt(a.vx * a.vx + a.vy * a.vy);
+                    const maxStep = 26 * cool + 2;
+                    if (step > maxStep) {
+                        a.vx = (a.vx / step) * maxStep;
+                        a.vy = (a.vy / step) * maxStep;
+                    }
+                    a.x = Math.max(54, Math.min(W - 54, a.x + a.vx));
+                    a.y = Math.max(44, Math.min(coreH - 34, a.y + a.vy));
+                    a.vx *= 0.45;
+                    a.vy *= 0.45;
+                }
+            }
+
+            simNodes.forEach(sn => { pos[sn.id] = { x: sn.x, y: sn.y }; });
+
+            // 孤岛记忆整齐排列在下方孤岛区，方便一眼排查并点击补链
+            if (orphans.length > 0) {
+                const startY = connected.length > 0 ? coreH + 34 : 68;
+                const cols = Math.max(4, Math.min(10, Math.floor((W - 88) / 86)));
+                const colGap = (W - 96) / Math.max(1, cols - 1);
+                const rowGap = 52;
+                orphans.forEach((n, idx) => {
+                    const c = idx % cols;
+                    const r = Math.floor(idx / cols);
+                    pos[n.id] = {
+                        x: 48 + (cols === 1 ? (W - 96) / 2 : c * colGap),
+                        y: startY + r * rowGap
+                    };
+                });
+            }
+            return pos;
+        }
+
+        function KnowledgeGraphCanvas({ nodes, edges, selectedId, onSelect, isDark, focusNodeId }) {
+            const wrapRef = useRef(null);
+            const [viewSize, setViewSize] = useState({ w: 860, h: 580 });
+            const [positions, setPositions] = useState({});
+            const [transform, setTransform] = useState({ x: 0, y: 0, k: 1 });
+            const [hoverId, setHoverId] = useState(null);
+            const dragRef = useRef(null);
+
+            useEffect(() => {
+                const el = wrapRef.current;
+                if (!el) return;
+                const update = () => {
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width > 120 && rect.height > 120) {
+                        setViewSize({ w: Math.round(rect.width), h: Math.round(rect.height) });
+                    }
+                };
+                update();
+                window.addEventListener('resize', update);
+                return () => window.removeEventListener('resize', update);
+            }, []);
+
+            const graphKey = useMemo(() => {
+                return (nodes || []).map(n => n.id).join(',') + '|' + (edges || []).length;
+            }, [nodes, edges]);
+
+            useEffect(() => {
+                const nextPos = computeKnowledgeGraphLayout(nodes || [], edges || [], viewSize.w, viewSize.h);
+                setPositions(nextPos);
+                setTransform({ x: 0, y: 0, k: 1 });
+            }, [graphKey, viewSize.w, viewSize.h]);
+
+            // 搜索定位居中
+            useEffect(() => {
+                if (!focusNodeId || !positions[focusNodeId]) return;
+                const p = positions[focusNodeId];
+                setTransform(prev => {
+                    const k = Math.max(1.1, prev.k);
+                    return {
+                        k,
+                        x: viewSize.w / 2 - p.x * k,
+                        y: viewSize.h / 2 - p.y * k
+                    };
+                });
+            }, [focusNodeId]);
+
+            const activeFocusId = hoverId || selectedId;
+            const neighborSet = useMemo(() => {
+                if (!activeFocusId) return null;
+                const s = new Set([activeFocusId]);
+                (edges || []).forEach(e => {
+                    if (e.source === activeFocusId) s.add(e.target);
+                    if (e.target === activeFocusId) s.add(e.source);
+                });
+                return s;
+            }, [activeFocusId, edges]);
+
+            const onWheel = (e) => {
+                e.preventDefault();
+                const rect = wrapRef.current ? wrapRef.current.getBoundingClientRect() : null;
+                if (!rect) return;
+                const mx = e.clientX - rect.left;
+                const my = e.clientY - rect.top;
+                const factor = e.deltaY < 0 ? 1.12 : 0.89;
+                setTransform(prev => {
+                    const nextK = Math.max(0.35, Math.min(2.6, prev.k * factor));
+                    const ratio = nextK / prev.k;
+                    return {
+                        k: nextK,
+                        x: mx - (mx - prev.x) * ratio,
+                        y: my - (my - prev.y) * ratio
+                    };
+                });
+            };
+
+            const onPointerDownBg = (e) => {
+                if (e.button !== 0) return;
+                dragRef.current = { mode: 'pan', startX: e.clientX, startY: e.clientY, origX: transform.x, origY: transform.y, moved: false };
+            };
+
+            const onPointerDownNode = (e, nodeId) => {
+                e.stopPropagation();
+                if (e.button !== 0) return;
+                const p = positions[nodeId] || { x: 0, y: 0 };
+                dragRef.current = { mode: 'node', nodeId, startX: e.clientX, startY: e.clientY, origX: p.x, origY: p.y, moved: false };
+            };
+
+            const onPointerMove = (e) => {
+                const d = dragRef.current;
+                if (!d) return;
+                const dx = e.clientX - d.startX;
+                const dy = e.clientY - d.startY;
+                if (Math.abs(dx) > 3 || Math.abs(dy) > 3) d.moved = true;
+                if (d.mode === 'pan') {
+                    setTransform(prev => ({ ...prev, x: d.origX + dx, y: d.origY + dy }));
+                } else if (d.mode === 'node') {
+                    setPositions(prev => ({
+                        ...prev,
+                        [d.nodeId]: { x: d.origX + dx / transform.k, y: d.origY + dy / transform.k }
+                    }));
+                }
+            };
+
+            const onPointerUp = (e) => {
+                const d = dragRef.current;
+                dragRef.current = null;
+                if (!d) return;
+                if (!d.moved && d.mode === 'node') {
+                    onSelect && onSelect(d.nodeId);
+                }
+            };
+
+            const nodeFill = (n) => {
+                if (n.kind === 'server') return '#059669';
+                if (n.kind === 'handoff') return '#4f46e5';
+                if (n.kind === 'broken') return '#dc2626';
+                if (n.status === 'superseded') return '#d97706';
+                if (n.status === 'archived') return '#64748b';
+                if (n.is_orphan) return isDark ? '#475569' : '#94a3b8';
+                return '#2563eb';
+            };
+
+            const edgeStroke = (kind) => {
+                if (kind === 'broken_link') return '#ef4444';
+                if (kind === 'superseded') return '#d97706';
+                if (kind === 'project_server') return '#10b981';
+                if (kind === 'project_handoff') return '#6366f1';
+                return isDark ? '#64748b' : '#94a3b8';
+            };
+
+            const nodeRadius = (n) => {
+                if (n.kind === 'server') return 14;
+                if (n.kind === 'handoff') return 12;
+                if (n.kind === 'broken') return 10;
+                return Math.min(18, 7 + Math.sqrt(n.degree || 0) * 3.1 + (n.pinned ? 1.5 : 0));
+            };
+
+            const shortLabel = (s) => {
+                const t = String(s || '');
+                return t.length > 18 ? t.slice(0, 17) + '…' : t;
+            };
+
+            const hasOrphans = (nodes || []).some(n => n.is_orphan || (n.degree === 0 && n.kind === 'memory'));
+            const hasConnected = (nodes || []).some(n => !(n.is_orphan || (n.degree === 0 && n.kind === 'memory')));
+
+            return (
+                <div
+                    ref={wrapRef}
+                    className={'kg-canvas-wrap' + (dragRef.current && dragRef.current.mode === 'pan' ? ' is-panning' : '')}
+                    onWheel={onWheel}
+                    onPointerDown={onPointerDownBg}
+                    onPointerMove={onPointerMove}
+                    onPointerUp={onPointerUp}
+                    onPointerLeave={onPointerUp}
+                >
+                    <svg width="100%" height="100%" style={{ display: 'block' }}>
+                        <defs>
+                            <marker id="kg-arrow-link" viewBox="0 0 10 10" refX="16" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                                <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill={isDark ? '#64748b' : '#94a3b8'} />
+                            </marker>
+                            <marker id="kg-arrow-broken" viewBox="0 0 10 10" refX="15" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                                <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#ef4444" />
+                            </marker>
+                            <marker id="kg-arrow-super" viewBox="0 0 10 10" refX="16" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                                <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#d97706" />
+                            </marker>
+                        </defs>
+                        <g transform={`translate(${transform.x},${transform.y}) scale(${transform.k})`}>
+                            {hasOrphans && hasConnected && (
+                                <g opacity={0.55}>
+                                    <line
+                                        x1={24}
+                                        y1={Math.max(300, viewSize.h * 0.72) + 8}
+                                        x2={viewSize.w - 24}
+                                        y2={Math.max(300, viewSize.h * 0.72) + 8}
+                                        stroke={isDark ? '#334155' : '#cbd5e1'}
+                                        strokeDasharray="4 4"
+                                        strokeWidth={1}
+                                    />
+                                    <text
+                                        x={30}
+                                        y={Math.max(300, viewSize.h * 0.72) + 22}
+                                        fontSize={11}
+                                        fill={isDark ? '#94a3b8' : '#64748b'}
+                                    >
+                                        孤岛记忆区（0 互链，可点击查看或补充 [[slug]] 关联）
+                                    </text>
+                                </g>
+                            )}
+
+                            {(edges || []).map(e => {
+                                const a = positions[e.source];
+                                const b = positions[e.target];
+                                if (!a || !b) return null;
+                                const isHit = !neighborSet || (e.source === activeFocusId || e.target === activeFocusId);
+                                const stroke = edgeStroke(e.kind);
+                                const dash = e.kind === 'broken_link' ? '5 4' : (e.kind === 'superseded' ? '4 3' : undefined);
+                                const markerEnd = e.kind === 'broken_link'
+                                    ? 'url(#kg-arrow-broken)'
+                                    : (e.kind === 'superseded' ? 'url(#kg-arrow-super)' : (e.kind === 'wikilink' ? 'url(#kg-arrow-link)' : undefined));
+                                return (
+                                    <line
+                                        key={e.id}
+                                        x1={a.x}
+                                        y1={a.y}
+                                        x2={b.x}
+                                        y2={b.y}
+                                        stroke={stroke}
+                                        strokeWidth={isHit && activeFocusId ? 2 : 1.2}
+                                        strokeDasharray={dash}
+                                        opacity={isHit ? (activeFocusId ? 0.92 : 0.52) : 0.08}
+                                        markerEnd={markerEnd}
+                                    />
+                                );
+                            })}
+
+                            {(nodes || []).map(n => {
+                                const p = positions[n.id];
+                                if (!p) return null;
+                                const r = nodeRadius(n);
+                                const fill = nodeFill(n);
+                                const isSel = n.id === selectedId;
+                                const isHit = !neighborSet || neighborSet.has(n.id);
+                                const showLabel = isSel || n.id === hoverId || n.kind === 'server' || n.kind === 'handoff' || n.kind === 'broken' || (n.degree || 0) >= 3 || transform.k >= 1.25;
+                                return (
+                                    <g
+                                        key={n.id}
+                                        transform={`translate(${p.x},${p.y})`}
+                                        style={{ cursor: 'pointer', transition: 'opacity 140ms ease' }}
+                                        opacity={isHit ? 1 : 0.14}
+                                        onPointerDown={(e) => onPointerDownNode(e, n.id)}
+                                        onMouseEnter={() => setHoverId(n.id)}
+                                        onMouseLeave={() => setHoverId(prev => (prev === n.id ? null : prev))}
+                                    >
+                                        {isSel && (
+                                            <circle r={r + 5} fill="none" stroke={fill} strokeWidth={2} opacity={0.45} />
+                                        )}
+                                        {n.open_flags > 0 && (
+                                            <circle r={r + 3.5} fill="none" stroke="#f59e0b" strokeWidth={2} strokeDasharray="3 2" />
+                                        )}
+                                        {n.kind === 'server' ? (
+                                            <rect
+                                                x={-r}
+                                                y={-r * 0.8}
+                                                width={r * 2}
+                                                height={r * 1.6}
+                                                rx={4}
+                                                fill={fill}
+                                                stroke={isDark ? '#0f172a' : '#ffffff'}
+                                                strokeWidth={1.8}
+                                            />
+                                        ) : n.kind === 'handoff' ? (
+                                            <polygon
+                                                points={`0,${-r} ${r},0 0,${r} ${-r},0`}
+                                                fill={fill}
+                                                stroke={isDark ? '#0f172a' : '#ffffff'}
+                                                strokeWidth={1.8}
+                                            />
+                                        ) : (
+                                            <circle
+                                                r={r}
+                                                fill={n.kind === 'broken' ? 'transparent' : fill}
+                                                stroke={n.kind === 'broken' ? '#dc2626' : (n.locked ? '#0f766e' : (isDark ? '#0f172a' : '#ffffff'))}
+                                                strokeWidth={n.kind === 'broken' || n.locked ? 2.2 : 1.6}
+                                                strokeDasharray={n.kind === 'broken' ? '3 2' : undefined}
+                                            />
+                                        )}
+                                        {showLabel && (
+                                            <text
+                                                y={r + 13}
+                                                textAnchor="middle"
+                                                fontSize={isSel || n.id === hoverId ? 11.5 : 10.5}
+                                                fontWeight={isSel || n.kind === 'server' || (n.degree || 0) >= 4 ? 600 : 400}
+                                                fill={isDark ? '#e2e8f0' : '#1e293b'}
+                                                style={{ pointerEvents: 'none' }}
+                                            >
+                                                {shortLabel(n.kind === 'memory' ? (n.slug || n.label) : n.label)}
+                                            </text>
+                                        )}
+                                    </g>
+                                );
+                            })}
+                        </g>
+                    </svg>
+
+                    <div className="kg-legend">
+                        <span className="kg-legend-item"><span className="kg-legend-dot" style={{ background: '#2563eb' }} />共享记忆</span>
+                        <span className="kg-legend-item"><span className="kg-legend-dot" style={{ background: '#059669', borderRadius: 2 }} />服务器</span>
+                        <span className="kg-legend-item"><span className="kg-legend-dot" style={{ background: '#4f46e5', transform: 'rotate(45deg)', borderRadius: 1 }} />接力棒</span>
+                        <span className="kg-legend-item"><span className="kg-legend-dot" style={{ background: '#94a3b8' }} />孤岛</span>
+                        <span className="kg-legend-item"><span className="kg-legend-dot" style={{ border: '1.5px dashed #dc2626', background: 'transparent' }} />死链</span>
+                    </div>
+
+                    <div className="kg-zoom-controls">
+                        <Button size="small" onClick={() => setTransform(p => ({ ...p, k: Math.min(2.6, p.k * 1.2) }))}>+</Button>
+                        <Button size="small" onClick={() => setTransform(p => ({ ...p, k: Math.max(0.35, p.k * 0.82) }))}>−</Button>
+                        <Button size="small" onClick={() => setTransform({ x: 0, y: 0, k: 1 })}>重置</Button>
+                    </div>
+                </div>
+            );
+        }
+
         function App() {
             const [auth, setAuth] = useState({ loading: true, ok: false, user: null });
             const [isDark, setIsDark] = useState(() => localStorage.getItem('theme') === 'dark');
@@ -1383,6 +1798,33 @@
             const [promoteAppend, setPromoteAppend] = useState(false);
             const [hookGuideOpen, setHookGuideOpen] = useState(false);
             const [promoteForm] = Form.useForm();
+
+            // 知识图谱交互抽屉（v2.30.0）
+            const [graphDrawer, setGraphDrawer] = useState({
+                open: false,
+                loading: false,
+                data: null,
+                includeArchived: false,
+                scope: 'all', // all | connected | orphan | broken
+                kinds: ['memory', 'server', 'handoff', 'broken'],
+                query: '',
+                selectedId: null,
+                focusId: null
+            });
+
+            // AI 自动蒸馏待审队列与配置（v2.30.0）
+            const [distillConfig, setDistillConfig] = useState(null);
+            const [distillProposals, setDistillProposals] = useState([]);
+            const [distillStatus, setDistillStatus] = useState('pending');
+            const [distillLoading, setDistillLoading] = useState(false);
+            const [distillRunning, setDistillRunning] = useState(false);
+            const [distillApprovingId, setDistillApprovingId] = useState('');
+            const [distillCfgOpen, setDistillCfgOpen] = useState(false);
+            const [distillCfgSaving, setDistillCfgSaving] = useState(false);
+            const [distillCfgForm] = Form.useForm();
+            const [distillEditProp, setDistillEditProp] = useState(null);
+            const [distillEditSaving, setDistillEditSaving] = useState(false);
+            const [distillEditForm] = Form.useForm();
 
             const [prompts, setPrompts] = useState([]);
             const [promptsLoading, setPromptsLoading] = useState(false);
@@ -2039,6 +2481,8 @@
                         scheduleDebounced('token', 250, () => rtStateRef.current.loadTokensAndAudit({ silent: true }));
                     } else if (res === 'backup') {
                         scheduleDebounced('backup', 250, () => rtStateRef.current.loadBackup({ silent: true }));
+                    } else if (res === 'distill') {
+                        scheduleDebounced('distill', 250, () => rtStateRef.current.loadDistill({ silent: true }));
                     }
                 };
 
@@ -2129,13 +2573,143 @@
                 }
             }, []);
 
+            const loadKnowledgeGraph = useCallback(async (includeArchived) => {
+                const inc = typeof includeArchived === 'boolean' ? includeArchived : graphDrawer.includeArchived;
+                setGraphDrawer(prev => ({ ...prev, loading: true, includeArchived: inc }));
+                try {
+                    const d = await api('/api/vault/graph?include_archived=' + (inc ? '1' : '0'));
+                    setGraphDrawer(prev => ({ ...prev, loading: false, data: d || null }));
+                } catch (e) {
+                    message.error(e.message);
+                    setGraphDrawer(prev => ({ ...prev, loading: false }));
+                }
+            }, [graphDrawer.includeArchived]);
+
+            const openGraphDrawer = useCallback(() => {
+                setGraphDrawer(prev => ({ ...prev, open: true }));
+                loadKnowledgeGraph(false);
+            }, [loadKnowledgeGraph]);
+
+            const loadDistill = useCallback(async (opts) => {
+                const silent = !!(opts && opts.silent);
+                const st = (opts && opts.status) ? opts.status : distillStatus;
+                if (!silent) setDistillLoading(true);
+                try {
+                    const d = await api('/api/vault/distill/proposals?status=' + encodeURIComponent(st) + '&limit=40');
+                    setDistillProposals(Array.isArray(d && d.proposals) ? d.proposals : []);
+                    if (d && d.config) setDistillConfig(d.config);
+                } catch (e) {
+                    if (!silent) message.error(e.message);
+                } finally {
+                    if (!silent) setDistillLoading(false);
+                }
+            }, [distillStatus]);
+
+            const openDistillConfigModal = () => {
+                const c = distillConfig || {};
+                distillCfgForm.setFieldsValue({
+                    enabled: !!c.enabled,
+                    api_base: c.api_base || c.embedding_api_base || '',
+                    model: c.model || '',
+                    api_key: '',
+                    clear_api_key: false,
+                    auto_daily: !!c.auto_daily,
+                    timeout_ms: c.timeout_ms || 30000
+                });
+                setDistillCfgOpen(true);
+            };
+
+            const saveDistillConfig = async () => {
+                let vals;
+                try { vals = await distillCfgForm.validateFields(); } catch (e) { return; }
+                setDistillCfgSaving(true);
+                try {
+                    const saved = await api('/api/vault/distill/config', 'PUT', vals);
+                    setDistillConfig(saved);
+                    setDistillCfgOpen(false);
+                    message.success('已保存 AI 自动蒸馏配置');
+                } catch (e) {
+                    message.error(e.message);
+                } finally {
+                    setDistillCfgSaving(false);
+                }
+            };
+
+            const runDistillationNow = async (source) => {
+                setDistillRunning(true);
+                try {
+                    const res = await api('/api/vault/distill/run', 'POST', { source: source || 'all' });
+                    message.success((res && res.message) || '自动蒸馏完成');
+                    loadDistill({ status: 'pending' });
+                    if (distillStatus !== 'pending') setDistillStatus('pending');
+                } catch (e) {
+                    message.error(e.message);
+                } finally {
+                    setDistillRunning(false);
+                }
+            };
+
+            const approveDistillProposal = async (prop, overrides) => {
+                setDistillApprovingId(prop.id);
+                try {
+                    const res = await api('/api/vault/distill/proposals/' + encodeURIComponent(prop.id) + '/approve', 'POST', overrides || {});
+                    message.success(`已批准并写入正式记忆：${(res && res.memory && res.memory.slug) || prop.target_slug}`);
+                    setDistillEditProp(null);
+                    loadDistill();
+                    loadMemories({ silent: true });
+                    loadInbox({ silent: true });
+                    loadSummary();
+                } catch (e) {
+                    message.error(e.message);
+                } finally {
+                    setDistillApprovingId('');
+                }
+            };
+
+            const openDistillEditApprove = (prop) => {
+                setDistillEditProp(prop);
+                distillEditForm.setFieldsValue({
+                    target_slug: prop.target_slug,
+                    operation: prop.operation || 'create',
+                    title: prop.title,
+                    category: prop.category || 'note',
+                    tags: prop.tags || [],
+                    aliases: prop.aliases || [],
+                    summary: prop.summary || '',
+                    content: prop.content || '',
+                    review_note: ''
+                });
+            };
+
+            const submitDistillEditApprove = async () => {
+                if (!distillEditProp) return;
+                let vals;
+                try { vals = await distillEditForm.validateFields(); } catch (e) { return; }
+                setDistillEditSaving(true);
+                try {
+                    await approveDistillProposal(distillEditProp, vals);
+                } finally {
+                    setDistillEditSaving(false);
+                }
+            };
+
+            const rejectDistillProposal = async (prop) => {
+                try {
+                    await api('/api/vault/distill/proposals/' + encodeURIComponent(prop.id) + '/reject', 'POST', { note: '管理员在面板驳回' });
+                    message.success('已驳回待审卡片');
+                    loadDistill();
+                } catch (e) {
+                    message.error(e.message);
+                }
+            };
+
             // 事件回调只在异步触发时读取该快照，故必须放在 loadBackup 等 useCallback 声明之后，
             // 否则渲染期解构会命中 const 的暂时性死区（TDZ），导致整页白屏。
             rtStateRef.current = {
                 viewMode, tab, memoryDetail, handoffDetail, inboxDetail, revDrawer, insightsDrawer,
                 liveToastsEnabled, pushLiveToast, enqueueVaultStage,
                 triggerFlowPulse, loadSummary, loadServers, loadMemories, loadHandoffs,
-                loadPrompts, loadSecrets, loadTokensAndAudit, loadInbox, loadBackup
+                loadPrompts, loadSecrets, loadTokensAndAudit, loadInbox, loadBackup, loadDistill
             };
             liveCatalogRef.current = { memories, handoffs, servers, prompts };
 
@@ -2229,6 +2803,7 @@
             useEffect(() => { if (auth.ok && canView) loadMemories(); }, [auth.ok, canView, loadMemories]);
             useEffect(() => { if (auth.ok && canView) loadHandoffs(); }, [auth.ok, canView, loadHandoffs]);
             useEffect(() => { if (auth.ok && canView) loadInbox(); }, [auth.ok, canView, loadInbox]);
+            useEffect(() => { if (auth.ok && canView && tab === 'inbox') loadDistill(); }, [auth.ok, canView, tab, loadDistill]);
             useEffect(() => { if (auth.ok && canView) loadPrompts(); }, [auth.ok, canView, loadPrompts]);
             useEffect(() => { if (auth.ok && canView) loadSecrets(); }, [auth.ok, canView, loadSecrets]);
             useEffect(() => { if (auth.ok && canView) loadTokensAndAudit(); }, [auth.ok, canView, loadTokensAndAudit]);
@@ -4603,6 +5178,7 @@
                                                             </Button>
                                                         </Tooltip>
                                                         <Button size="small" icon={<UIIcon name="RocketOutlined" />} onClick={() => openBootstrapDrawer()}>开工预览</Button>
+                                                        <Button size="small" icon={<UIIcon name="DeploymentUnitOutlined" />} onClick={openGraphDrawer}>知识图谱</Button>
                                                         <Button size="small" icon={<UIIcon name="BarChartOutlined" />} onClick={() => openInsightsDrawer(30)}>知识洞察</Button>
                                                         <Button size="small" onClick={() => switchViewMode('manage')}>切到管理视图</Button>
                                                     </Space>
@@ -5410,6 +5986,9 @@
                                                                 <Button icon={<UIIcon name="RocketOutlined" />} onClick={() => openBootstrapDrawer()}>
                                                                     开工预览
                                                                 </Button>
+                                                                <Button icon={<UIIcon name="DeploymentUnitOutlined" />} onClick={openGraphDrawer}>
+                                                                    知识图谱
+                                                                </Button>
                                                                 <Button icon={<UIIcon name="BarChartOutlined" />} onClick={() => openInsightsDrawer(30, 'overview')}>
                                                                     知识洞察
                                                                 </Button>
@@ -5542,6 +6121,140 @@
                                                                 <Button icon={<UIIcon name="ReloadOutlined" />} onClick={loadInbox}>刷新</Button>
                                                                 <Button icon={<UIIcon name="SettingOutlined" />} onClick={() => setHookGuideOpen(true)}>Hook 接入</Button>
                                                             </Space>
+                                                        </div>
+                                                        <div className="distill-panel">
+                                                            <div className="distill-hd">
+                                                                <div className="distill-title-row">
+                                                                    <UIIcon name="ThunderboltOutlined" style={{ color: 'var(--color-primary)' }} />
+                                                                    <span>AI 自动蒸馏待审队列</span>
+                                                                    <Tag color={(distillConfig && distillConfig.pending_count > 0) ? 'blue' : 'default'}>
+                                                                        待审 {(distillConfig && distillConfig.pending_count) || 0}
+                                                                    </Tag>
+                                                                    {distillConfig && distillConfig.enabled ? (
+                                                                        <Tag color="green">
+                                                                            {distillConfig.model || 'LLM 已启用'}{distillConfig.auto_daily ? ' · 每日自动' : ''}
+                                                                        </Tag>
+                                                                    ) : (
+                                                                        <Tag>未配置 LLM 端点</Tag>
+                                                                    )}
+                                                                </div>
+                                                                <Space size={6} wrap>
+                                                                    <Segmented
+                                                                        size="small"
+                                                                        value={distillStatus}
+                                                                        onChange={(v) => { setDistillStatus(v); loadDistill({ status: v }); }}
+                                                                        options={[
+                                                                            { value: 'pending', label: '待审' },
+                                                                            { value: 'approved', label: '已批准' },
+                                                                            { value: 'rejected', label: '已驳回' },
+                                                                            { value: 'all', label: '全部' }
+                                                                        ]}
+                                                                    />
+                                                                    {canManage && (
+                                                                        <Button
+                                                                            size="small"
+                                                                            type="primary"
+                                                                            loading={distillRunning}
+                                                                            disabled={!distillConfig || !distillConfig.enabled}
+                                                                            icon={<UIIcon name="ThunderboltOutlined" />}
+                                                                            onClick={() => runDistillationNow('inbox')}
+                                                                        >
+                                                                            蒸馏收件箱
+                                                                        </Button>
+                                                                    )}
+                                                                    {canManage && (
+                                                                        <Button
+                                                                            size="small"
+                                                                            loading={distillRunning}
+                                                                            disabled={!distillConfig || !distillConfig.enabled}
+                                                                            onClick={() => runDistillationNow('daily_diff')}
+                                                                        >
+                                                                            蒸馏 24h 变更
+                                                                        </Button>
+                                                                    )}
+                                                                    {canManage && (
+                                                                        <Button size="small" icon={<UIIcon name="SettingOutlined" />} onClick={openDistillConfigModal}>
+                                                                            蒸馏配置
+                                                                        </Button>
+                                                                    )}
+                                                                    <Button size="small" icon={<UIIcon name="ReloadOutlined" />} onClick={() => loadDistill()} />
+                                                                </Space>
+                                                            </div>
+                                                            {distillConfig && distillConfig.last_status && (
+                                                                <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginBottom: 6 }}>
+                                                                    最近运行：{fmtTime(distillConfig.last_run_at)} · {distillConfig.last_status}
+                                                                </div>
+                                                            )}
+                                                            {distillLoading ? (
+                                                                <div style={{ textAlign: 'center', padding: 18 }}><Spin size="small" /></div>
+                                                            ) : distillProposals.length === 0 ? (
+                                                                <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', padding: '6px 2px' }}>
+                                                                    {distillConfig && distillConfig.enabled
+                                                                        ? '当前筛选下无蒸馏待审卡片。点击「蒸馏收件箱」或「蒸馏 24h 变更」即可由 LLM 自动整理成待审建议，审核后一键转正入库。'
+                                                                        : '配置 OpenAI 兼容 LLM 端点后，可一键或每日定时将收件箱与近 24h 变更自动蒸馏成待审卡片。'}
+                                                                </div>
+                                                            ) : (
+                                                                <div className="distill-grid">
+                                                                    {distillProposals.map(p => {
+                                                                        const opColor = p.operation === 'create' ? 'blue' : (p.operation === 'append' ? 'green' : 'orange');
+                                                                        const opLabel = p.operation === 'create' ? '新建记忆' : (p.operation === 'append' ? '追加补充' : '更新覆写');
+                                                                        const stColor = p.status === 'approved' ? 'success' : (p.status === 'rejected' ? 'default' : 'processing');
+                                                                        const stLabel = p.status === 'approved' ? '已批准入库' : (p.status === 'rejected' ? '已驳回' : '待审');
+                                                                        return (
+                                                                            <div className="distill-card" key={p.id}>
+                                                                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                                                                    <Space size={4} wrap>
+                                                                                        <Tag color={opColor}>{opLabel}</Tag>
+                                                                                        <Tag color={catMeta(p.category).color}>{catMeta(p.category).label}</Tag>
+                                                                                        <span className="code-pill" style={{ fontSize: 11 }}>{p.target_slug}</span>
+                                                                                    </Space>
+                                                                                    <Tag color={stColor}>{stLabel}</Tag>
+                                                                                </div>
+                                                                                <div style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--color-text-primary)' }}>{p.title}</div>
+                                                                                {p.summary && (
+                                                                                    <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>{p.summary}</div>
+                                                                                )}
+                                                                                {p.rationale && (
+                                                                                    <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>理由：{p.rationale}</div>
+                                                                                )}
+                                                                                <div className="distill-card-preview">{p.content}</div>
+                                                                                {((p.tags && p.tags.length > 0) || (p.aliases && p.aliases.length > 0)) && (
+                                                                                    <Space size={4} wrap>
+                                                                                        {(p.tags || []).map(t => <Tag key={'t-' + t} style={{ fontSize: 11 }}>{t}</Tag>)}
+                                                                                        {(p.aliases || []).map(a => <Tag key={'a-' + a} color="cyan" style={{ fontSize: 11 }}>别名:{a}</Tag>)}
+                                                                                    </Space>
+                                                                                )}
+                                                                                <div className="distill-card-foot">
+                                                                                    <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>
+                                                                                        {p.source_type === 'daily_diff' ? '来源：24h变更' : (p.source_type === 'inbox' ? '来源：收件箱' : '来源：综合')} · {fmtTime(p.created_at)}
+                                                                                    </span>
+                                                                                    {canManage && p.status === 'pending' ? (
+                                                                                        <Space size={6}>
+                                                                                            <Button
+                                                                                                size="small"
+                                                                                                type="primary"
+                                                                                                loading={distillApprovingId === p.id}
+                                                                                                icon={<UIIcon name="CheckOutlined" />}
+                                                                                                onClick={() => approveDistillProposal(p)}
+                                                                                            >
+                                                                                                批准入库
+                                                                                            </Button>
+                                                                                            <Button size="small" onClick={() => openDistillEditApprove(p)}>微调</Button>
+                                                                                            <Popconfirm title="确认驳回该待审卡片？" onConfirm={() => rejectDistillProposal(p)}>
+                                                                                                <Button size="small" icon={<UIIcon name="CloseOutlined" />} />
+                                                                                            </Popconfirm>
+                                                                                        </Space>
+                                                                                    ) : (
+                                                                                        <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>
+                                                                                            {p.reviewed_by ? `${p.reviewed_by} · ${fmtTime(p.updated_at)}` : ''}
+                                                                                        </span>
+                                                                                    )}
+                                                                                </div>
+                                                                            </div>
+                                                                        );
+                                                                    })}
+                                                                </div>
+                                                            )}
                                                         </div>
                                                         <Alert
                                                             type="info"
@@ -8955,6 +9668,401 @@
                             })}
                         </div>
                     )}
+
+                    {/* 知识图谱交互抽屉（v2.30.0） */}
+                    <Drawer
+                        title={
+                            <Space size={8}>
+                                <UIIcon name="DeploymentUnitOutlined" />
+                                <span>知识图谱关系拓扑</span>
+                                {graphDrawer.data && graphDrawer.data.stats && (
+                                    <Tag color="blue">{graphDrawer.data.stats.total_nodes} 节点 · {graphDrawer.data.stats.total_edges} 连线</Tag>
+                                )}
+                            </Space>
+                        }
+                        placement="right"
+                        width={isMobile ? '100vw' : '92vw'}
+                        open={graphDrawer.open}
+                        onClose={() => setGraphDrawer(prev => ({ ...prev, open: false }))}
+                        styles={{ body: { padding: isMobile ? 12 : 16 } }}
+                        extra={
+                            <Space size={8}>
+                                <Tooltip title="包含已归档记忆与已归档接力棒">
+                                    <Space size={4}>
+                                        <span style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>含归档</span>
+                                        <Switch
+                                            size="small"
+                                            checked={graphDrawer.includeArchived}
+                                            onChange={(v) => loadKnowledgeGraph(v)}
+                                        />
+                                    </Space>
+                                </Tooltip>
+                                <Button size="small" icon={<UIIcon name="ReloadOutlined" />} loading={graphDrawer.loading} onClick={() => loadKnowledgeGraph(graphDrawer.includeArchived)}>
+                                    刷新
+                                </Button>
+                            </Space>
+                        }
+                    >
+                        {(() => {
+                            const g = graphDrawer.data;
+                            const stats = (g && g.stats) || {};
+                            const allNodes = (g && g.nodes) || [];
+                            const allEdges = (g && g.edges) || [];
+                            const kindSet = new Set(graphDrawer.kinds || []);
+                            const qLower = String(graphDrawer.query || '').trim().toLowerCase();
+
+                            // 按类型与范围过滤节点
+                            const baseNodes = allNodes.filter(n => {
+                                if (!kindSet.has(n.kind)) return false;
+                                if (graphDrawer.scope === 'connected') return !(n.is_orphan || (n.degree === 0 && n.kind === 'memory'));
+                                if (graphDrawer.scope === 'orphan') return !!n.is_orphan;
+                                if (graphDrawer.scope === 'broken') return n.kind === 'broken' || (n.open_flags > 0);
+                                return true;
+                            });
+                            const visibleIds = new Set(baseNodes.map(n => n.id));
+                            // 若筛选“断链与存疑”，把连向断链的源记忆也一并拉进视图便于定位修复
+                            if (graphDrawer.scope === 'broken') {
+                                allEdges.forEach(e => {
+                                    if (e.kind === 'broken_link') {
+                                        visibleIds.add(e.source);
+                                        visibleIds.add(e.target);
+                                    }
+                                });
+                            }
+                            const visibleNodes = allNodes.filter(n => visibleIds.has(n.id));
+                            const visibleEdges = allEdges.filter(e => visibleIds.has(e.source) && visibleIds.has(e.target));
+                            const nodeById = {};
+                            allNodes.forEach(n => { nodeById[n.id] = n; });
+                            const selNode = graphDrawer.selectedId ? nodeById[graphDrawer.selectedId] : null;
+                            const selOutEdges = selNode ? allEdges.filter(e => e.source === selNode.id) : [];
+                            const selInEdges = selNode ? allEdges.filter(e => e.target === selNode.id) : [];
+
+                            const kindLabelMap = { memory: '共享记忆', server: '服务器资产', handoff: '任务接力棒', broken: '缺失死链' };
+                            const kindColorMap = { memory: 'blue', server: 'green', handoff: 'purple', broken: 'error' };
+                            const edgeKindLabel = (k) => (
+                                k === 'wikilink' ? '[[slug]] 引用'
+                                    : k === 'broken_link' ? '死链'
+                                        : k === 'superseded' ? '演进替代'
+                                            : k === 'project_server' ? '部署/宿主机'
+                                                : k === 'project_handoff' ? '项目接力' : k
+                            );
+
+                            const openNodeTarget = (n) => {
+                                if (!n) return;
+                                if (n.kind === 'memory') {
+                                    setGraphDrawer(prev => ({ ...prev, open: false }));
+                                    openMemoryDetail({ id: n.raw_id, slug: n.slug, title: n.label });
+                                } else if (n.kind === 'server') {
+                                    const found = servers.find(s => s.id === n.raw_id || s.alias === n.slug);
+                                    setGraphDrawer(prev => ({ ...prev, open: false }));
+                                    if (found) setServerDetail(found);
+                                    else { switchViewMode('manage'); setTab('servers'); }
+                                } else if (n.kind === 'handoff') {
+                                    const found = handoffs.find(h => h.id === n.raw_id || h.project === n.slug);
+                                    setGraphDrawer(prev => ({ ...prev, open: false }));
+                                    if (found) setHandoffDetail(found);
+                                    else { switchViewMode('manage'); setTab('handoffs'); }
+                                } else if (n.kind === 'broken' && canManage) {
+                                    setGraphDrawer(prev => ({ ...prev, open: false }));
+                                    openMemoryModal('create');
+                                    setTimeout(() => { memoryForm.setFieldsValue({ slug: n.slug, title: n.slug }); }, 40);
+                                }
+                            };
+
+                            return (
+                                <div>
+                                    <div className="kg-toolbar">
+                                        <div className="kg-stats-row">
+                                            <span className="kg-stat-pill">记忆 <strong>{stats.memory_count || 0}</strong></span>
+                                            <span className="kg-stat-pill">服务器 <strong>{stats.server_count || 0}</strong></span>
+                                            <span className="kg-stat-pill">接力棒 <strong>{stats.handoff_count || 0}</strong></span>
+                                            <span className="kg-stat-pill">互链 <strong>{(stats.wikilink_count || 0) + (stats.project_link_count || 0) + (stats.superseded_count || 0)}</strong></span>
+                                            <span className="kg-stat-pill">孤岛记忆 <strong>{stats.orphan_count || 0}</strong></span>
+                                            <span className={'kg-stat-pill' + ((stats.broken_link_count || 0) > 0 ? ' is-danger' : '')}>
+                                                断链 <strong>{stats.broken_link_count || 0}</strong>
+                                            </span>
+                                        </div>
+                                        <Space size={8} wrap>
+                                            <Segmented
+                                                size="small"
+                                                value={graphDrawer.scope}
+                                                onChange={(v) => setGraphDrawer(prev => ({ ...prev, scope: v }))}
+                                                options={[
+                                                    { value: 'all', label: '全部' },
+                                                    { value: 'connected', label: '关联网络' },
+                                                    { value: 'orphan', label: '孤岛' },
+                                                    { value: 'broken', label: '断链/存疑' }
+                                                ]}
+                                            />
+                                            <Checkbox.Group
+                                                value={graphDrawer.kinds}
+                                                onChange={(vals) => setGraphDrawer(prev => ({ ...prev, kinds: vals }))}
+                                                options={[
+                                                    { label: '记忆', value: 'memory' },
+                                                    { label: '服务器', value: 'server' },
+                                                    { label: '接力棒', value: 'handoff' },
+                                                    { label: '断链', value: 'broken' }
+                                                ]}
+                                            />
+                                            <Input
+                                                size="small"
+                                                allowClear
+                                                prefix={<UIIcon name="SearchOutlined" />}
+                                                placeholder="搜索并定位节点..."
+                                                style={{ width: isMobile ? '100%' : 190 }}
+                                                value={graphDrawer.query}
+                                                onChange={(e) => {
+                                                    const val = e.target.value;
+                                                    const ql = val.trim().toLowerCase();
+                                                    let hitId = null;
+                                                    if (ql) {
+                                                        const hit = visibleNodes.find(n =>
+                                                            (n.slug || '').toLowerCase().includes(ql) ||
+                                                            (n.label || '').toLowerCase().includes(ql)
+                                                        );
+                                                        if (hit) hitId = hit.id;
+                                                    }
+                                                    setGraphDrawer(prev => ({
+                                                        ...prev,
+                                                        query: val,
+                                                        selectedId: hitId || prev.selectedId,
+                                                        focusId: hitId
+                                                    }));
+                                                }}
+                                            />
+                                        </Space>
+                                    </div>
+
+                                    {graphDrawer.loading && !g ? (
+                                        <div style={{ textAlign: 'center', padding: 64 }}><Spin /></div>
+                                    ) : visibleNodes.length === 0 ? (
+                                        <Empty description="当前筛选条件下无图谱节点" />
+                                    ) : (
+                                        <div className="kg-shell">
+                                            <KnowledgeGraphCanvas
+                                                nodes={visibleNodes}
+                                                edges={visibleEdges}
+                                                selectedId={graphDrawer.selectedId}
+                                                focusNodeId={graphDrawer.focusId}
+                                                isDark={isDark}
+                                                onSelect={(nid) => setGraphDrawer(prev => ({ ...prev, selectedId: nid }))}
+                                            />
+                                            <div className="kg-inspector">
+                                                {!selNode ? (
+                                                    <div>
+                                                        <div style={{ fontWeight: 600, fontSize: 13.5, marginBottom: 8 }}>枢纽节点 TOP 6</div>
+                                                        <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginBottom: 10 }}>
+                                                            点击画布任意节点可查看入链、出链并直达详情；拖拽画布平移、滚轮缩放、拖拽节点微调位置。
+                                                        </div>
+                                                        <div className="kg-rel-list">
+                                                            {((g && g.top_hubs) || []).map(hid => {
+                                                                const hn = nodeById[hid];
+                                                                if (!hn) return null;
+                                                                return (
+                                                                    <div
+                                                                        key={hid}
+                                                                        className="kg-rel-item"
+                                                                        onClick={() => setGraphDrawer(prev => ({ ...prev, selectedId: hid, focusId: hid }))}
+                                                                    >
+                                                                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                                                            <Tag color={kindColorMap[hn.kind]} style={{ marginRight: 4, fontSize: 11 }}>{kindLabelMap[hn.kind]}</Tag>
+                                                                            {hn.label}
+                                                                        </span>
+                                                                        <span className="code-pill" style={{ flexShrink: 0 }}>{hn.degree} 链</span>
+                                                                    </div>
+                                                                );
+                                                            })}
+                                                        </div>
+                                                    </div>
+                                                ) : (
+                                                    <>
+                                                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                                                            <Tag color={kindColorMap[selNode.kind]}>{kindLabelMap[selNode.kind]}</Tag>
+                                                            <Button size="small" type="text" onClick={() => setGraphDrawer(prev => ({ ...prev, selectedId: null }))}>
+                                                                返回枢纽
+                                                            </Button>
+                                                        </div>
+                                                        <div style={{ fontWeight: 600, fontSize: 14, color: 'var(--color-text-primary)', lineHeight: 1.4 }}>{selNode.label}</div>
+                                                        <div className="code-pill" style={{ width: 'fit-content', fontSize: 12 }}>{selNode.slug}</div>
+                                                        <Space size={4} wrap>
+                                                            {selNode.category && <Tag>{selNode.category}</Tag>}
+                                                            {selNode.locked && <Tag color="cyan" icon={<UIIcon name="LockOutlined" />}>已锁定</Tag>}
+                                                            {selNode.pinned && <Tag color="blue" icon={<UIIcon name="PushpinOutlined" />}>置顶</Tag>}
+                                                            {selNode.is_orphan && <Tag>孤岛记忆</Tag>}
+                                                            {selNode.open_flags > 0 && <Tag color="warning" icon={<UIIcon name="FlagOutlined" />}>{selNode.open_flags} 条存疑</Tag>}
+                                                            {selNode.kind === 'memory' && <Tag>阅读 {selNode.read_count || 0}</Tag>}
+                                                            <Tag>出 {selNode.out_degree || 0} · 入 {selNode.in_degree || 0}</Tag>
+                                                        </Space>
+                                                        {(selNode.kind !== 'broken' || canManage) && (
+                                                            <Button type="primary" block size="small" onClick={() => openNodeTarget(selNode)}>
+                                                                {selNode.kind === 'memory' ? '打开记忆详情' : selNode.kind === 'server' ? '查看服务器资产' : selNode.kind === 'handoff' ? '查看任务接力棒' : '一键新建该缺失记忆'}
+                                                            </Button>
+                                                        )}
+                                                        <Divider style={{ margin: '6px 0' }} />
+                                                        <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--color-text-secondary)' }}>
+                                                            出链关联 ({selOutEdges.length})
+                                                        </div>
+                                                        {selOutEdges.length === 0 ? (
+                                                            <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>暂无出链</div>
+                                                        ) : (
+                                                            <div className="kg-rel-list">
+                                                                {selOutEdges.map(e => {
+                                                                    const tn = nodeById[e.target];
+                                                                    if (!tn) return null;
+                                                                    return (
+                                                                        <div
+                                                                            key={e.id}
+                                                                            className="kg-rel-item"
+                                                                            onClick={() => setGraphDrawer(prev => ({ ...prev, selectedId: tn.id, focusId: tn.id }))}
+                                                                        >
+                                                                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                                                                → {tn.label}
+                                                                            </span>
+                                                                            <Tag color={e.kind === 'broken_link' ? 'error' : 'default'} style={{ margin: 0, fontSize: 11 }}>
+                                                                                {e.label || edgeKindLabel(e.kind)}
+                                                                            </Tag>
+                                                                        </div>
+                                                                    );
+                                                                })}
+                                                            </div>
+                                                        )}
+                                                        <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--color-text-secondary)', marginTop: 4 }}>
+                                                            被引用入链 ({selInEdges.length})
+                                                        </div>
+                                                        {selInEdges.length === 0 ? (
+                                                            <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>暂无入链</div>
+                                                        ) : (
+                                                            <div className="kg-rel-list">
+                                                                {selInEdges.map(e => {
+                                                                    const sn = nodeById[e.source];
+                                                                    if (!sn) return null;
+                                                                    return (
+                                                                        <div
+                                                                            key={e.id}
+                                                                            className="kg-rel-item"
+                                                                            onClick={() => setGraphDrawer(prev => ({ ...prev, selectedId: sn.id, focusId: sn.id }))}
+                                                                        >
+                                                                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                                                                ← {sn.label}
+                                                                            </span>
+                                                                            <Tag color={e.kind === 'broken_link' ? 'error' : 'default'} style={{ margin: 0, fontSize: 11 }}>
+                                                                                {e.label || edgeKindLabel(e.kind)}
+                                                                            </Tag>
+                                                                        </div>
+                                                                    );
+                                                                })}
+                                                            </div>
+                                                        )}
+                                                    </>
+                                                )}
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+                            );
+                        })()}
+                    </Drawer>
+
+                    {/* AI 自动蒸馏 LLM 端点配置弹窗（v2.30.0） */}
+                    <Modal
+                        title="AI 自动蒸馏端点配置"
+                        open={distillCfgOpen}
+                        onCancel={() => setDistillCfgOpen(false)}
+                        onOk={saveDistillConfig}
+                        confirmLoading={distillCfgSaving}
+                        okText="保存配置"
+                        width={540}
+                    >
+                        <Form form={distillCfgForm} layout="vertical" style={{ marginTop: 12 }}>
+                            <Form.Item name="enabled" label="启用 LLM 自动蒸馏" valuePropName="checked">
+                                <Switch checkedChildren="已启用" unCheckedChildren="已停用" />
+                            </Form.Item>
+                            <Form.Item
+                                name="api_base"
+                                label="OpenAI 兼容 API Base URL"
+                                extra={distillConfig && distillConfig.embedding_api_base ? (
+                                    <span>
+                                        检测到已配置向量端点：<code>{distillConfig.embedding_api_base}</code>{' '}
+                                        <a onClick={() => distillCfgForm.setFieldsValue({ api_base: distillConfig.embedding_api_base })}>一键复用</a>
+                                    </span>
+                                ) : '如 https://api.openai.com/v1 或本机 Ollama http://127.0.0.1:11434/v1'}
+                            >
+                                <Input placeholder="https://api.openai.com/v1" />
+                            </Form.Item>
+                            <Form.Item name="model" label="对话模型名称（Chat Model）">
+                                <Input placeholder="如 gpt-4o-mini / deepseek-chat / qwen2.5:14b" />
+                            </Form.Item>
+                            <Form.Item
+                                name="api_key"
+                                label="API Key（AES-256-GCM 加密存储，绝不回传明文）"
+                                extra={distillConfig && distillConfig.has_api_key ? '当前已加密保存 API Key；留空则保持不变。' : '本机无鉴权 Ollama 可留空。'}
+                            >
+                                <Input.Password placeholder={distillConfig && distillConfig.has_api_key ? '已加密保存（留空保持不变）' : 'sk-...'} autoComplete="new-password" />
+                            </Form.Item>
+                            {distillConfig && distillConfig.has_api_key && (
+                                <Form.Item name="clear_api_key" valuePropName="checked" style={{ marginTop: -8 }}>
+                                    <Checkbox>清空已保存的 API Key</Checkbox>
+                                </Form.Item>
+                            )}
+                            <Space size={16} wrap>
+                                <Form.Item name="auto_daily" label="每日定时自动蒸馏" valuePropName="checked" style={{ marginBottom: 0 }}>
+                                    <Switch checkedChildren="开启" unCheckedChildren="关闭" />
+                                </Form.Item>
+                                <Form.Item name="timeout_ms" label="请求超时（毫秒）" style={{ marginBottom: 0 }}>
+                                    <InputNumber min={3000} max={120000} step={1000} style={{ width: 130 }} />
+                                </Form.Item>
+                            </Space>
+                        </Form>
+                    </Modal>
+
+                    {/* 自动蒸馏提案微调并批准弹窗（v2.30.0） */}
+                    <Modal
+                        title="微调待审卡片并批准入库"
+                        open={!!distillEditProp}
+                        onCancel={() => setDistillEditProp(null)}
+                        onOk={submitDistillEditApprove}
+                        confirmLoading={distillEditSaving}
+                        okText="确认批准并入库"
+                        width={680}
+                    >
+                        <Form form={distillEditForm} layout="vertical" style={{ marginTop: 10 }}>
+                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 140px 140px', gap: 10 }}>
+                                <Form.Item name="target_slug" label="目标记忆 Slug" rules={[{ required: true, message: '请输入目标 slug' }]}>
+                                    <Input placeholder="project-xxx" />
+                                </Form.Item>
+                                <Form.Item name="operation" label="写入模式">
+                                    <Select options={[
+                                        { value: 'create', label: '新建记忆' },
+                                        { value: 'append', label: '追加补充' },
+                                        { value: 'update', label: '覆写更新' }
+                                    ]} />
+                                </Form.Item>
+                                <Form.Item name="category" label="分类">
+                                    <Select options={CATEGORY_OPTIONS.map(c => ({ value: c.value, label: c.label }))} />
+                                </Form.Item>
+                            </div>
+                            <Form.Item name="title" label="标题" rules={[{ required: true, message: '请输入标题' }]}>
+                                <Input />
+                            </Form.Item>
+                            <Form.Item name="summary" label="检索摘要">
+                                <Input />
+                            </Form.Item>
+                            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 10 }}>
+                                <Form.Item name="tags" label="标签">
+                                    <Select mode="tags" tokenSeparators={[',', '，']} placeholder="回车添加标签" />
+                                </Form.Item>
+                                <Form.Item name="aliases" label="检索别名（中英文）">
+                                    <Select mode="tags" tokenSeparators={[',', '，']} placeholder="回车添加别名" />
+                                </Form.Item>
+                            </div>
+                            <Form.Item name="content" label="Markdown 正文" rules={[{ required: true, message: '请输入正文' }]}>
+                                <Input.TextArea rows={8} style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12.5 }} />
+                            </Form.Item>
+                            <Form.Item name="review_note" label="审核备注（可选）">
+                                <Input placeholder="如：实机核实无误后入库" />
+                            </Form.Item>
+                        </Form>
+                    </Modal>
 
                 </ConfigProvider>
             );

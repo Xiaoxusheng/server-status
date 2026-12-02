@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -842,10 +843,11 @@ func buildMCPToolsForToken(tok *VaultToken) []mcpToolDef {
 						"superseded_by": map[string]interface{}{"type": "string", "description": "当 status=superseded 时指向替代的新记忆 slug（后续检索与读取将自动重定向）"},
 						"ttl_days":      map[string]interface{}{"type": "integer", "description": "内容保质期天数（0 表示不限；到期后 get_memory 与体检会提示重新实测核验）"},
 						"verified":      map[string]interface{}{"type": "boolean", "description": "为 true 时将 verified_at 刷新为当前 UTC 时间（表示刚经实机/代码核验）"},
-						"summary":       map[string]interface{}{"type": "string", "description": "一句话摘要（供其他 Agent 快速检索命中）"},
-						"content":       map[string]interface{}{"type": "string", "description": "Markdown 正文内容（严禁包含密钥/私钥或异常控制字符）"},
-						"append":        map[string]interface{}{"type": "boolean", "description": "为 true 时追加到已有记忆末尾而非整篇覆盖（推荐用于增量补充）"},
-						"reason":        map[string]interface{}{"type": "string", "description": "说明本次写入来源与实测依据（如 commit hash / 命令输出，写入审计与日报）"},
+						"summary":             map[string]interface{}{"type": "string", "description": "一句话摘要（供其他 Agent 快速检索命中）"},
+						"content":             map[string]interface{}{"type": "string", "description": "Markdown 正文内容（严禁包含密钥/私钥或异常控制字符）"},
+						"append":              map[string]interface{}{"type": "boolean", "description": "为 true 时追加到已有记忆末尾而非整篇覆盖（推荐用于增量补充）"},
+						"expected_updated_at": map[string]interface{}{"type": "string", "description": "可选乐观锁基线：传入上次 get_memory 拿到的 updated_at（RFC3339）；若期间已被其他 Agent 或管理员修改则拒绝覆盖并返回 version_conflict 与最新时间戳"},
+						"reason":              map[string]interface{}{"type": "string", "description": "说明本次写入来源与实测依据（如 commit hash / 命令输出，写入审计与日报）"},
 					},
 					"required": []string{"slug", "content"},
 				},
@@ -1942,19 +1944,20 @@ func execMCPAuditMemories(ctx context.Context, raw json.RawMessage, tok *VaultTo
 func execMCPUpsertMemory(ctx context.Context, raw json.RawMessage, tok *VaultToken, clientIP string) mcpToolResult {
 	start := time.Now()
 	var args struct {
-		Slug         string   `json:"slug"`
-		Title        string   `json:"title"`
-		Category     string   `json:"category"`
-		Tags         []string `json:"tags"`
-		Aliases      []string `json:"aliases"`
-		Status       string   `json:"status"`
-		SupersededBy string   `json:"superseded_by"`
-		TTLDays      int      `json:"ttl_days"`
-		Verified     bool     `json:"verified"`
-		Summary      string   `json:"summary"`
-		Content      string   `json:"content"`
-		Append       bool     `json:"append"`
-		Reason       string   `json:"reason"`
+		Slug              string   `json:"slug"`
+		Title             string   `json:"title"`
+		Category          string   `json:"category"`
+		Tags              []string `json:"tags"`
+		Aliases           []string `json:"aliases"`
+		Status            string   `json:"status"`
+		SupersededBy      string   `json:"superseded_by"`
+		TTLDays           int      `json:"ttl_days"`
+		Verified          bool     `json:"verified"`
+		Summary           string   `json:"summary"`
+		Content           string   `json:"content"`
+		Append            bool     `json:"append"`
+		ExpectedUpdatedAt string   `json:"expected_updated_at"`
+		Reason            string   `json:"reason"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return mcpToolJSON(map[string]string{"error": "参数 JSON 格式无效"}, true)
@@ -1986,7 +1989,7 @@ func execMCPUpsertMemory(ctx context.Context, raw json.RawMessage, tok *VaultTok
 	if args.Verified {
 		verifiedAt = vaultNowUTC()
 	}
-	mem, op, err := vaultStore.UpsertMemoryByAgent(VaultMemory{
+	mem, op, err := vaultStore.UpsertMemoryByAgentWithCAS(VaultMemory{
 		Slug:         slug,
 		Title:        args.Title,
 		Category:     args.Category,
@@ -1998,7 +2001,7 @@ func execMCPUpsertMemory(ctx context.Context, raw json.RawMessage, tok *VaultTok
 		VerifiedAt:   verifiedAt,
 		Summary:      args.Summary,
 		Content:      args.Content,
-	}, args.Append, tok.Name, reasonNote)
+	}, args.Append, args.ExpectedUpdatedAt, tok.Name, reasonNote)
 	if err != nil {
 		if errors.Is(err, vaultErrLocked) {
 			vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.upsert_memory", "memory", slug, "deny", "memory_locked", true)
@@ -2008,6 +2011,28 @@ func execMCPUpsertMemory(ctx context.Context, raw json.RawMessage, tok *VaultTok
 				"slug":   slug,
 				"hint":   "该条目已锁定，请改用 flag_memory(slug, reason, evidence, suggested_fix) 提交纠错建议",
 			}, true)
+		}
+		if errors.Is(err, vaultErrVersionConflict) {
+			conflictPreview := &VaultLivePreview{
+				Verb:       "乐观锁拦截覆盖",
+				Title:      slug,
+				Subtitle:   "并发写入版本冲突",
+				Snippet:    vaultPreviewSnippet(err.Error(), 170),
+				Badges:     []string{"版本冲突", "防并发覆盖"},
+				DurationMs: time.Since(start).Milliseconds(),
+			}
+			vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.upsert_memory", "memory", slug, "deny", "version_conflict", true, conflictPreview)
+			resp := map[string]interface{}{
+				"error":  err.Error(),
+				"reason": "version_conflict",
+				"slug":   slug,
+				"hint":   "检测到其他 Agent 或管理员已更新该记忆：请先重新调用 get_memory 读取最新版，合并改动后携带新的 expected_updated_at 提交",
+			}
+			if mem != nil {
+				resp["current_updated_at"] = mem.UpdatedAt
+				resp["current_updated_by"] = mem.UpdatedBy
+			}
+			return mcpToolJSON(resp, true)
 		}
 		vaultStore.RecordAccessLog("agent_token", tok.Name, clientIP, "mcp.upsert_memory", "memory", slug, "deny", "invalid_input", true)
 		return mcpToolJSON(map[string]string{"error": err.Error()}, true)
@@ -2629,16 +2654,120 @@ func execMCPGetSecret(ctx context.Context, raw json.RawMessage, tok *VaultToken,
 // 仅限本机具有数据库目录权限（root）的管理员使用，用于无头环境签发 Agent Token 或批量导入服务器资产/记忆/模板。
 // 所有操作同样写入 VaultStore 与审计日志，不暴露任何 Web 密码。
 
+// resolveVaultCLIDataDir 为 vault-cli 智能探测已有 agent_vault.db 所在目录，
+// 防止未传 SERVER_STATUS_HOME 时默默在 /opt/server-status/ 下新建空库。
+// 探测优先级：
+//  1. 显式 SERVER_STATUS_HOME 环境变量（显式指定时允许初始化新库）；
+//  2. 当前工作目录 ./agent_vault.db；
+//  3. 常见生产目录 /home/os/agent_vault.db；
+//  4. 二进制所在目录 <exeDir>/agent_vault.db；
+//  5. 默认数据目录 fallbackHome/agent_vault.db。
+//
+// 若全部位置均不存在现有库且 allowInit=false，返回明确报错而非静默建空库。
+func resolveVaultCLIDataDir(envHome, cwd, exeDir, fallbackHome string, allowInit bool) (string, error) {
+	if root := strings.TrimSpace(envHome); root != "" {
+		return root, nil
+	}
+	candidates := make([]string, 0, 4)
+	seen := make(map[string]bool, 4)
+	addCand := func(d string) {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			return
+		}
+		clean := filepath.Clean(d)
+		if seen[clean] {
+			return
+		}
+		seen[clean] = true
+		candidates = append(candidates, clean)
+	}
+	addCand(cwd)
+	addCand("/home/os")
+	addCand(exeDir)
+	addCand(fallbackHome)
+
+	for _, dir := range candidates {
+		dbFile := filepath.Join(dir, "agent_vault.db")
+		if info, err := os.Stat(dbFile); err == nil && !info.IsDir() {
+			return dir, nil
+		}
+	}
+	if allowInit {
+		if fb := strings.TrimSpace(fallbackHome); fb != "" {
+			return fb, nil
+		}
+		return "/opt/server-status", nil
+	}
+	return "", fmt.Errorf("未找到现有 agent_vault.db（已检查: %s）；请通过 SERVER_STATUS_HOME=/path 指定数据目录，或追加 --init 允许新建空库", strings.Join(candidates, ", "))
+}
+
+func vaultCLIDataRoot(allowInit bool) (string, error) {
+	cwd, _ := os.Getwd()
+	exeDir := ""
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		exeDir = filepath.Dir(exe)
+	}
+	return resolveVaultCLIDataDir(os.Getenv("SERVER_STATUS_HOME"), cwd, exeDir, dataRoot(), allowInit)
+}
+
 func runVaultCLI(args []string) int {
+	allowInit := false
+	filteredArgs := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "--init" {
+			allowInit = true
+			continue
+		}
+		filteredArgs = append(filteredArgs, a)
+	}
+	args = filteredArgs
+
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: server-status vault-cli <doctor|token-create|token-temp|sync-rules|server-upsert|memory-upsert|memory-lock|memory-audit|prompt-upsert|secret-unused|memory-cold|audit-archive-stats|backup|backup-list|backup-restore> ...")
+		fmt.Fprintln(os.Stderr, "用法: server-status vault-cli [--init] <doctor|token-create|token-temp|sync-rules|server-upsert|memory-upsert|memory-lock|memory-set-aliases|memory-archive-old|memory-audit|flag-resolve|prompt-upsert|secret-unused|memory-cold|audit-archive-stats|backup|backup-list|backup-restore> ...")
 		return 2
 	}
-	// doctor 为纯客户端/远端巡检命令，无需打开本机 agent_vault.db
+	// doctor 与 backup-restore 无需打开本机现有 agent_vault.db
 	if args[0] == "doctor" {
 		return runVaultDoctor(args[1:])
 	}
-	st, err := NewVaultStore(dataRoot() + string(os.PathSeparator) + "agent_vault.db")
+	if args[0] == "backup-restore" {
+		// 用法: vault-cli backup-restore <备份文件> [--to /path/agent_vault.db]
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "用法: server-status vault-cli backup-restore <备份文件> [--to 目标路径]")
+			return 2
+		}
+		src := args[1]
+		dst := src + ".restored.db"
+		for i := 2; i < len(args); i++ {
+			if args[i] == "--to" && i+1 < len(args) {
+				dst = args[i+1]
+			}
+		}
+		if err := RestoreVaultBackupFile(src, dst, vaultBackupPassphrase()); err != nil {
+			fmt.Fprintf(os.Stderr, "恢复失败: %v\n", err)
+			return 1
+		}
+		hintRoot, err := vaultCLIDataRoot(true)
+		if err != nil {
+			hintRoot = dataRoot()
+		}
+		targetDB := filepath.Join(hintRoot, "agent_vault.db")
+		fmt.Printf("已还原到 %s\n下一步（会短暂停服）：\nsystemctl stop server-status && cp -a %s %s && chmod 600 %s && systemctl start server-status\n",
+			dst, dst, targetDB, targetDB)
+		return 0
+	}
+
+	rootDir, err := vaultCLIDataRoot(allowInit)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "定位 agent_vault.db 失败: %v\n", err)
+		return 1
+	}
+	// 同步设置 SERVER_STATUS_HOME 供内部辅助函数（如 vaultBackupDir）沿用同一目录
+	if strings.TrimSpace(os.Getenv("SERVER_STATUS_HOME")) == "" {
+		_ = os.Setenv("SERVER_STATUS_HOME", rootDir)
+	}
+	st, err := NewVaultStore(filepath.Join(rootDir, "agent_vault.db"))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "打开 agent_vault.db 失败: %v\n", err)
 		return 1
@@ -2800,6 +2929,168 @@ func runVaultCLI(args []string) int {
 		_ = json.NewEncoder(os.Stdout).Encode(updated)
 		return 0
 
+	case "memory-set-aliases":
+		// 用法: vault-cli memory-set-aliases <slug> <alias1,alias2,...> [--replace]
+		if len(args) < 3 {
+			fmt.Fprintln(os.Stderr, "用法: server-status vault-cli memory-set-aliases <slug> <alias1,alias2,...> [--replace]")
+			return 2
+		}
+		replaceMode := false
+		for _, a := range args[3:] {
+			if a == "--replace" {
+				replaceMode = true
+			}
+		}
+		rawAliases := strings.Split(args[2], ",")
+		addList := make([]string, 0, len(rawAliases))
+		for _, item := range rawAliases {
+			if t := strings.TrimSpace(item); t != "" {
+				addList = append(addList, t)
+			}
+		}
+		existing, err := st.GetMemoryBySlugOrID(args[1])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "查找记忆失败: %v\n", err)
+			return 1
+		}
+		next := *existing
+		if replaceMode {
+			next.Aliases = vaultNormalizeTags(addList)
+		} else {
+			next.Aliases = vaultNormalizeTags(append(append([]string(nil), existing.Aliases...), addList...))
+		}
+		updated, uerr := st.UpdateMemoryWithActor(existing.ID, next, "cli_root", "cli_root", "cli.set_aliases")
+		if uerr != nil {
+			fmt.Fprintf(os.Stderr, "更新别名失败: %v\n", uerr)
+			return 1
+		}
+		st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "memory.update", "memory", updated.Slug, "allow", "cli_set_aliases:"+strings.Join(updated.Aliases, ","), true)
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]interface{}{
+			"slug":    updated.Slug,
+			"aliases": updated.Aliases,
+		})
+		return 0
+
+	case "memory-archive-old":
+		// 用法: vault-cli memory-archive-old <slug> [--keep-recent=3] [--days=1]
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "用法: server-status vault-cli memory-archive-old <slug> [--keep-recent=3] [--days=1]")
+			return 2
+		}
+		slug := strings.TrimSpace(args[1])
+		keepRecent := 3
+		days := 1
+		for _, a := range args[2:] {
+			switch {
+			case strings.HasPrefix(a, "--keep-recent="):
+				if v, perr := strconv.Atoi(strings.TrimPrefix(a, "--keep-recent=")); perr == nil && v >= 0 {
+					keepRecent = v
+				}
+			case strings.HasPrefix(a, "--days="):
+				if v, perr := strconv.Atoi(strings.TrimPrefix(a, "--days=")); perr == nil && v >= 0 {
+					days = v
+				}
+			}
+		}
+		preview, err := st.PreviewMemoryArchive(slug, days)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "预览记忆可归档段落失败: %v\n", err)
+			return 1
+		}
+		if len(preview.Sections) <= keepRecent {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]interface{}{
+				"slug":           preview.Slug,
+				"archived":       false,
+				"total_sections": len(preview.Sections),
+				"keep_recent":    keepRecent,
+				"message":        "日期段落数未超过保留上限，无需归档",
+			})
+			return 0
+		}
+		// 按日期降序排列（同日期按段落先后倒序），保留最新 keepRecent 段，其余全部移入只读历史归档
+		ordered := append([]VaultArchiveSectionPreview(nil), preview.Sections...)
+		sort.Slice(ordered, func(i, j int) bool {
+			if ordered[i].Date != ordered[j].Date {
+				return ordered[i].Date > ordered[j].Date
+			}
+			return ordered[i].Index > ordered[j].Index
+		})
+		selected := make([]int, 0, len(ordered)-keepRecent)
+		for i := keepRecent; i < len(ordered); i++ {
+			selected = append(selected, ordered[i].Index)
+		}
+		sort.Ints(selected)
+		arch, aerr := st.ArchiveMemorySections(preview.MemoryID, days, selected, preview.ContentHash, "web_user", "cli_root")
+		if aerr != nil {
+			fmt.Fprintf(os.Stderr, "归档旧段落失败: %v\n", aerr)
+			return 1
+		}
+		st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "memory.archive", "memory", preview.Slug, "allow", fmt.Sprintf("cli_archive_old sections=%d chars=%d", arch.SectionCount, arch.CharCount), true)
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]interface{}{
+			"slug":              preview.Slug,
+			"archived":          true,
+			"archived_sections": arch.SectionCount,
+			"archived_chars":    arch.CharCount,
+			"kept_sections":     keepRecent,
+			"archive_id":        arch.ID,
+			"archive_title":     arch.Title,
+		})
+		return 0
+
+	case "flag-resolve":
+		// 用法: vault-cli flag-resolve <slug-or-flag-id> [--status=resolved|dismissed] [--note=...]
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "用法: server-status vault-cli flag-resolve <slug-or-flag-id> [--status=resolved|dismissed] [--note=...]")
+			return 2
+		}
+		target := strings.TrimSpace(args[1])
+		status := "resolved"
+		note := ""
+		for i := 2; i < len(args); i++ {
+			a := args[i]
+			switch {
+			case strings.HasPrefix(a, "--status="):
+				status = strings.TrimSpace(strings.TrimPrefix(a, "--status="))
+			case strings.HasPrefix(a, "--note="):
+				note = strings.TrimSpace(strings.TrimPrefix(a, "--note="))
+			case a == "--note" && i+1 < len(args):
+				i++
+				note = strings.TrimSpace(args[i])
+			}
+		}
+		var resolved []VaultMemoryFlag
+		if strings.HasPrefix(target, "mflg_") {
+			item, rerr := st.ResolveMemoryFlag(target, status, "cli_root", note)
+			if rerr != nil {
+				fmt.Fprintf(os.Stderr, "处理存疑标记失败: %v\n", rerr)
+				return 1
+			}
+			st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "memory.flag_resolve", "memory", item.Slug, "allow", fmt.Sprintf("flag=%s status=%s", item.ID, status), true)
+			resolved = append(resolved, *item)
+		} else {
+			openFlags, ferr := st.ListMemoryFlags(target, "open", 50)
+			if ferr != nil {
+				fmt.Fprintf(os.Stderr, "查询存疑标记失败: %v\n", ferr)
+				return 1
+			}
+			for _, f := range openFlags {
+				item, rerr := st.ResolveMemoryFlag(f.ID, status, "cli_root", note)
+				if rerr != nil {
+					fmt.Fprintf(os.Stderr, "处理存疑标记 %s 失败: %v\n", f.ID, rerr)
+					return 1
+				}
+				st.RecordAccessLog("web_user", "cli_root", "127.0.0.1", "memory.flag_resolve", "memory", item.Slug, "allow", fmt.Sprintf("flag=%s status=%s", item.ID, status), true)
+				resolved = append(resolved, *item)
+			}
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]interface{}{
+			"target":         target,
+			"status":         status,
+			"resolved_count": len(resolved),
+			"flags":          resolved,
+		})
+		return 0
+
 	case "memory-audit":
 		report, err := st.RunMemoryAudit(60)
 		if err != nil {
@@ -2931,27 +3222,6 @@ func runVaultCLI(args []string) int {
 			"config":    st.GetBackupConfig(),
 		}, "", "  ")
 		fmt.Println(string(out))
-		return 0
-
-	case "backup-restore":
-		// 用法: vault-cli backup-restore <备份文件> [--to /path/agent_vault.db]
-		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "用法: server-status vault-cli backup-restore <备份文件> [--to 目标路径]")
-			return 2
-		}
-		src := args[1]
-		dst := src + ".restored.db"
-		for i := 2; i < len(args); i++ {
-			if args[i] == "--to" && i+1 < len(args) {
-				dst = args[i+1]
-			}
-		}
-		if err := RestoreVaultBackupFile(src, dst, vaultBackupPassphrase()); err != nil {
-			fmt.Fprintf(os.Stderr, "恢复失败: %v\n", err)
-			return 1
-		}
-		fmt.Printf("已还原到 %s\n下一步（会短暂停服）：\nsystemctl stop server-status && cp -a %s %s && chmod 600 %s && systemctl start server-status\n",
-			dst, dst, filepath.Join(dataRoot(), "agent_vault.db"), filepath.Join(dataRoot(), "agent_vault.db"))
 		return 0
 
 	default:

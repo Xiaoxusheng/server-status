@@ -723,3 +723,457 @@ func (s *VaultStore) GetMemoryAuditLinkStats() (brokenByID map[string][]string, 
 	}
 	return brokenByID, linkedIDs, rows.Err()
 }
+
+// ==================== 6. 知识图谱全量拓扑（Knowledge Graph） ====================
+
+// VaultGraphNode 知识图谱节点（记忆 / 服务器 / 任务接力棒 / 断链幽灵节点）
+type VaultGraphNode struct {
+	ID        string   `json:"id"`
+	Kind      string   `json:"kind"`   // memory | server | handoff | broken
+	RawID     string   `json:"raw_id"` // 数据库主键或缺失 slug
+	Slug      string   `json:"slug"`
+	Label     string   `json:"label"`
+	Category  string   `json:"category,omitempty"`
+	Status    string   `json:"status,omitempty"`
+	Pinned    bool     `json:"pinned,omitempty"`
+	Locked    bool     `json:"locked,omitempty"`
+	ReadCount int      `json:"read_count,omitempty"`
+	OpenFlags int      `json:"open_flags,omitempty"`
+	Degree    int      `json:"degree"`
+	InDegree  int      `json:"in_degree"`
+	OutDegree int      `json:"out_degree"`
+	IsOrphan  bool     `json:"is_orphan,omitempty"`
+	Tags      []string `json:"tags,omitempty"`
+	UpdatedAt string   `json:"updated_at,omitempty"`
+}
+
+// VaultGraphEdge 知识图谱有向边
+type VaultGraphEdge struct {
+	ID     string `json:"id"`
+	Source string `json:"source"`
+	Target string `json:"target"`
+	Kind   string `json:"kind"` // wikilink | broken_link | superseded | project_server | project_handoff
+	Label  string `json:"label,omitempty"`
+}
+
+// VaultGraphStats 图谱全局统计指标
+type VaultGraphStats struct {
+	TotalNodes       int `json:"total_nodes"`
+	TotalEdges       int `json:"total_edges"`
+	MemoryCount      int `json:"memory_count"`
+	ServerCount      int `json:"server_count"`
+	HandoffCount     int `json:"handoff_count"`
+	BrokenCount      int `json:"broken_count"`
+	OrphanCount      int `json:"orphan_count"`
+	WikilinkCount    int `json:"wikilink_count"`
+	BrokenLinkCount  int `json:"broken_link_count"`
+	SupersededCount  int `json:"superseded_count"`
+	ProjectLinkCount int `json:"project_link_count"`
+}
+
+// VaultKnowledgeGraph 知识图谱完整载荷
+type VaultKnowledgeGraph struct {
+	GeneratedAt string           `json:"generated_at"`
+	Nodes       []VaultGraphNode `json:"nodes"`
+	Edges       []VaultGraphEdge `json:"edges"`
+	Stats       VaultGraphStats  `json:"stats"`
+	TopHubs     []string         `json:"top_hubs"`
+}
+
+// vaultContainsToken 宽松词界匹配（避免短词如 "go" 在英文单词中误匹配）
+func vaultContainsToken(haystackLower, needleLower string) bool {
+	if needleLower == "" || len(needleLower) < 3 {
+		return false
+	}
+	idx := 0
+	for {
+		pos := strings.Index(haystackLower[idx:], needleLower)
+		if pos < 0 {
+			return false
+		}
+		start := idx + pos
+		end := start + len(needleLower)
+		leftOK := start == 0 || !vaultIsASCIIAlphaNum(haystackLower[start-1])
+		rightOK := end >= len(haystackLower) || !vaultIsASCIIAlphaNum(haystackLower[end])
+		if leftOK && rightOK {
+			return true
+		}
+		idx = start + 1
+	}
+}
+
+func vaultIsASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+// BuildKnowledgeGraph 聚合记忆 [[slug]] 互链、superseded_by 演进链与「项目 → 服务器 → 记忆 → 接力棒」跨资产关系图。
+func (s *VaultStore) BuildKnowledgeGraph(includeArchived bool) (*VaultKnowledgeGraph, error) {
+	if s == nil || s.db == nil {
+		return &VaultKnowledgeGraph{
+			GeneratedAt: vaultNowUTC(),
+			Nodes:       []VaultGraphNode{},
+			Edges:       []VaultGraphEdge{},
+			TopHubs:     []string{},
+		}, nil
+	}
+
+	// 1. 顺序读取全量记忆、服务器、接力棒与 wikilink 索引（严格遵循 MaxOpenConns=1 不嵌套查询）
+	allMems, err := s.ListMemoriesByOptions(VaultMemoryListOpts{Status: "all"})
+	if err != nil {
+		return nil, err
+	}
+	servers, err := s.ListServers("", "", "")
+	if err != nil {
+		return nil, err
+	}
+	handoffs, err := s.ListHandoffs("", "", 200)
+	if err != nil {
+		return nil, err
+	}
+
+	type rawLink struct{ fromID, toSlug string }
+	var rawLinks []rawLink
+	if rows, lerr := s.db.Query(`SELECT from_id, to_slug FROM vault_memory_links`); lerr == nil {
+		for rows.Next() {
+			var rl rawLink
+			if rows.Scan(&rl.fromID, &rl.toSlug) == nil {
+				rawLinks = append(rawLinks, rl)
+			}
+		}
+		rows.Close()
+	}
+
+	// 全库 slug -> VaultMemory 映射（用于区分真实断链 vs 指向已归档记忆）
+	allMemBySlug := make(map[string]VaultMemory, len(allMems))
+	for _, m := range allMems {
+		allMemBySlug[strings.ToLower(strings.TrimSpace(m.Slug))] = m
+	}
+
+	nodeIndex := make(map[string]int, len(allMems)+len(servers)+len(handoffs)+8)
+	nodes := make([]VaultGraphNode, 0, len(allMems)+len(servers)+len(handoffs))
+	addNode := func(n VaultGraphNode) string {
+		if _, ok := nodeIndex[n.ID]; ok {
+			return n.ID
+		}
+		nodeIndex[n.ID] = len(nodes)
+		nodes = append(nodes, n)
+		return n.ID
+	}
+
+	includedMemIDs := make(map[string]VaultMemory, len(allMems))
+	includedMemSlugToNode := make(map[string]string, len(allMems))
+	for _, m := range allMems {
+		st := strings.ToLower(strings.TrimSpace(m.Status))
+		if st == "" {
+			st = "active"
+		}
+		if !includeArchived && st == "archived" {
+			continue
+		}
+		nid := "mem:" + m.ID
+		includedMemIDs[m.ID] = m
+		includedMemSlugToNode[strings.ToLower(strings.TrimSpace(m.Slug))] = nid
+		label := strings.TrimSpace(m.Title)
+		if label == "" {
+			label = m.Slug
+		}
+		addNode(VaultGraphNode{
+			ID:        nid,
+			Kind:      "memory",
+			RawID:     m.ID,
+			Slug:      m.Slug,
+			Label:     label,
+			Category:  m.Category,
+			Status:    st,
+			Pinned:    m.Pinned,
+			Locked:    m.Locked,
+			ReadCount: m.ReadCount,
+			OpenFlags: m.OpenFlagsCount,
+			Tags:      m.Tags,
+			UpdatedAt: m.UpdatedAt,
+		})
+	}
+
+	for _, sv := range servers {
+		label := strings.TrimSpace(sv.Name)
+		if label == "" {
+			label = sv.Alias
+		}
+		addNode(VaultGraphNode{
+			ID:        "srv:" + sv.ID,
+			Kind:      "server",
+			RawID:     sv.ID,
+			Slug:      sv.Alias,
+			Label:     label,
+			Category:  sv.Region,
+			Status:    "active",
+			Tags:      sv.RoleTags,
+			UpdatedAt: sv.UpdatedAt,
+		})
+	}
+
+	for _, h := range handoffs {
+		if !includeArchived && h.Status == "archived" {
+			continue
+		}
+		label := strings.TrimSpace(h.Title)
+		if label == "" {
+			label = h.Project
+		}
+		addNode(VaultGraphNode{
+			ID:        "ho:" + h.ID,
+			Kind:      "handoff",
+			RawID:     h.ID,
+			Slug:      h.Project,
+			Label:     label,
+			Category:  h.Branch,
+			Status:    h.Status,
+			UpdatedAt: h.UpdatedAt,
+		})
+	}
+
+	edges := make([]VaultGraphEdge, 0, len(rawLinks)+len(servers)*4+len(handoffs)*2)
+	edgeSeen := make(map[string]bool, len(rawLinks)+32)
+	addEdge := func(src, dst, kind, label string) {
+		if src == "" || dst == "" || src == dst {
+			return
+		}
+		key := src + "->" + dst + "|" + kind
+		if edgeSeen[key] {
+			return
+		}
+		edgeSeen[key] = true
+		edges = append(edges, VaultGraphEdge{
+			ID:     fmt.Sprintf("e%d", len(edges)+1),
+			Source: src,
+			Target: dst,
+			Kind:   kind,
+			Label:  label,
+		})
+	}
+
+	ensureBrokenNode := func(missingSlug string) string {
+		sl := strings.ToLower(strings.TrimSpace(missingSlug))
+		nid := "broken:" + sl
+		addNode(VaultGraphNode{
+			ID:     nid,
+			Kind:   "broken",
+			RawID:  sl,
+			Slug:   sl,
+			Label:  "缺失记忆: " + sl,
+			Status: "missing",
+		})
+		return nid
+	}
+
+	// 2. [[slug]] 互链 & 断链幽灵节点
+	for _, rl := range rawLinks {
+		if _, ok := includedMemIDs[rl.fromID]; !ok {
+			continue
+		}
+		srcNID := "mem:" + rl.fromID
+		toLower := strings.ToLower(strings.TrimSpace(rl.toSlug))
+		if dstNID, ok := includedMemSlugToNode[toLower]; ok {
+			addEdge(srcNID, dstNID, "wikilink", "引用")
+		} else if _, existsInDB := allMemBySlug[toLower]; !existsInDB {
+			// 目标 slug 全库都不存在，才是真正的死链
+			ghostNID := ensureBrokenNode(toLower)
+			addEdge(srcNID, ghostNID, "broken_link", "死链")
+		}
+	}
+
+	// 3. superseded_by 演进链
+	for _, m := range includedMemIDs {
+		sb := strings.ToLower(strings.TrimSpace(m.SupersededBy))
+		if sb == "" {
+			continue
+		}
+		srcNID := "mem:" + m.ID
+		if dstNID, ok := includedMemSlugToNode[sb]; ok {
+			addEdge(srcNID, dstNID, "superseded", "演进替代")
+		} else if _, existsInDB := allMemBySlug[sb]; !existsInDB {
+			ghostNID := ensureBrokenNode(sb)
+			addEdge(srcNID, ghostNID, "broken_link", "替代目标缺失")
+		}
+	}
+
+	// 4. 记忆 ↔ 服务器 / 接力棒 ↔ 服务器（按别名/主机/托管服务关联）
+	type memIndexText struct {
+		mem       VaultMemory
+		nid       string
+		slugLower string
+		metaLower string
+		fullLower string
+		tagSet    map[string]bool
+	}
+	memTexts := make([]memIndexText, 0, len(includedMemIDs))
+	for _, m := range includedMemIDs {
+		tset := make(map[string]bool, len(m.Tags)+len(m.Aliases))
+		for _, t := range m.Tags {
+			if lt := strings.ToLower(strings.TrimSpace(t)); lt != "" {
+				tset[lt] = true
+			}
+		}
+		for _, a := range m.Aliases {
+			if la := strings.ToLower(strings.TrimSpace(a)); la != "" {
+				tset[la] = true
+			}
+		}
+		meta := strings.ToLower(m.Slug + " " + m.Title + " " + m.Summary + " " + strings.Join(m.Tags, " ") + " " + strings.Join(m.Aliases, " "))
+		// 仅取正文前 4000 字节用于实体识别，兼顾性能与相关性
+		bodySample := m.Content
+		if len(bodySample) > 4000 {
+			bodySample = bodySample[:4000]
+		}
+		memTexts = append(memTexts, memIndexText{
+			mem:       m,
+			nid:       "mem:" + m.ID,
+			slugLower: strings.ToLower(m.Slug),
+			metaLower: meta,
+			fullLower: meta + " " + strings.ToLower(bodySample),
+			tagSet:    tset,
+		})
+	}
+
+	for _, sv := range servers {
+		srvNID := "srv:" + sv.ID
+		aliasLower := strings.ToLower(strings.TrimSpace(sv.Alias))
+		hostLower := strings.ToLower(strings.TrimSpace(sv.Host))
+		svcNames := make([]string, 0, len(sv.Services))
+		for _, svc := range sv.Services {
+			if sn := strings.ToLower(strings.TrimSpace(svc.Name)); len(sn) >= 3 {
+				svcNames = append(svcNames, sn)
+			}
+		}
+		for _, mt := range memTexts {
+			matched := ""
+			if aliasLower != "" && (mt.tagSet[aliasLower] || vaultContainsToken(mt.metaLower, aliasLower)) {
+				matched = "部署/资产"
+			} else if hostLower != "" && len(hostLower) >= 7 && strings.Contains(mt.fullLower, hostLower) {
+				matched = "主机关联"
+			} else {
+				for _, sn := range svcNames {
+					if mt.slugLower == sn || mt.slugLower == "project-"+sn || mt.tagSet[sn] {
+						matched = "托管服务:" + sn
+						break
+					}
+				}
+			}
+			if matched != "" {
+				addEdge(mt.nid, srvNID, "project_server", matched)
+			}
+		}
+		// 接力棒 ↔ 服务器（接力棒项目名匹配服务器托管服务或备注）
+		for _, h := range handoffs {
+			if !includeArchived && h.Status == "archived" {
+				continue
+			}
+			projLower := strings.ToLower(strings.TrimSpace(h.Project))
+			if len(projLower) < 3 {
+				continue
+			}
+			hoNID := "ho:" + h.ID
+			hitSrv := false
+			for _, sn := range svcNames {
+				if sn == projLower || strings.Contains(sn, projLower) || strings.Contains(projLower, sn) {
+					hitSrv = true
+					break
+				}
+			}
+			if !hitSrv && aliasLower != "" && vaultContainsToken(strings.ToLower(h.Title+" "+h.Summary+" "+h.Notes), aliasLower) {
+				hitSrv = true
+			}
+			if hitSrv {
+				addEdge(hoNID, srvNID, "project_server", "运行宿主机")
+			}
+		}
+	}
+
+	// 5. 接力棒 ↔ 项目记忆
+	for _, h := range handoffs {
+		if !includeArchived && h.Status == "archived" {
+			continue
+		}
+		projLower := strings.ToLower(strings.TrimSpace(h.Project))
+		if projLower == "" {
+			continue
+		}
+		hoNID := "ho:" + h.ID
+		for _, mt := range memTexts {
+			if mt.slugLower == projLower ||
+				mt.slugLower == "project-"+projLower ||
+				mt.tagSet[projLower] ||
+				(len(projLower) >= 4 && strings.HasPrefix(mt.slugLower, "project-"+projLower+"-")) {
+				addEdge(hoNID, mt.nid, "project_handoff", "项目交接")
+			}
+		}
+	}
+
+	// 6. 统计度数、孤岛与枢纽节点
+	var stats VaultGraphStats
+	for _, e := range edges {
+		if idx, ok := nodeIndex[e.Source]; ok {
+			nodes[idx].OutDegree++
+			nodes[idx].Degree++
+		}
+		if idx, ok := nodeIndex[e.Target]; ok {
+			nodes[idx].InDegree++
+			nodes[idx].Degree++
+		}
+		switch e.Kind {
+		case "wikilink":
+			stats.WikilinkCount++
+		case "broken_link":
+			stats.BrokenLinkCount++
+		case "superseded":
+			stats.SupersededCount++
+		case "project_server", "project_handoff":
+			stats.ProjectLinkCount++
+		}
+	}
+
+	hubCands := make([]VaultGraphNode, 0, len(nodes))
+	for i := range nodes {
+		switch nodes[i].Kind {
+		case "memory":
+			stats.MemoryCount++
+			if nodes[i].Degree == 0 {
+				nodes[i].IsOrphan = true
+				stats.OrphanCount++
+			}
+		case "server":
+			stats.ServerCount++
+		case "handoff":
+			stats.HandoffCount++
+		case "broken":
+			stats.BrokenCount++
+		}
+		if nodes[i].Degree > 0 && nodes[i].Kind != "broken" {
+			hubCands = append(hubCands, nodes[i])
+		}
+	}
+	stats.TotalNodes = len(nodes)
+	stats.TotalEdges = len(edges)
+
+	sort.Slice(hubCands, func(i, j int) bool {
+		if hubCands[i].Degree != hubCands[j].Degree {
+			return hubCands[i].Degree > hubCands[j].Degree
+		}
+		if hubCands[i].ReadCount != hubCands[j].ReadCount {
+			return hubCands[i].ReadCount > hubCands[j].ReadCount
+		}
+		return hubCands[i].Slug < hubCands[j].Slug
+	})
+	topHubs := make([]string, 0, 6)
+	for i := 0; i < len(hubCands) && i < 6; i++ {
+		topHubs = append(topHubs, hubCands[i].ID)
+	}
+
+	return &VaultKnowledgeGraph{
+		GeneratedAt: vaultNowUTC(),
+		Nodes:       nodes,
+		Edges:       edges,
+		Stats:       stats,
+		TopHubs:     topHubs,
+	}, nil
+}

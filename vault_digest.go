@@ -1339,11 +1339,15 @@ func (d *vaultDigestScheduler) CheckAndSendScheduled(st *VaultStore) *VaultDiges
 		return nil
 	}
 	cfg := st.GetDigestConfig()
+	now := d.nowFunc()
+	today := now.Format("2006-01-02")
+	// 每日定时自动蒸馏钩子：到点后独立按日期幂等触发，不依赖邮件通道是否启用
+	if now.Hour() >= cfg.Hour {
+		st.RunScheduledDistillationIfDue(today)
+	}
 	if !cfg.Enabled {
 		return nil
 	}
-	now := d.nowFunc()
-	today := now.Format("2006-01-02")
 	if cfg.LastSentDate == today {
 		return nil
 	}

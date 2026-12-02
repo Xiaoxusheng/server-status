@@ -6044,9 +6044,12 @@ var httpServerRef *http.Server
 
 // main 主宰整个程序的挂载，驱动所有路由装配及守望守护协程开启
 func main() {
-	// 子命令模式：本地 MCP 多地址故障转移桥接 / 零明文密钥注入 / 本机运维管理 Vault
+	// 子命令与版本查询：版本参数直接打印退出，避免误启动服务端或初始化空库
 	if len(os.Args) >= 2 {
 		switch os.Args[1] {
+		case "--version", "-v", "version":
+			fmt.Printf("server-status %s (commit=%s buildDate=%s)\n", version, commit, buildDate)
+			os.Exit(0)
 		case "mcp-bridge":
 			os.Exit(runVaultMCPBridge())
 		case "env-run":

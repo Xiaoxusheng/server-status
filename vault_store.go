@@ -62,12 +62,13 @@ const (
 )
 
 var (
-	vaultErrNotFound      = errors.New("记录不存在")
-	vaultErrConflict      = errors.New("标识已存在")
-	vaultErrContentDrift  = errors.New("内容已发生变化")
-	vaultErrInvalidArg    = errors.New("参数无效")
-	vaultErrLocked        = errors.New("该记忆已锁定")
-	vaultErrTokenAuth     = errors.New("令牌无效或已过期")
+	vaultErrNotFound        = errors.New("记录不存在")
+	vaultErrConflict        = errors.New("标识已存在")
+	vaultErrVersionConflict = errors.New("版本冲突")
+	vaultErrContentDrift    = errors.New("内容已发生变化")
+	vaultErrInvalidArg      = errors.New("参数无效")
+	vaultErrLocked          = errors.New("该记忆已锁定")
+	vaultErrTokenAuth       = errors.New("令牌无效或已过期")
 	vaultIdentifierRe     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,79}$`)
 	vaultPromptArgRe      = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_-]{0,47}$`)
 	vaultValidCategory    = map[string]bool{"server": true, "project": true, "network": true, "account": true, "command": true, "preference": true, "note": true}
@@ -845,6 +846,27 @@ func (s *VaultStore) migrate() error {
 			FOREIGN KEY(memory_id) REFERENCES vault_memories(id) ON DELETE CASCADE
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_vault_memories_status ON vault_memories(status, updated_at DESC);`,
+		// AI 自动蒸馏待审提案表（收件箱 / 每日变更自动提炼为结构化待审卡片，管理员一键批准入库）
+		`CREATE TABLE IF NOT EXISTS vault_distill_proposals (
+			id TEXT PRIMARY KEY,
+			source_type TEXT NOT NULL DEFAULT 'inbox',
+			source_ids_json TEXT NOT NULL DEFAULT '[]',
+			target_slug TEXT NOT NULL,
+			operation TEXT NOT NULL DEFAULT 'create',
+			title TEXT NOT NULL,
+			category TEXT NOT NULL DEFAULT 'note',
+			tags_json TEXT NOT NULL DEFAULT '[]',
+			aliases_json TEXT NOT NULL DEFAULT '[]',
+			summary TEXT NOT NULL DEFAULT '',
+			content TEXT NOT NULL DEFAULT '',
+			rationale TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'pending',
+			reviewed_by TEXT NOT NULL DEFAULT '',
+			review_note TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_distill_proposals_status ON vault_distill_proposals(status, created_at DESC);`,
 	} {
 		if _, err := s.db.Exec(ddl); err != nil {
 			return err
@@ -2088,7 +2110,38 @@ func vaultContainsPrivateKey(text string) bool {
 //   - 更新/追加已有记忆时保留原有 pinned/locked 状态并自动留存旧版快照，未传字段沿用原值；
 //   - appendMode=true 在原正文末尾安全追加段落，避免覆写丢失历史记录；
 //   - 拦截 PEM 私钥等高危凭据，严禁写入普通记忆表。
+// vaultTimestampsEqual 宽松比对两个 RFC3339 时间戳是否指向同一瞬间（兼容带/不带毫秒、Z 与 +00:00）
+func vaultTimestampsEqual(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == b {
+		return true
+	}
+	if a == "" || b == "" {
+		return false
+	}
+	ta, errA := time.Parse(time.RFC3339Nano, a)
+	if errA != nil {
+		ta, errA = time.Parse(time.RFC3339, a)
+	}
+	tb, errB := time.Parse(time.RFC3339Nano, b)
+	if errB != nil {
+		tb, errB = time.Parse(time.RFC3339, b)
+	}
+	if errA != nil || errB != nil {
+		return false
+	}
+	return ta.UTC().Equal(tb.UTC())
+}
+
+// UpsertMemoryByAgent 兼容旧调用，等价于不带乐观锁的 UpsertMemoryByAgentWithCAS。
 func (s *VaultStore) UpsertMemoryByAgent(in VaultMemory, appendMode bool, actorName, changeNote string) (*VaultMemory, string, error) {
+	return s.UpsertMemoryByAgentWithCAS(in, appendMode, "", actorName, changeNote)
+}
+
+// UpsertMemoryByAgentWithCAS Agent 写入记忆（支持可选 expectedUpdatedAt 乐观锁防止多 Agent 并发覆盖）。
+// 冲突时返回 (*existing, "", vaultErrVersionConflict)，便于上层回传当前最新版本信息。
+func (s *VaultStore) UpsertMemoryByAgentWithCAS(in VaultMemory, appendMode bool, expectedUpdatedAt, actorName, changeNote string) (*VaultMemory, string, error) {
 	slug, err := vaultValidateIdentifier(in.Slug, "标识 slug")
 	if err != nil {
 		return nil, "", err
@@ -2101,13 +2154,17 @@ func (s *VaultStore) UpsertMemoryByAgent(in VaultMemory, appendMode bool, actorN
 	if vaultContainsPrivateKey(in.Content) {
 		return nil, "", fmt.Errorf("%w: 检测到私钥内容，禁止写入普通共享记忆，请由管理员录入加密密钥库", vaultErrInvalidArg)
 	}
+	expTS := strings.TrimSpace(expectedUpdatedAt)
 
-	// TOCTOU 收口：读旧行、锁定校验、append 拼接与写回收口在同一临界区内完成，
-	// 并发锁定/并发追加不再可能基于过期快照覆盖（丢更新）
+	// TOCTOU 收口：读旧行、锁定校验、乐观锁校验、append 拼接与写回收口在同一临界区内完成，
+	// 并发锁定/并发追加/并发覆盖不再可能基于过期快照丢更新
 	s.mu.Lock()
 	existing, err := s.GetMemoryBySlugOrID(slug)
 	if errors.Is(err, vaultErrNotFound) {
 		s.mu.Unlock()
+		if expTS != "" {
+			return nil, "", fmt.Errorf("%w: 记忆 %s 不存在或已被删除，无法基于 expected_updated_at=%s 乐观锁写入", vaultErrVersionConflict, slug, expTS)
+		}
 		// 新建走独立临界区：并发同 slug 新建由唯一索引兜底（CreateMemoryWithActor 映射 409）
 		if strings.TrimSpace(in.Title) == "" {
 			in.Title = slug
@@ -2127,6 +2184,17 @@ func (s *VaultStore) UpsertMemoryByAgent(in VaultMemory, appendMode bool, actorN
 	if existing.Locked {
 		s.mu.Unlock()
 		return nil, "", fmt.Errorf("%w: 记忆 %s 已由管理员锁定，禁止 Agent 直接修改或追加；若发现错误或过时，请调用 flag_memory 吹哨标记并附上实测证据与修改建议", vaultErrLocked, existing.Slug)
+	}
+	if expTS != "" && !vaultTimestampsEqual(existing.UpdatedAt, expTS) {
+		who := existing.UpdatedBy
+		if who == "" {
+			who = existing.UpdatedByType
+		}
+		if who == "" {
+			who = "未知修改者"
+		}
+		s.mu.Unlock()
+		return existing, "", fmt.Errorf("%w: 记忆 %s 已于 %s 由 %s 更新（传入 expected_updated_at=%s 已过期），请重新调用 get_memory 获取最新版后再提交", vaultErrVersionConflict, existing.Slug, existing.UpdatedAt, who, expTS)
 	}
 
 	merged := *existing
