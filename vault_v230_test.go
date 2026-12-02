@@ -124,9 +124,18 @@ func TestVaultKnowledgeGraph(t *testing.T) {
 		Slug:     "lonely-note",
 		Title:    "孤岛笔记",
 		Category: "note",
-		Content:  "没有任何互链和资产引用。",
+		Content:  "正文中顺手提了一句 198.51.100.10 但不属于任何服务器档案，不应误连成星状噪声。",
 	}); err != nil {
 		t.Fatalf("CreateMemory orphan failed: %v", err)
+	}
+	if _, err := st.CreateMemory(VaultMemory{
+		Slug:     "demo-app-daily-2026-10-12",
+		Title:    "Demo 每日日志",
+		Category: "note",
+		Tags:     []string{"demo-app"},
+		Content:  "今日排障日志，应归属到 project-demo-app 而非直接拉线到服务器。",
+	}); err != nil {
+		t.Fatalf("CreateMemory child failed: %v", err)
 	}
 
 	if _, err := st.CreateServer(VaultServer{
@@ -154,14 +163,24 @@ func TestVaultKnowledgeGraph(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildKnowledgeGraph failed: %v", err)
 	}
-	if g.Stats.MemoryCount != 4 || g.Stats.ServerCount != 1 || g.Stats.HandoffCount != 1 || g.Stats.BrokenCount != 1 {
+	if g.Stats.MemoryCount != 5 || g.Stats.ServerCount != 1 || g.Stats.HandoffCount != 1 || g.Stats.BrokenCount != 1 {
 		t.Fatalf("unexpected graph node stats: %+v", g.Stats)
 	}
 	if g.Stats.WikilinkCount != 2 || g.Stats.BrokenLinkCount != 1 || g.Stats.SupersededCount != 1 {
 		t.Fatalf("unexpected graph edge stats: %+v", g.Stats)
 	}
-	if g.Stats.ProjectLinkCount < 2 {
-		t.Fatalf("expected project_server/project_handoff edges >= 2, got %+v", g.Stats)
+	if g.Stats.ProjectLinkCount < 3 {
+		t.Fatalf("expected project_server/project_handoff/hierarchy edges >= 3, got %+v", g.Stats)
+	}
+	// 验证每日日志归属主项目（hierarchy），不会误直接连向服务器造成星状噪声
+	foundHierarchy := false
+	for _, e := range g.Edges {
+		if e.Kind == "hierarchy" && e.Label == "项目子文档" {
+			foundHierarchy = true
+		}
+	}
+	if !foundHierarchy {
+		t.Fatalf("expected hierarchy edge from demo-app-daily-2026-10-12 to project-demo-app, edges=%+v", g.Edges)
 	}
 	if g.Stats.OrphanCount != 1 {
 		t.Fatalf("expected exactly 1 orphan memory, got %d", g.Stats.OrphanCount)

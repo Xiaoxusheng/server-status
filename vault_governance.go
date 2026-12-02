@@ -729,8 +729,9 @@ func (s *VaultStore) GetMemoryAuditLinkStats() (brokenByID map[string][]string, 
 // VaultGraphNode 知识图谱节点（记忆 / 服务器 / 任务接力棒 / 断链幽灵节点）
 type VaultGraphNode struct {
 	ID        string   `json:"id"`
-	Kind      string   `json:"kind"`   // memory | server | handoff | broken
-	RawID     string   `json:"raw_id"` // 数据库主键或缺失 slug
+	Kind      string   `json:"kind"`              // memory | server | handoff | broken
+	Cluster   string   `json:"cluster,omitempty"` // servers | projects | standards | ops | broken
+	RawID     string   `json:"raw_id"`            // 数据库主键或缺失 slug
 	Slug      string   `json:"slug"`
 	Label     string   `json:"label"`
 	Category  string   `json:"category,omitempty"`
@@ -752,8 +753,31 @@ type VaultGraphEdge struct {
 	ID     string `json:"id"`
 	Source string `json:"source"`
 	Target string `json:"target"`
-	Kind   string `json:"kind"` // wikilink | broken_link | superseded | project_server | project_handoff
+	Kind   string `json:"kind"` // wikilink | broken_link | superseded | project_server | project_handoff | hierarchy
 	Label  string `json:"label,omitempty"`
+}
+
+func vaultClassifyGraphCluster(kind, slug, category string) string {
+	switch kind {
+	case "server":
+		return "servers"
+	case "handoff":
+		return "projects"
+	case "broken":
+		return "broken"
+	}
+	sl := strings.ToLower(strings.TrimSpace(slug))
+	cat := strings.ToLower(strings.TrimSpace(category))
+	if strings.HasPrefix(sl, "dev-standard-") || cat == "preference" {
+		return "standards"
+	}
+	if cat == "server" || cat == "network" || strings.HasPrefix(sl, "server-") || strings.HasPrefix(sl, "ssh-") {
+		return "servers"
+	}
+	if cat == "project" || strings.HasPrefix(sl, "project-") {
+		return "projects"
+	}
+	return "ops"
 }
 
 // VaultGraphStats 图谱全局统计指标
@@ -880,6 +904,7 @@ func (s *VaultStore) BuildKnowledgeGraph(includeArchived bool) (*VaultKnowledgeG
 		addNode(VaultGraphNode{
 			ID:        nid,
 			Kind:      "memory",
+			Cluster:   vaultClassifyGraphCluster("memory", m.Slug, m.Category),
 			RawID:     m.ID,
 			Slug:      m.Slug,
 			Label:     label,
@@ -902,6 +927,7 @@ func (s *VaultStore) BuildKnowledgeGraph(includeArchived bool) (*VaultKnowledgeG
 		addNode(VaultGraphNode{
 			ID:        "srv:" + sv.ID,
 			Kind:      "server",
+			Cluster:   "servers",
 			RawID:     sv.ID,
 			Slug:      sv.Alias,
 			Label:     label,
@@ -923,6 +949,7 @@ func (s *VaultStore) BuildKnowledgeGraph(includeArchived bool) (*VaultKnowledgeG
 		addNode(VaultGraphNode{
 			ID:        "ho:" + h.ID,
 			Kind:      "handoff",
+			Cluster:   "projects",
 			RawID:     h.ID,
 			Slug:      h.Project,
 			Label:     label,
@@ -956,12 +983,13 @@ func (s *VaultStore) BuildKnowledgeGraph(includeArchived bool) (*VaultKnowledgeG
 		sl := strings.ToLower(strings.TrimSpace(missingSlug))
 		nid := "broken:" + sl
 		addNode(VaultGraphNode{
-			ID:     nid,
-			Kind:   "broken",
-			RawID:  sl,
-			Slug:   sl,
-			Label:  "缺失记忆: " + sl,
-			Status: "missing",
+			ID:      nid,
+			Kind:    "broken",
+			Cluster: "broken",
+			RawID:   sl,
+			Slug:    sl,
+			Label:   "缺失记忆: " + sl,
+			Status:  "missing",
 		})
 		return nid
 	}
@@ -997,14 +1025,14 @@ func (s *VaultStore) BuildKnowledgeGraph(includeArchived bool) (*VaultKnowledgeG
 		}
 	}
 
-	// 4. 记忆 ↔ 服务器 / 接力棒 ↔ 服务器（按别名/主机/托管服务关联）
+	// 4. 记忆 ↔ 服务器 / 接力棒 ↔ 服务器（高信噪比匹配：仅基于别名/标签/托管主项目，不做正文全文泛匹配）
 	type memIndexText struct {
-		mem       VaultMemory
-		nid       string
-		slugLower string
-		metaLower string
-		fullLower string
-		tagSet    map[string]bool
+		mem        VaultMemory
+		nid        string
+		slugLower  string
+		titleLower string
+		metaLower  string
+		tagSet     map[string]bool
 	}
 	memTexts := make([]memIndexText, 0, len(includedMemIDs))
 	for _, m := range includedMemIDs {
@@ -1019,19 +1047,15 @@ func (s *VaultStore) BuildKnowledgeGraph(includeArchived bool) (*VaultKnowledgeG
 				tset[la] = true
 			}
 		}
+		titleLower := strings.ToLower(strings.TrimSpace(m.Title))
 		meta := strings.ToLower(m.Slug + " " + m.Title + " " + m.Summary + " " + strings.Join(m.Tags, " ") + " " + strings.Join(m.Aliases, " "))
-		// 仅取正文前 4000 字节用于实体识别，兼顾性能与相关性
-		bodySample := m.Content
-		if len(bodySample) > 4000 {
-			bodySample = bodySample[:4000]
-		}
 		memTexts = append(memTexts, memIndexText{
-			mem:       m,
-			nid:       "mem:" + m.ID,
-			slugLower: strings.ToLower(m.Slug),
-			metaLower: meta,
-			fullLower: meta + " " + strings.ToLower(bodySample),
-			tagSet:    tset,
+			mem:        m,
+			nid:        "mem:" + m.ID,
+			slugLower:  strings.ToLower(m.Slug),
+			titleLower: titleLower,
+			metaLower:  meta,
+			tagSet:     tset,
 		})
 	}
 
@@ -1047,23 +1071,26 @@ func (s *VaultStore) BuildKnowledgeGraph(includeArchived bool) (*VaultKnowledgeG
 		}
 		for _, mt := range memTexts {
 			matched := ""
-			if aliasLower != "" && (mt.tagSet[aliasLower] || vaultContainsToken(mt.metaLower, aliasLower)) {
-				matched = "部署/资产"
-			} else if hostLower != "" && len(hostLower) >= 7 && strings.Contains(mt.fullLower, hostLower) {
-				matched = "主机关联"
-			} else {
-				for _, sn := range svcNames {
-					if mt.slugLower == sn || mt.slugLower == "project-"+sn || mt.tagSet[sn] {
-						matched = "托管服务:" + sn
-						break
-					}
+			// (a) 明确托管服务主项目记忆（project-<svc> 或 <svc>）
+			for _, sn := range svcNames {
+				if mt.slugLower == sn || mt.slugLower == "project-"+sn {
+					matched = "托管:" + sn
+					break
 				}
+			}
+			// (b) slug / 标题 / 标签直接指代该服务器别名
+			if matched == "" && aliasLower != "" && (mt.tagSet[aliasLower] || vaultContainsToken(mt.slugLower+" "+mt.titleLower, aliasLower)) {
+				matched = "所属节点"
+			}
+			// (c) 仅服务器/网络类记忆在元信息中提到主机名时建边，避免普通日记提及域名造成星状噪声
+			if matched == "" && (mt.mem.Category == "server" || mt.mem.Category == "network") && hostLower != "" && len(hostLower) >= 7 && strings.Contains(mt.metaLower, hostLower) {
+				matched = "主机档案"
 			}
 			if matched != "" {
 				addEdge(mt.nid, srvNID, "project_server", matched)
 			}
 		}
-		// 接力棒 ↔ 服务器（接力棒项目名匹配服务器托管服务或备注）
+		// 接力棒 ↔ 服务器（仅匹配托管服务名）
 		for _, h := range handoffs {
 			if !includeArchived && h.Status == "archived" {
 				continue
@@ -1080,16 +1107,51 @@ func (s *VaultStore) BuildKnowledgeGraph(includeArchived bool) (*VaultKnowledgeG
 					break
 				}
 			}
-			if !hitSrv && aliasLower != "" && vaultContainsToken(strings.ToLower(h.Title+" "+h.Summary+" "+h.Notes), aliasLower) {
-				hitSrv = true
-			}
 			if hitSrv {
 				addEdge(hoNID, srvNID, "project_server", "运行宿主机")
 			}
 		}
 	}
 
-	// 5. 接力棒 ↔ 项目记忆
+	// 4b. 语义层级归属（开发规范子项 → 规范总纲；项目子文档/工作日志 → 对应主项目记忆）
+	if idxNID, ok := includedMemSlugToNode["dev-standard-index"]; ok {
+		for _, mt := range memTexts {
+			if strings.HasPrefix(mt.slugLower, "dev-standard-") && mt.slugLower != "dev-standard-index" {
+				addEdge(mt.nid, idxNID, "hierarchy", "归属总纲")
+			}
+		}
+	}
+	projectRoots := make(map[string]string) // projKey -> canonical memory node ID
+	for _, mt := range memTexts {
+		if strings.HasPrefix(mt.slugLower, "project-") {
+			rest := strings.TrimPrefix(mt.slugLower, "project-")
+			// 仅把简洁主项目条目（不含日期后缀）作为聚合根节点
+			if rest != "" && !strings.Contains(rest, "202") {
+				projectRoots[rest] = mt.nid
+				if dash := strings.IndexByte(rest, '-'); dash >= 4 {
+					prefix := rest[:dash]
+					if _, exists := projectRoots[prefix]; !exists {
+						projectRoots[prefix] = mt.nid
+					}
+				}
+			}
+		}
+	}
+	for _, mt := range memTexts {
+		for projKey, rootNID := range projectRoots {
+			if mt.nid == rootNID || len(projKey) < 4 {
+				continue
+			}
+			if strings.HasPrefix(mt.slugLower, "project-"+projKey+"-") ||
+				strings.HasPrefix(mt.slugLower, projKey+"-daily-") ||
+				strings.HasPrefix(mt.slugLower, projKey+"-") {
+				addEdge(mt.nid, rootNID, "hierarchy", "项目子文档")
+				break
+			}
+		}
+	}
+
+	// 5. 接力棒 ↔ 项目记忆（优先连向主项目记忆，无主记忆时再回落到标签匹配）
 	for _, h := range handoffs {
 		if !includeArchived && h.Status == "archived" {
 			continue
@@ -1099,12 +1161,18 @@ func (s *VaultStore) BuildKnowledgeGraph(includeArchived bool) (*VaultKnowledgeG
 			continue
 		}
 		hoNID := "ho:" + h.ID
+		linkedCanonical := false
 		for _, mt := range memTexts {
-			if mt.slugLower == projLower ||
-				mt.slugLower == "project-"+projLower ||
-				mt.tagSet[projLower] ||
-				(len(projLower) >= 4 && strings.HasPrefix(mt.slugLower, "project-"+projLower+"-")) {
+			if mt.slugLower == projLower || mt.slugLower == "project-"+projLower {
 				addEdge(hoNID, mt.nid, "project_handoff", "项目交接")
+				linkedCanonical = true
+			}
+		}
+		if !linkedCanonical {
+			for _, mt := range memTexts {
+				if mt.tagSet[projLower] || (len(projLower) >= 4 && strings.HasPrefix(mt.slugLower, "project-"+projLower+"-")) {
+					addEdge(hoNID, mt.nid, "project_handoff", "项目交接")
+				}
 			}
 		}
 	}
@@ -1127,7 +1195,7 @@ func (s *VaultStore) BuildKnowledgeGraph(includeArchived bool) (*VaultKnowledgeG
 			stats.BrokenLinkCount++
 		case "superseded":
 			stats.SupersededCount++
-		case "project_server", "project_handoff":
+		case "project_server", "project_handoff", "hierarchy":
 			stats.ProjectLinkCount++
 		}
 	}

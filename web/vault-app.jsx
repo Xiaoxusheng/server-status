@@ -786,125 +786,65 @@
             );
         }
 
-        // 确定性知识图谱布局（零外部依赖）：
-        // 连通网络使用轻量力导向迭代收敛（服务器/高枢纽居中），孤岛记忆整齐排列在下方分区，避免飞散且一眼可识别。
-        function computeKnowledgeGraphLayout(nodes, edges, width, height) {
-            const W = width || 900;
-            const H = height || 600;
-            const pos = {};
-            if (!nodes || nodes.length === 0) return pos;
+        const KG_CLUSTER_META = [
+            { key: 'servers', title: '服务器与网络', color: '#059669', tintLight: 'rgba(5, 150, 105, 0.045)', tintDark: 'rgba(16, 185, 129, 0.07)' },
+            { key: 'projects', title: '核心项目与接力棒', color: '#2563eb', tintLight: 'rgba(37, 99, 235, 0.045)', tintDark: 'rgba(59, 130, 246, 0.07)' },
+            { key: 'standards', title: '开发规范与偏好', color: '#0f766e', tintLight: 'rgba(15, 118, 110, 0.045)', tintDark: 'rgba(20, 184, 166, 0.07)' },
+            { key: 'ops', title: '运维排障与笔记', color: '#475569', tintLight: 'rgba(71, 85, 105, 0.045)', tintDark: 'rgba(148, 163, 184, 0.06)' },
+            { key: 'broken', title: '缺失死链', color: '#dc2626', tintLight: 'rgba(220, 38, 38, 0.05)', tintDark: 'rgba(239, 68, 68, 0.08)' }
+        ];
 
-            const connected = [];
-            const orphans = [];
-            nodes.forEach(n => {
-                if (n.is_orphan || (n.degree === 0 && n.kind === 'memory')) orphans.push(n);
-                else connected.push(n);
-            });
-
-            // 按度数降序，枢纽更靠中心
-            connected.sort((a, b) => (b.degree || 0) - (a.degree || 0) || String(a.id).localeCompare(String(b.id)));
-            orphans.sort((a, b) => (b.read_count || 0) - (a.read_count || 0) || String(a.slug).localeCompare(String(b.slug)));
-
-            const coreH = orphans.length > 0 ? Math.max(300, H * 0.72) : H;
-            const cx = W * 0.5;
-            const cy = coreH * 0.5;
-
-            const simNodes = connected.map((n, idx) => {
-                const angle = (idx / Math.max(1, connected.length)) * Math.PI * 2;
-                const ring = n.kind === 'server' ? 0.24 : (n.degree >= 4 ? 0.16 : 0.36 + ((idx % 3) * 0.08));
-                return {
-                    id: n.id,
-                    x: cx + Math.cos(angle) * (W * ring),
-                    y: cy + Math.sin(angle) * (coreH * ring),
-                    vx: 0,
-                    vy: 0,
-                    deg: n.degree || 0
-                };
-            });
-            const simMap = {};
-            simNodes.forEach(sn => { simMap[sn.id] = sn; });
-
-            const simEdges = (edges || []).filter(e => simMap[e.source] && simMap[e.target]);
-            const area = W * coreH;
-            const k = Math.max(58, Math.min(135, Math.sqrt(area / Math.max(6, simNodes.length)) * 0.78));
-            const iters = simNodes.length > 90 ? 75 : 110;
-
-            for (let it = 0; it < iters; it++) {
-                const cool = 1 - it / (iters + 8);
-                for (let i = 0; i < simNodes.length; i++) {
-                    const a = simNodes[i];
-                    for (let j = i + 1; j < simNodes.length; j++) {
-                        const b = simNodes[j];
-                        let dx = a.x - b.x;
-                        let dy = a.y - b.y;
-                        let distSq = dx * dx + dy * dy;
-                        if (distSq < 1) { dx = 1; dy = 0.5; distSq = 1.25; }
-                        const dist = Math.sqrt(distSq);
-                        const rep = (k * k) / dist;
-                        const fx = (dx / dist) * rep * 0.22;
-                        const fy = (dy / dist) * rep * 0.22;
-                        a.vx += fx; a.vy += fy;
-                        b.vx -= fx; b.vy -= fy;
-                    }
-                }
-                for (let eIdx = 0; eIdx < simEdges.length; eIdx++) {
-                    const e = simEdges[eIdx];
-                    const a = simMap[e.source];
-                    const b = simMap[e.target];
-                    const dx = b.x - a.x;
-                    const dy = b.y - a.y;
-                    const dist = Math.max(1, Math.sqrt(dx * dx + dy * dy));
-                    const targetDist = e.kind === 'project_server' ? k * 1.15 : k * 0.92;
-                    const attract = (dist - targetDist) * 0.055;
-                    const fx = (dx / dist) * attract;
-                    const fy = (dy / dist) * attract;
-                    a.vx += fx; a.vy += fy;
-                    b.vx -= fx; b.vy -= fy;
-                }
-                for (let i = 0; i < simNodes.length; i++) {
-                    const a = simNodes[i];
-                    const pull = a.deg >= 4 ? 0.035 : 0.016;
-                    a.vx += (cx - a.x) * pull;
-                    a.vy += (cy - a.y) * pull;
-                    const step = Math.sqrt(a.vx * a.vx + a.vy * a.vy);
-                    const maxStep = 26 * cool + 2;
-                    if (step > maxStep) {
-                        a.vx = (a.vx / step) * maxStep;
-                        a.vy = (a.vy / step) * maxStep;
-                    }
-                    a.x = Math.max(54, Math.min(W - 54, a.x + a.vx));
-                    a.y = Math.max(44, Math.min(coreH - 34, a.y + a.vy));
-                    a.vx *= 0.45;
-                    a.vy *= 0.45;
-                }
-            }
-
-            simNodes.forEach(sn => { pos[sn.id] = { x: sn.x, y: sn.y }; });
-
-            // 孤岛记忆整齐排列在下方孤岛区，方便一眼排查并点击补链
-            if (orphans.length > 0) {
-                const startY = connected.length > 0 ? coreH + 34 : 68;
-                const cols = Math.max(4, Math.min(10, Math.floor((W - 88) / 86)));
-                const colGap = (W - 96) / Math.max(1, cols - 1);
-                const rowGap = 52;
-                orphans.forEach((n, idx) => {
-                    const c = idx % cols;
-                    const r = Math.floor(idx / cols);
-                    pos[n.id] = {
-                        x: 48 + (cols === 1 ? (W - 96) / 2 : c * colGap),
-                        y: startY + r * rowGap
-                    };
-                });
-            }
-            return pos;
+        function kgClassifyCluster(n) {
+            if (n && n.cluster) return n.cluster;
+            if (!n) return 'ops';
+            if (n.kind === 'server') return 'servers';
+            if (n.kind === 'handoff') return 'projects';
+            if (n.kind === 'broken') return 'broken';
+            const sl = String(n.slug || '').toLowerCase();
+            const cat = String(n.category || '').toLowerCase();
+            if (sl.startsWith('dev-standard-') || cat === 'preference') return 'standards';
+            if (cat === 'server' || cat === 'network' || sl.startsWith('server-') || sl.startsWith('ssh-')) return 'servers';
+            if (cat === 'project' || sl.startsWith('project-')) return 'projects';
+            return 'ops';
         }
 
-        function KnowledgeGraphCanvas({ nodes, edges, selectedId, onSelect, isDark, focusNodeId }) {
+        function kgTrimTitle(str, maxLen) {
+            const s = String(str || '').trim();
+            if (!s) return '-';
+            return s.length > maxLen ? s.slice(0, maxLen - 1) + '…' : s;
+        }
+
+        function kgEdgeColor(kind, isDark) {
+            if (kind === 'broken_link') return '#ef4444';
+            if (kind === 'superseded') return '#d97706';
+            if (kind === 'project_server') return '#059669';
+            if (kind === 'project_handoff') return '#4f46e5';
+            if (kind === 'hierarchy') return '#0f766e';
+            return isDark ? '#60a5fa' : '#2563eb';
+        }
+
+        function kgNodeAccent(n) {
+            if (n.kind === 'server') return '#059669';
+            if (n.kind === 'handoff') return '#4f46e5';
+            if (n.kind === 'broken') return '#dc2626';
+            if (n.status === 'superseded') return '#d97706';
+            if (n.status === 'archived') return '#64748b';
+            if (n.is_orphan) return '#94a3b8';
+            const cl = kgClassifyCluster(n);
+            if (cl === 'standards') return '#0f766e';
+            if (cl === 'servers') return '#0d9488';
+            return '#2563eb';
+        }
+
+        // 双模式知识图谱画布（零外部依赖）：
+        // 1) columns：四域分层泳道卡片图（零撞墙、零文字重叠、悬停/点击 1 跳高亮与平滑贝塞尔曲线）
+        // 2) ego：局部星系聚焦视图（中心主卡 + 左右对称 1 跳邻接卡与清晰关系标签，点击任意邻居即可漫游跳转）
+        function KnowledgeGraphCanvas({ nodes, edges, allNodes, allEdges, topHubs, layoutMode, selectedId, onSelect, isDark, focusNodeId }) {
             const wrapRef = useRef(null);
             const [viewSize, setViewSize] = useState({ w: 860, h: 580 });
-            const [positions, setPositions] = useState({});
-            const [transform, setTransform] = useState({ x: 0, y: 0, k: 1 });
+            const [transform, setTransform] = useState({ x: 20, y: 18, k: 0.9 });
             const [hoverId, setHoverId] = useState(null);
+            const [panning, setPanning] = useState(false);
             const dragRef = useRef(null);
 
             useEffect(() => {
@@ -921,69 +861,224 @@
                 return () => window.removeEventListener('resize', update);
             }, []);
 
-            const graphKey = useMemo(() => {
-                return (nodes || []).map(n => n.id).join(',') + '|' + (edges || []).length;
-            }, [nodes, edges]);
+            // 计算当前视图布局（完全无边界强行挤压，随后按视口自动适配缩放）
+            const layout = useMemo(() => {
+                const CARD_W = 222;
+                const CARD_H = 38;
+                const pos = {};
+                const columns = [];
+                let renderNodes = [];
+                let renderEdges = [];
+                let worldW = 900;
+                let worldH = 560;
+                let egoCenterId = null;
 
-            useEffect(() => {
-                const nextPos = computeKnowledgeGraphLayout(nodes || [], edges || [], viewSize.w, viewSize.h);
-                setPositions(nextPos);
-                setTransform({ x: 0, y: 0, k: 1 });
-            }, [graphKey, viewSize.w, viewSize.h]);
+                if (layoutMode === 'ego') {
+                    const poolNodes = (allNodes && allNodes.length > 0) ? allNodes : (nodes || []);
+                    const poolEdges = (allEdges && allEdges.length > 0) ? allEdges : (edges || []);
+                    const byId = {};
+                    poolNodes.forEach(n => { byId[n.id] = n; });
 
-            // 搜索定位居中
-            useEffect(() => {
-                if (!focusNodeId || !positions[focusNodeId]) return;
-                const p = positions[focusNodeId];
-                setTransform(prev => {
-                    const k = Math.max(1.1, prev.k);
-                    return {
-                        k,
-                        x: viewSize.w / 2 - p.x * k,
-                        y: viewSize.h / 2 - p.y * k
+                    egoCenterId = (selectedId && byId[selectedId])
+                        ? selectedId
+                        : ((topHubs && topHubs.find(id => byId[id])) || (poolNodes[0] && poolNodes[0].id) || null);
+                    const centerNode = egoCenterId ? byId[egoCenterId] : null;
+                    if (!centerNode) {
+                        return { pos, columns, renderNodes, renderEdges, worldW, worldH, egoCenterId };
+                    }
+
+                    const directEdges = poolEdges.filter(e => e.source === egoCenterId || e.target === egoCenterId);
+                    const inList = [];
+                    const outList = [];
+                    const seenNeighbor = new Set([egoCenterId]);
+                    directEdges.forEach(e => {
+                        const otherId = e.source === egoCenterId ? e.target : e.source;
+                        if (!byId[otherId] || seenNeighbor.has(otherId)) return;
+                        seenNeighbor.add(otherId);
+                        if (e.target === egoCenterId) inList.push({ node: byId[otherId], edge: e });
+                        else outList.push({ node: byId[otherId], edge: e });
+                    });
+
+                    // 若单侧邻居过多且另一侧为空（如服务器有 8 个入链项目、0 出链），自动左右均衡分布，画面更舒展
+                    let leftItems = inList;
+                    let rightItems = outList;
+                    if (inList.length >= 4 && outList.length === 0) {
+                        const half = Math.ceil(inList.length / 2);
+                        leftItems = inList.slice(0, half);
+                        rightItems = inList.slice(half);
+                    } else if (outList.length >= 4 && inList.length === 0) {
+                        const half = Math.ceil(outList.length / 2);
+                        leftItems = outList.slice(0, half);
+                        rightItems = outList.slice(half);
+                    }
+
+                    const HERO_W = 248;
+                    const HERO_H = 58;
+                    const ROW_STEP = 50;
+                    const maxSide = Math.max(leftItems.length, rightItems.length, 1);
+                    const contentH = Math.max(380, maxSide * ROW_STEP + 90);
+                    const cx = 480;
+                    const cy = contentH / 2;
+                    worldW = 960;
+                    worldH = contentH;
+
+                    pos[centerNode.id] = { x: cx - HERO_W / 2, y: cy - HERO_H / 2, w: HERO_W, h: HERO_H, colIdx: 1, isHero: true };
+                    renderNodes = [centerNode];
+
+                    const placeSide = (items, sideX, colIdx) => {
+                        const totalH = (items.length - 1) * ROW_STEP;
+                        const startY = cy - totalH / 2 - CARD_H / 2;
+                        items.forEach((it, idx) => {
+                            pos[it.node.id] = { x: sideX, y: startY + idx * ROW_STEP, w: CARD_W, h: CARD_H, colIdx };
+                            renderNodes.push(it.node);
+                        });
                     };
+                    placeSide(leftItems, cx - 380 - CARD_W / 2 + 24, 0);
+                    placeSide(rightItems, cx + 380 - CARD_W / 2 - 24, 2);
+
+                    renderEdges = directEdges.filter(e => pos[e.source] && pos[e.target]);
+                    return { pos, columns, renderNodes, renderEdges, worldW, worldH, egoCenterId };
+                }
+
+                // 默认模式：分域结构泳道图（columns）
+                const groups = {};
+                KG_CLUSTER_META.forEach(m => { groups[m.key] = []; });
+                (nodes || []).forEach(n => {
+                    const ck = kgClassifyCluster(n);
+                    if (!groups[ck]) groups[ck] = [];
+                    groups[ck].push(n);
+                });
+
+                const COL_PAD_X = 14;
+                const COL_W = CARD_W + COL_PAD_X * 2;
+                const COL_GAP = 84;
+                const COL_HEAD_H = 42;
+                const ROW_GAP = 10;
+                const START_X = 24;
+                const START_Y = 20;
+
+                const activeMetas = KG_CLUSTER_META.filter(m => (groups[m.key] || []).length > 0);
+                let maxColH = 380;
+
+                activeMetas.forEach((meta, colIdx) => {
+                    const items = (groups[meta.key] || []).slice().sort((a, b) => {
+                        const rankA = (a.kind === 'server' ? 3 : (a.locked || a.pinned ? 2 : (a.kind === 'handoff' ? 1 : 0)));
+                        const rankB = (b.kind === 'server' ? 3 : (b.locked || b.pinned ? 2 : (b.kind === 'handoff' ? 1 : 0)));
+                        if (rankA !== rankB) return rankB - rankA;
+                        if ((b.degree || 0) !== (a.degree || 0)) return (b.degree || 0) - (a.degree || 0);
+                        if ((b.read_count || 0) !== (a.read_count || 0)) return (b.read_count || 0) - (a.read_count || 0);
+                        return String(a.slug || '').localeCompare(String(b.slug || ''));
+                    });
+                    const colX = START_X + colIdx * (COL_W + COL_GAP);
+                    const colH = COL_HEAD_H + items.length * (CARD_H + ROW_GAP) + 14;
+                    if (colH > maxColH) maxColH = colH;
+                    columns.push({
+                        ...meta,
+                        colIdx,
+                        x: colX,
+                        y: START_Y,
+                        w: COL_W,
+                        h: colH,
+                        count: items.length
+                    });
+                    items.forEach((n, rowIdx) => {
+                        pos[n.id] = {
+                            x: colX + COL_PAD_X,
+                            y: START_Y + COL_HEAD_H + rowIdx * (CARD_H + ROW_GAP),
+                            w: CARD_W,
+                            h: CARD_H,
+                            colIdx
+                        };
+                        renderNodes.push(n);
+                    });
+                });
+
+                worldW = Math.max(400, START_X * 2 + activeMetas.length * COL_W + Math.max(0, activeMetas.length - 1) * COL_GAP);
+                worldH = maxColH + START_Y * 2;
+                renderEdges = (edges || []).filter(e => pos[e.source] && pos[e.target]);
+                return { pos, columns, renderNodes, renderEdges, worldW, worldH, egoCenterId };
+            }, [nodes, edges, allNodes, allEdges, topHubs, layoutMode, selectedId]);
+
+            // 自动适配视口：完整展示所有分域列且字号清晰可读，不压缩成芝麻点
+            const fitToViewport = useCallback(() => {
+                const padX = 24;
+                const padY = 20;
+                if (layoutMode === 'ego') {
+                    const kx = (viewSize.w - padX * 2) / Math.max(300, layout.worldW);
+                    const ky = (viewSize.h - padY * 2) / Math.max(300, layout.worldH);
+                    const k = Math.max(0.58, Math.min(1.02, Math.min(kx, ky)));
+                    setTransform({
+                        k,
+                        x: (viewSize.w - layout.worldW * k) / 2,
+                        y: (viewSize.h - layout.worldH * k) / 2
+                    });
+                } else {
+                    const kx = (viewSize.w - padX * 2) / Math.max(300, layout.worldW);
+                    const k = Math.max(0.62, Math.min(0.96, kx));
+                    setTransform({
+                        k,
+                        x: Math.max(16, (viewSize.w - layout.worldW * k) / 2),
+                        y: 12
+                    });
+                }
+            }, [viewSize.w, viewSize.h, layout.worldW, layout.worldH, layoutMode]);
+
+            const layoutSig = layoutMode + '|' + (layout.renderNodes.length) + '|' + (layout.egoCenterId || '') + '|' + layout.worldW;
+            useEffect(() => {
+                fitToViewport();
+            }, [layoutSig, viewSize.w, viewSize.h]);
+
+            // 搜索定位居中到指定卡片
+            useEffect(() => {
+                if (!focusNodeId || !layout.pos[focusNodeId]) return;
+                const b = layout.pos[focusNodeId];
+                const cx = b.x + b.w / 2;
+                const cy = b.y + b.h / 2;
+                setTransform(prev => {
+                    const k = Math.max(0.92, prev.k);
+                    return { k, x: viewSize.w / 2 - cx * k, y: viewSize.h / 2 - cy * k };
                 });
             }, [focusNodeId]);
 
-            const activeFocusId = hoverId || selectedId;
+            const activeFocusId = hoverId || (layoutMode === 'ego' ? null : selectedId);
             const neighborSet = useMemo(() => {
                 if (!activeFocusId) return null;
                 const s = new Set([activeFocusId]);
-                (edges || []).forEach(e => {
+                layout.renderEdges.forEach(e => {
                     if (e.source === activeFocusId) s.add(e.target);
                     if (e.target === activeFocusId) s.add(e.source);
                 });
                 return s;
-            }, [activeFocusId, edges]);
+            }, [activeFocusId, layout.renderEdges]);
 
             const onWheel = (e) => {
                 e.preventDefault();
+                // Shift+滚轮或触控板缩放，普通滚轮支持平滑缩放（也支持拖拽平移）
                 const rect = wrapRef.current ? wrapRef.current.getBoundingClientRect() : null;
                 if (!rect) return;
-                const mx = e.clientX - rect.left;
-                const my = e.clientY - rect.top;
-                const factor = e.deltaY < 0 ? 1.12 : 0.89;
-                setTransform(prev => {
-                    const nextK = Math.max(0.35, Math.min(2.6, prev.k * factor));
-                    const ratio = nextK / prev.k;
-                    return {
-                        k: nextK,
-                        x: mx - (mx - prev.x) * ratio,
-                        y: my - (my - prev.y) * ratio
-                    };
-                });
+                if (e.ctrlKey || Math.abs(e.deltaX) === 0 && layoutMode === 'ego') {
+                    const mx = e.clientX - rect.left;
+                    const my = e.clientY - rect.top;
+                    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+                    setTransform(prev => {
+                        const nextK = Math.max(0.38, Math.min(2.2, prev.k * factor));
+                        const ratio = nextK / prev.k;
+                        return { k: nextK, x: mx - (mx - prev.x) * ratio, y: my - (my - prev.y) * ratio };
+                    });
+                } else {
+                    // 分域图模式下普通滚轮自然上下滚动浏览所有卡片，按住 Ctrl 滚轮缩放
+                    setTransform(prev => ({
+                        ...prev,
+                        x: prev.x - e.deltaX * 0.85,
+                        y: prev.y - e.deltaY * 0.85
+                    }));
+                }
             };
 
             const onPointerDownBg = (e) => {
                 if (e.button !== 0) return;
-                dragRef.current = { mode: 'pan', startX: e.clientX, startY: e.clientY, origX: transform.x, origY: transform.y, moved: false };
-            };
-
-            const onPointerDownNode = (e, nodeId) => {
-                e.stopPropagation();
-                if (e.button !== 0) return;
-                const p = positions[nodeId] || { x: 0, y: 0 };
-                dragRef.current = { mode: 'node', nodeId, startX: e.clientX, startY: e.clientY, origX: p.x, origY: p.y, moved: false };
+                setPanning(true);
+                dragRef.current = { startX: e.clientX, startY: e.clientY, origX: transform.x, origY: transform.y, moved: false };
             };
 
             const onPointerMove = (e) => {
@@ -992,62 +1087,50 @@
                 const dx = e.clientX - d.startX;
                 const dy = e.clientY - d.startY;
                 if (Math.abs(dx) > 3 || Math.abs(dy) > 3) d.moved = true;
-                if (d.mode === 'pan') {
-                    setTransform(prev => ({ ...prev, x: d.origX + dx, y: d.origY + dy }));
-                } else if (d.mode === 'node') {
-                    setPositions(prev => ({
-                        ...prev,
-                        [d.nodeId]: { x: d.origX + dx / transform.k, y: d.origY + dy / transform.k }
-                    }));
-                }
+                setTransform(prev => ({ ...prev, x: d.origX + dx, y: d.origY + dy }));
             };
 
-            const onPointerUp = (e) => {
+            const onPointerUp = () => {
                 const d = dragRef.current;
                 dragRef.current = null;
-                if (!d) return;
-                if (!d.moved && d.mode === 'node') {
-                    onSelect && onSelect(d.nodeId);
+                setPanning(false);
+                if (d && !d.moved && layoutMode === 'columns' && selectedId) {
+                    onSelect && onSelect(null);
                 }
             };
 
-            const nodeFill = (n) => {
-                if (n.kind === 'server') return '#059669';
-                if (n.kind === 'handoff') return '#4f46e5';
-                if (n.kind === 'broken') return '#dc2626';
-                if (n.status === 'superseded') return '#d97706';
-                if (n.status === 'archived') return '#64748b';
-                if (n.is_orphan) return isDark ? '#475569' : '#94a3b8';
-                return '#2563eb';
+            const buildEdgePath = (e) => {
+                const a = layout.pos[e.source];
+                const b = layout.pos[e.target];
+                if (!a || !b) return null;
+                const ay = a.y + a.h / 2;
+                const by = b.y + b.h / 2;
+                if (a.colIdx === b.colIdx) {
+                    // 同列内部关系走列右侧弧线，绝不穿透卡片文字
+                    const rx = a.x + a.w;
+                    const arc = Math.min(68, 24 + Math.abs(by - ay) * 0.14);
+                    const d = `M ${rx} ${ay} C ${rx + arc} ${ay}, ${rx + arc} ${by}, ${rx} ${by}`;
+                    return { d, mx: rx + arc * 0.72, my: (ay + by) / 2 };
+                }
+                const leftToRight = a.x < b.x;
+                const x1 = leftToRight ? (a.x + a.w) : a.x;
+                const x2 = leftToRight ? b.x : (b.x + b.w);
+                const dx = Math.max(42, Math.abs(x2 - x1) * 0.46);
+                const c1x = leftToRight ? (x1 + dx) : (x1 - dx);
+                const c2x = leftToRight ? (x2 - dx) : (x2 + dx);
+                const d = `M ${x1} ${ay} C ${c1x} ${ay}, ${c2x} ${by}, ${x2} ${by}`;
+                return { d, mx: (x1 + x2) / 2, my: (ay + by) / 2 };
             };
 
-            const edgeStroke = (kind) => {
-                if (kind === 'broken_link') return '#ef4444';
-                if (kind === 'superseded') return '#d97706';
-                if (kind === 'project_server') return '#10b981';
-                if (kind === 'project_handoff') return '#6366f1';
-                return isDark ? '#64748b' : '#94a3b8';
-            };
-
-            const nodeRadius = (n) => {
-                if (n.kind === 'server') return 14;
-                if (n.kind === 'handoff') return 12;
-                if (n.kind === 'broken') return 10;
-                return Math.min(18, 7 + Math.sqrt(n.degree || 0) * 3.1 + (n.pinned ? 1.5 : 0));
-            };
-
-            const shortLabel = (s) => {
-                const t = String(s || '');
-                return t.length > 18 ? t.slice(0, 17) + '…' : t;
-            };
-
-            const hasOrphans = (nodes || []).some(n => n.is_orphan || (n.degree === 0 && n.kind === 'memory'));
-            const hasConnected = (nodes || []).some(n => !(n.is_orphan || (n.degree === 0 && n.kind === 'memory')));
+            const cardBg = isDark ? '#131d31' : '#ffffff';
+            const cardBorder = isDark ? '#283652' : '#e2e8f0';
+            const textPrimary = isDark ? '#f1f5f9' : '#0f172a';
+            const textMuted = isDark ? '#94a3b8' : '#64748b';
 
             return (
                 <div
                     ref={wrapRef}
-                    className={'kg-canvas-wrap' + (dragRef.current && dragRef.current.mode === 'pan' ? ' is-panning' : '')}
+                    className={'kg-canvas-wrap' + (panning ? ' is-panning' : '')}
                     onWheel={onWheel}
                     onPointerDown={onPointerDownBg}
                     onPointerMove={onPointerMove}
@@ -1056,127 +1139,211 @@
                 >
                     <svg width="100%" height="100%" style={{ display: 'block' }}>
                         <defs>
-                            <marker id="kg-arrow-link" viewBox="0 0 10 10" refX="16" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
-                                <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill={isDark ? '#64748b' : '#94a3b8'} />
+                            <marker id="kg-arr-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                                <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill={isDark ? '#60a5fa' : '#2563eb'} />
                             </marker>
-                            <marker id="kg-arrow-broken" viewBox="0 0 10 10" refX="15" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                            <marker id="kg-arr-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                                <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#059669" />
+                            </marker>
+                            <marker id="kg-arr-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                                <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#0f766e" />
+                            </marker>
+                            <marker id="kg-arr-indigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                                <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#4f46e5" />
+                            </marker>
+                            <marker id="kg-arr-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
                                 <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#ef4444" />
                             </marker>
-                            <marker id="kg-arrow-super" viewBox="0 0 10 10" refX="16" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                            <marker id="kg-arr-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
                                 <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#d97706" />
                             </marker>
                         </defs>
+
                         <g transform={`translate(${transform.x},${transform.y}) scale(${transform.k})`}>
-                            {hasOrphans && hasConnected && (
-                                <g opacity={0.55}>
-                                    <line
-                                        x1={24}
-                                        y1={Math.max(300, viewSize.h * 0.72) + 8}
-                                        x2={viewSize.w - 24}
-                                        y2={Math.max(300, viewSize.h * 0.72) + 8}
-                                        stroke={isDark ? '#334155' : '#cbd5e1'}
-                                        strokeDasharray="4 4"
+                            {/* 分域列背景泳道 */}
+                            {layout.columns.map(col => (
+                                <g key={col.key}>
+                                    <rect
+                                        x={col.x}
+                                        y={col.y}
+                                        width={col.w}
+                                        height={col.h}
+                                        rx={12}
+                                        fill={isDark ? col.tintDark : col.tintLight}
+                                        stroke={isDark ? 'rgba(148,163,184,0.16)' : 'rgba(148,163,184,0.28)'}
                                         strokeWidth={1}
                                     />
-                                    <text
-                                        x={30}
-                                        y={Math.max(300, viewSize.h * 0.72) + 22}
-                                        fontSize={11}
-                                        fill={isDark ? '#94a3b8' : '#64748b'}
-                                    >
-                                        孤岛记忆区（0 互链，可点击查看或补充 [[slug]] 关联）
+                                    <circle cx={col.x + 18} cy={col.y + 22} r={4.5} fill={col.color} />
+                                    <text x={col.x + 30} y={col.y + 26} fontSize={12.5} fontWeight={600} fill={textPrimary}>
+                                        {col.title}
+                                    </text>
+                                    <text x={col.x + col.w - 14} y={col.y + 26} textAnchor="end" fontSize={11.5} fill={textMuted}>
+                                        {col.count}
                                     </text>
                                 </g>
-                            )}
+                            ))}
 
-                            {(edges || []).map(e => {
-                                const a = positions[e.source];
-                                const b = positions[e.target];
-                                if (!a || !b) return null;
-                                const isHit = !neighborSet || (e.source === activeFocusId || e.target === activeFocusId);
-                                const stroke = edgeStroke(e.kind);
+                            {/* 关系连线（默认克制柔和，悬停或聚焦时高亮并显示关系语义标签） */}
+                            {layout.renderEdges.map(e => {
+                                const geom = buildEdgePath(e);
+                                if (!geom) return null;
+                                const isDirect = layoutMode === 'ego'
+                                    ? (!hoverId || e.source === hoverId || e.target === hoverId)
+                                    : (!activeFocusId || e.source === activeFocusId || e.target === activeFocusId);
+                                const isHighlighted = layoutMode === 'ego'
+                                    ? (!hoverId || e.source === hoverId || e.target === hoverId)
+                                    : (!!activeFocusId && (e.source === activeFocusId || e.target === activeFocusId));
+                                const stroke = kgEdgeColor(e.kind, isDark);
                                 const dash = e.kind === 'broken_link' ? '5 4' : (e.kind === 'superseded' ? '4 3' : undefined);
-                                const markerEnd = e.kind === 'broken_link'
-                                    ? 'url(#kg-arrow-broken)'
-                                    : (e.kind === 'superseded' ? 'url(#kg-arrow-super)' : (e.kind === 'wikilink' ? 'url(#kg-arrow-link)' : undefined));
+                                const markerId = e.kind === 'broken_link' ? 'url(#kg-arr-red)'
+                                    : e.kind === 'superseded' ? 'url(#kg-arr-amber)'
+                                        : e.kind === 'project_server' ? 'url(#kg-arr-green)'
+                                            : e.kind === 'project_handoff' ? 'url(#kg-arr-indigo)'
+                                                : e.kind === 'hierarchy' ? 'url(#kg-arr-teal)'
+                                                    : 'url(#kg-arr-blue)';
+                                const opacity = layoutMode === 'ego'
+                                    ? (isDirect ? 0.85 : 0.14)
+                                    : (activeFocusId ? (isHighlighted ? 0.92 : 0.04) : 0.22);
+                                const showTag = (layoutMode === 'ego' && isDirect && e.label) || (isHighlighted && e.label);
+
                                 return (
-                                    <line
-                                        key={e.id}
-                                        x1={a.x}
-                                        y1={a.y}
-                                        x2={b.x}
-                                        y2={b.y}
-                                        stroke={stroke}
-                                        strokeWidth={isHit && activeFocusId ? 2 : 1.2}
-                                        strokeDasharray={dash}
-                                        opacity={isHit ? (activeFocusId ? 0.92 : 0.52) : 0.08}
-                                        markerEnd={markerEnd}
-                                    />
+                                    <g key={e.id} style={{ pointerEvents: 'none' }}>
+                                        <path
+                                            d={geom.d}
+                                            fill="none"
+                                            stroke={stroke}
+                                            strokeWidth={isHighlighted ? 2.1 : (layoutMode === 'ego' ? 1.7 : 1.15)}
+                                            strokeDasharray={dash}
+                                            opacity={opacity}
+                                            markerEnd={isHighlighted || layoutMode === 'ego' ? markerId : undefined}
+                                        />
+                                        {showTag && (
+                                            <g transform={`translate(${geom.mx},${geom.my})`}>
+                                                <rect
+                                                    x={-34}
+                                                    y={-10}
+                                                    width={68}
+                                                    height={18}
+                                                    rx={9}
+                                                    fill={isDark ? '#0f172a' : '#ffffff'}
+                                                    stroke={stroke}
+                                                    strokeWidth={1}
+                                                    opacity={0.96}
+                                                />
+                                                <text
+                                                    y={3}
+                                                    textAnchor="middle"
+                                                    fontSize={10}
+                                                    fontWeight={500}
+                                                    fill={stroke}
+                                                >
+                                                    {kgTrimTitle(e.label, 8)}
+                                                </text>
+                                            </g>
+                                        )}
+                                    </g>
                                 );
                             })}
 
-                            {(nodes || []).map(n => {
-                                const p = positions[n.id];
-                                if (!p) return null;
-                                const r = nodeRadius(n);
-                                const fill = nodeFill(n);
-                                const isSel = n.id === selectedId;
-                                const isHit = !neighborSet || neighborSet.has(n.id);
-                                const showLabel = isSel || n.id === hoverId || n.kind === 'server' || n.kind === 'handoff' || n.kind === 'broken' || (n.degree || 0) >= 3 || transform.k >= 1.25;
+                            {/* 可读卡片节点（每张卡展示完整中文标题、语义色条、度数徽标，彻底告别密密麻麻无名圆点） */}
+                            {layout.renderNodes.map(n => {
+                                const b = layout.pos[n.id];
+                                if (!b) return null;
+                                const accent = kgNodeAccent(n);
+                                const isSel = n.id === selectedId || (layoutMode === 'ego' && n.id === layout.egoCenterId);
+                                const isHover = n.id === hoverId;
+                                const isDimmed = layoutMode === 'columns' && neighborSet && !neighborSet.has(n.id);
+                                const titleText = kgTrimTitle(n.label || n.slug, b.isHero ? 16 : 13);
+
                                 return (
                                     <g
                                         key={n.id}
-                                        transform={`translate(${p.x},${p.y})`}
+                                        transform={`translate(${b.x},${b.y})`}
                                         style={{ cursor: 'pointer', transition: 'opacity 140ms ease' }}
-                                        opacity={isHit ? 1 : 0.14}
-                                        onPointerDown={(e) => onPointerDownNode(e, n.id)}
+                                        opacity={isDimmed ? 0.16 : 1}
+                                        onPointerDown={(ev) => ev.stopPropagation()}
+                                        onClick={(ev) => {
+                                            ev.stopPropagation();
+                                            onSelect && onSelect(n.id);
+                                        }}
                                         onMouseEnter={() => setHoverId(n.id)}
                                         onMouseLeave={() => setHoverId(prev => (prev === n.id ? null : prev))}
                                     >
-                                        {isSel && (
-                                            <circle r={r + 5} fill="none" stroke={fill} strokeWidth={2} opacity={0.45} />
-                                        )}
-                                        {n.open_flags > 0 && (
-                                            <circle r={r + 3.5} fill="none" stroke="#f59e0b" strokeWidth={2} strokeDasharray="3 2" />
-                                        )}
-                                        {n.kind === 'server' ? (
-                                            <rect
-                                                x={-r}
-                                                y={-r * 0.8}
-                                                width={r * 2}
-                                                height={r * 1.6}
-                                                rx={4}
-                                                fill={fill}
-                                                stroke={isDark ? '#0f172a' : '#ffffff'}
-                                                strokeWidth={1.8}
-                                            />
-                                        ) : n.kind === 'handoff' ? (
-                                            <polygon
-                                                points={`0,${-r} ${r},0 0,${r} ${-r},0`}
-                                                fill={fill}
-                                                stroke={isDark ? '#0f172a' : '#ffffff'}
-                                                strokeWidth={1.8}
-                                            />
-                                        ) : (
-                                            <circle
-                                                r={r}
-                                                fill={n.kind === 'broken' ? 'transparent' : fill}
-                                                stroke={n.kind === 'broken' ? '#dc2626' : (n.locked ? '#0f766e' : (isDark ? '#0f172a' : '#ffffff'))}
-                                                strokeWidth={n.kind === 'broken' || n.locked ? 2.2 : 1.6}
-                                                strokeDasharray={n.kind === 'broken' ? '3 2' : undefined}
-                                            />
-                                        )}
-                                        {showLabel && (
+                                        {/* 卡片底板 */}
+                                        <rect
+                                            width={b.w}
+                                            height={b.h}
+                                            rx={b.isHero ? 10 : 8}
+                                            fill={cardBg}
+                                            stroke={isSel || isHover ? accent : (n.kind === 'broken' ? '#ef4444' : cardBorder)}
+                                            strokeWidth={isSel ? 2.2 : (isHover ? 1.8 : 1)}
+                                            strokeDasharray={n.kind === 'broken' ? '4 2' : undefined}
+                                        />
+                                        {/* 左侧语义色条 */}
+                                        <rect
+                                            x={1}
+                                            y={1}
+                                            width={4.5}
+                                            height={b.h - 2}
+                                            rx={3}
+                                            fill={accent}
+                                        />
+                                        {/* 标题 */}
+                                        <text
+                                            x={14}
+                                            y={b.isHero ? 24 : 23}
+                                            fontSize={b.isHero ? 13 : 12}
+                                            fontWeight={isSel || b.isHero || n.kind === 'server' ? 600 : 500}
+                                            fill={textPrimary}
+                                            style={{ pointerEvents: 'none' }}
+                                        >
+                                            {titleText}
+                                        </text>
+                                        {/* 中心主卡副标题显示 slug */}
+                                        {b.isHero && (
                                             <text
-                                                y={r + 13}
-                                                textAnchor="middle"
-                                                fontSize={isSel || n.id === hoverId ? 11.5 : 10.5}
-                                                fontWeight={isSel || n.kind === 'server' || (n.degree || 0) >= 4 ? 600 : 400}
-                                                fill={isDark ? '#e2e8f0' : '#1e293b'}
+                                                x={14}
+                                                y={44}
+                                                fontSize={10.5}
+                                                fill={textMuted}
                                                 style={{ pointerEvents: 'none' }}
                                             >
-                                                {shortLabel(n.kind === 'memory' ? (n.slug || n.label) : n.label)}
+                                                {kgTrimTitle(n.slug, 28)} · {n.degree || 0} 条关联
                                             </text>
+                                        )}
+                                        {/* 右侧状态点与度数胶囊 */}
+                                        {!b.isHero && (
+                                            <g transform={`translate(${b.w - 10}, ${b.h / 2})`}>
+                                                {n.open_flags > 0 && (
+                                                    <circle cx={-34} cy={0} r={3.5} fill="#f59e0b" />
+                                                )}
+                                                {n.locked && (
+                                                    <circle cx={n.open_flags > 0 ? -44 : -34} cy={0} r={3} fill="#0f766e" />
+                                                )}
+                                                {(n.degree || 0) > 0 && (
+                                                    <>
+                                                        <rect
+                                                            x={-24}
+                                                            y={-9}
+                                                            width={22}
+                                                            height={18}
+                                                            rx={9}
+                                                            fill={isDark ? 'rgba(148,163,184,0.16)' : '#f1f5f9'}
+                                                        />
+                                                        <text
+                                                            x={-13}
+                                                            y={3.5}
+                                                            textAnchor="middle"
+                                                            fontSize={10.5}
+                                                            fontWeight={600}
+                                                            fill={textMuted}
+                                                            style={{ pointerEvents: 'none' }}
+                                                        >
+                                                            {n.degree}
+                                                        </text>
+                                                    </>
+                                                )}
+                                            </g>
                                         )}
                                     </g>
                                 );
@@ -1185,17 +1352,18 @@
                     </svg>
 
                     <div className="kg-legend">
-                        <span className="kg-legend-item"><span className="kg-legend-dot" style={{ background: '#2563eb' }} />共享记忆</span>
-                        <span className="kg-legend-item"><span className="kg-legend-dot" style={{ background: '#059669', borderRadius: 2 }} />服务器</span>
-                        <span className="kg-legend-item"><span className="kg-legend-dot" style={{ background: '#4f46e5', transform: 'rotate(45deg)', borderRadius: 1 }} />接力棒</span>
-                        <span className="kg-legend-item"><span className="kg-legend-dot" style={{ background: '#94a3b8' }} />孤岛</span>
+                        <span className="kg-legend-item"><span className="kg-legend-dot" style={{ background: '#059669' }} />服务器/托管</span>
+                        <span className="kg-legend-item"><span className="kg-legend-dot" style={{ background: '#2563eb' }} />项目/互链</span>
+                        <span className="kg-legend-item"><span className="kg-legend-dot" style={{ background: '#0f766e' }} />规范/层级</span>
+                        <span className="kg-legend-item"><span className="kg-legend-dot" style={{ background: '#4f46e5' }} />任务接力</span>
                         <span className="kg-legend-item"><span className="kg-legend-dot" style={{ border: '1.5px dashed #dc2626', background: 'transparent' }} />死链</span>
+                        <span style={{ opacity: 0.7 }}>· 悬停高亮 1 跳 · 滚轮上下浏览 · Ctrl+滚轮缩放</span>
                     </div>
 
                     <div className="kg-zoom-controls">
-                        <Button size="small" onClick={() => setTransform(p => ({ ...p, k: Math.min(2.6, p.k * 1.2) }))}>+</Button>
-                        <Button size="small" onClick={() => setTransform(p => ({ ...p, k: Math.max(0.35, p.k * 0.82) }))}>−</Button>
-                        <Button size="small" onClick={() => setTransform({ x: 0, y: 0, k: 1 })}>重置</Button>
+                        <Button size="small" onClick={() => setTransform(p => ({ ...p, k: Math.min(2.2, p.k * 1.18) }))}>+</Button>
+                        <Button size="small" onClick={() => setTransform(p => ({ ...p, k: Math.max(0.38, p.k * 0.84) }))}>−</Button>
+                        <Button size="small" onClick={fitToViewport}>适应画布</Button>
                     </div>
                 </div>
             );
@@ -1799,13 +1967,14 @@
             const [hookGuideOpen, setHookGuideOpen] = useState(false);
             const [promoteForm] = Form.useForm();
 
-            // 知识图谱交互抽屉（v2.30.0）
+            // 知识图谱交互抽屉（v2.30.1：分域结构图 + 局部星系聚焦双模式）
             const [graphDrawer, setGraphDrawer] = useState({
                 open: false,
                 loading: false,
                 data: null,
                 includeArchived: false,
-                scope: 'all', // all | connected | orphan | broken
+                layoutMode: 'columns', // columns | ego
+                scope: 'connected',    // connected | all | orphan | broken
                 kinds: ['memory', 'server', 'handoff', 'broken'],
                 query: '',
                 selectedId: null,
@@ -9744,7 +9913,8 @@
                                     : k === 'broken_link' ? '死链'
                                         : k === 'superseded' ? '演进替代'
                                             : k === 'project_server' ? '部署/宿主机'
-                                                : k === 'project_handoff' ? '项目接力' : k
+                                                : k === 'hierarchy' ? '归属层级'
+                                                    : k === 'project_handoff' ? '项目接力' : k
                             );
 
                             const openNodeTarget = (n) => {
@@ -9785,38 +9955,44 @@
                                         <Space size={8} wrap>
                                             <Segmented
                                                 size="small"
-                                                value={graphDrawer.scope}
-                                                onChange={(v) => setGraphDrawer(prev => ({ ...prev, scope: v }))}
+                                                value={graphDrawer.layoutMode || 'columns'}
+                                                onChange={(v) => setGraphDrawer(prev => ({
+                                                    ...prev,
+                                                    layoutMode: v,
+                                                    selectedId: (v === 'ego' && !prev.selectedId && g && g.top_hubs && g.top_hubs[0]) ? g.top_hubs[0] : prev.selectedId
+                                                }))}
                                                 options={[
-                                                    { value: 'all', label: '全部' },
-                                                    { value: 'connected', label: '关联网络' },
-                                                    { value: 'orphan', label: '孤岛' },
-                                                    { value: 'broken', label: '断链/存疑' }
+                                                    { value: 'columns', label: '分域结构图' },
+                                                    { value: 'ego', label: '星系聚焦' }
                                                 ]}
                                             />
-                                            <Checkbox.Group
-                                                value={graphDrawer.kinds}
-                                                onChange={(vals) => setGraphDrawer(prev => ({ ...prev, kinds: vals }))}
-                                                options={[
-                                                    { label: '记忆', value: 'memory' },
-                                                    { label: '服务器', value: 'server' },
-                                                    { label: '接力棒', value: 'handoff' },
-                                                    { label: '断链', value: 'broken' }
-                                                ]}
-                                            />
+                                            {graphDrawer.layoutMode !== 'ego' && (
+                                                <Segmented
+                                                    size="small"
+                                                    value={graphDrawer.scope}
+                                                    onChange={(v) => setGraphDrawer(prev => ({ ...prev, scope: v }))}
+                                                    options={[
+                                                        { value: 'connected', label: '关联网络' },
+                                                        { value: 'all', label: '全部' },
+                                                        { value: 'orphan', label: `孤岛 (${stats.orphan_count || 0})` },
+                                                        { value: 'broken', label: '断链/存疑' }
+                                                    ]}
+                                                />
+                                            )}
                                             <Input
                                                 size="small"
                                                 allowClear
                                                 prefix={<UIIcon name="SearchOutlined" />}
                                                 placeholder="搜索并定位节点..."
-                                                style={{ width: isMobile ? '100%' : 190 }}
+                                                style={{ width: isMobile ? '100%' : 185 }}
                                                 value={graphDrawer.query}
                                                 onChange={(e) => {
                                                     const val = e.target.value;
                                                     const ql = val.trim().toLowerCase();
                                                     let hitId = null;
                                                     if (ql) {
-                                                        const hit = visibleNodes.find(n =>
+                                                        const pool = graphDrawer.layoutMode === 'ego' ? allNodes : visibleNodes;
+                                                        const hit = pool.find(n =>
                                                             (n.slug || '').toLowerCase().includes(ql) ||
                                                             (n.label || '').toLowerCase().includes(ql)
                                                         );
@@ -9833,15 +10009,40 @@
                                         </Space>
                                     </div>
 
+                                    {graphDrawer.layoutMode === 'ego' && g && g.top_hubs && g.top_hubs.length > 0 && (
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+                                            <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>快速聚焦核心枢纽：</span>
+                                            {g.top_hubs.map(hid => {
+                                                const hn = nodeById[hid];
+                                                if (!hn) return null;
+                                                const active = (graphDrawer.selectedId || g.top_hubs[0]) === hid;
+                                                return (
+                                                    <Button
+                                                        key={hid}
+                                                        size="small"
+                                                        type={active ? 'primary' : 'default'}
+                                                        onClick={() => setGraphDrawer(prev => ({ ...prev, selectedId: hid, focusId: hid }))}
+                                                    >
+                                                        {kgTrimTitle(hn.label, 12)} ({hn.degree})
+                                                    </Button>
+                                                );
+                                            })}
+                                        </div>
+                                    )}
+
                                     {graphDrawer.loading && !g ? (
                                         <div style={{ textAlign: 'center', padding: 64 }}><Spin /></div>
-                                    ) : visibleNodes.length === 0 ? (
+                                    ) : (graphDrawer.layoutMode !== 'ego' && visibleNodes.length === 0) ? (
                                         <Empty description="当前筛选条件下无图谱节点" />
                                     ) : (
                                         <div className="kg-shell">
                                             <KnowledgeGraphCanvas
                                                 nodes={visibleNodes}
                                                 edges={visibleEdges}
+                                                allNodes={allNodes}
+                                                allEdges={allEdges}
+                                                topHubs={(g && g.top_hubs) || []}
+                                                layoutMode={graphDrawer.layoutMode || 'columns'}
                                                 selectedId={graphDrawer.selectedId}
                                                 focusNodeId={graphDrawer.focusId}
                                                 isDark={isDark}
@@ -9893,11 +10094,23 @@
                                                             {selNode.kind === 'memory' && <Tag>阅读 {selNode.read_count || 0}</Tag>}
                                                             <Tag>出 {selNode.out_degree || 0} · 入 {selNode.in_degree || 0}</Tag>
                                                         </Space>
-                                                        {(selNode.kind !== 'broken' || canManage) && (
-                                                            <Button type="primary" block size="small" onClick={() => openNodeTarget(selNode)}>
-                                                                {selNode.kind === 'memory' ? '打开记忆详情' : selNode.kind === 'server' ? '查看服务器资产' : selNode.kind === 'handoff' ? '查看任务接力棒' : '一键新建该缺失记忆'}
+                                                        <Space size={6} style={{ width: '100%' }}>
+                                                            {(selNode.kind !== 'broken' || canManage) && (
+                                                                <Button type="primary" size="small" style={{ flex: 1 }} onClick={() => openNodeTarget(selNode)}>
+                                                                    {selNode.kind === 'memory' ? '打开记忆详情' : selNode.kind === 'server' ? '查看服务器资产' : selNode.kind === 'handoff' ? '查看任务接力棒' : '一键新建该记忆'}
+                                                                </Button>
+                                                            )}
+                                                            <Button
+                                                                size="small"
+                                                                onClick={() => setGraphDrawer(prev => ({
+                                                                    ...prev,
+                                                                    layoutMode: prev.layoutMode === 'ego' ? 'columns' : 'ego',
+                                                                    selectedId: selNode.id
+                                                                }))}
+                                                            >
+                                                                {graphDrawer.layoutMode === 'ego' ? '返回分域图' : '星系聚焦'}
                                                             </Button>
-                                                        )}
+                                                        </Space>
                                                         <Divider style={{ margin: '6px 0' }} />
                                                         <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--color-text-secondary)' }}>
                                                             出链关联 ({selOutEdges.length})
