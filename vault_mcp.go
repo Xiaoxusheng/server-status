@@ -1588,6 +1588,7 @@ const vaultMemoryAutoGuardBytes = 12 * 1024
 type mcpMemoryGetPayload struct {
 	*VaultMemory
 	GovernanceNotice string                 `json:"governance_notice,omitempty"`
+	CollisionWarning *VaultCollisionInfo    `json:"collision_warning,omitempty"`
 	VerifiedAgeDays  *int                   `json:"verified_age_days,omitempty"`
 	TTLExpired       bool                   `json:"ttl_expired,omitempty"`
 	TruncatedGuard   bool                   `json:"truncated_guard,omitempty"`
@@ -1771,10 +1772,23 @@ func buildMCPMemoryPayload(slug string, outlineOnly bool, secQuery string, inclu
 			}
 		}
 	}
+	// 多 Agent 并发碰撞软检测：若其他 Agent 在 3 分钟内刚更新过本条记忆，主动提醒后者并推送给驾驶舱
+	collision := vaultStore.DetectRecentMemoryCollision(m.Slug, m.ID, m.Title, tok.Name, "read", 180)
+	if collision != nil {
+		cMsg := "⚠️ 并发提醒：" + collision.Message
+		if notice == "" {
+			notice = cMsg
+		} else {
+			notice = cMsg + " " + notice
+		}
+		vaultEventsHub.publishCollision(collision)
+	}
+
 	linksOut, backlinks := vaultStore.GetMemoryGraphLinks(m.ID, m.Slug)
 	return &mcpMemoryGetPayload{
 		VaultMemory:      m,
 		GovernanceNotice: notice,
+		CollisionWarning: collision,
 		VerifiedAgeDays:  verifiedAge,
 		TTLExpired:       ttlExpired,
 		TruncatedGuard:   truncatedGuard,
@@ -2031,6 +2045,24 @@ func execMCPUpsertMemory(ctx context.Context, raw json.RawMessage, tok *VaultTok
 			if mem != nil {
 				resp["current_updated_at"] = mem.UpdatedAt
 				resp["current_updated_by"] = mem.UpdatedBy
+				other := strings.TrimSpace(mem.UpdatedBy)
+				if other == "" {
+					other = "其他客户端"
+				}
+				if other != tok.Name {
+					vaultEventsHub.publishCollision(&VaultCollisionInfo{
+						Slug:          mem.Slug,
+						Title:         mem.Title,
+						MemoryID:      mem.ID,
+						OtherAgent:    other,
+						OtherAction:   "update",
+						SecondsAgo:    0,
+						CurrentAgent:  tok.Name,
+						CurrentAction: "update",
+						Message:       fmt.Sprintf("乐观锁已拦截覆盖：%s 刚刚更新过 %s，%s 需先核对最新版后重试", other, mem.Slug, tok.Name),
+						At:            vaultNowUTC(),
+					})
+				}
 			}
 			return mcpToolJSON(resp, true)
 		}
@@ -2085,6 +2117,8 @@ func execMCPUpsertMemory(ctx context.Context, raw json.RawMessage, tok *VaultTok
 		TargetID:   mem.ID,
 		DurationMs: time.Since(start).Milliseconds(),
 	}
+	// 多 Agent 并发碰撞软检测：3 分钟内另一 Agent 刚读/写过同一条记忆时，主动提醒后者并推送给驾驶舱
+	collision := vaultStore.DetectRecentMemoryCollision(mem.Slug, mem.ID, mem.Title, tok.Name, "update", 180)
 	vaultStore.RecordAccessLogWithPreview("agent_token", tok.Name, clientIP, "mcp.upsert_memory", "memory", mem.Slug, "allow", auditDetail, true, upsertPreview)
 	resp := map[string]interface{}{
 		"operation":       op,
@@ -2101,6 +2135,11 @@ func execMCPUpsertMemory(ctx context.Context, raw json.RawMessage, tok *VaultTok
 		"updated_by":      mem.UpdatedBy,
 		"updated_at":      mem.UpdatedAt,
 		"message":         "已同步到家庭服务器共享记忆（旧版本已自动留存快照，并记录修改来源），所有接入 home-vault 的 Agent 立即可见",
+	}
+	if collision != nil {
+		resp["collision_warning"] = collision
+		resp["collision_notice"] = "⚠️ " + collision.Message
+		vaultEventsHub.publishCollision(collision)
 	}
 	// 新建条目时自动执行写入查重，若与已有活跃条目高度相似则附带提醒，避免同类内容裂变重复
 	if op == "create" {

@@ -27,8 +27,9 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	// 页面路由（需登录 + vault:view 或 vault:manage 权限）
 	mux.HandleFunc("GET /vault", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultPageHandler))))
 	mux.HandleFunc("GET /vault.html", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultPageHandler))))
-	// 移动端 / 浏览器书签随手记快捷页（一键丢线索进 Capture Inbox）
+	// 移动端 / 浏览器书签随手记快捷页（一键丢链接或截图进 Capture Inbox + AI 自动蒸馏；同时兼容 /vault-quick 与 /vault/quick）
 	mux.HandleFunc("GET /vault-quick", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultQuickCapturePageHandler))))
+	mux.HandleFunc("GET /vault/quick", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultQuickCapturePageHandler))))
 
 	// 概览、全局搜索与审计
 	mux.HandleFunc("GET /api/vault/summary", authMiddleware(requireAnyPermission([]string{"vault:view", "vault:manage"}, securityMiddleware(vaultSummaryHandler))))
@@ -138,6 +139,7 @@ func registerVaultRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/vault/inbox/{id}/dismiss", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDismissInboxHandler))))
 	mux.HandleFunc("DELETE /api/vault/inbox/{id}", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultDeleteInboxHandler))))
 	mux.HandleFunc("POST /api/vault/inbox/quick", authMiddleware(requirePermission("vault:manage", securityMiddleware(vaultQuickCaptureInboxHandler))))
+	mux.HandleFunc("POST /api/vault/inbox/quick-ingest", vaultMCPMiddleware(vaultAgentQuickIngestHandler))
 	mux.HandleFunc("POST /api/vault/inbox/capture", vaultMCPMiddleware(vaultAgentCaptureInboxHandler))
 
 	// MCP Streamable HTTP 端点（独立中间件，不走浏览器反爬头校验）
@@ -1781,141 +1783,3 @@ func vaultDriftScanHandler(w http.ResponseWriter, r *http.Request) {
 	vaultStore.RecordAccessLog("web_user", user, ip, "drift.scan", "server", fmt.Sprintf("drifts=%d", len(rep.Drifts)), "allow", fmt.Sprintf("auto_flag=%v flagged=%d", req.AutoFlag, rep.AutoFlaggedCount), req.AutoFlag && rep.AutoFlaggedCount > 0)
 	writeJSON(w, http.StatusOK, fmt.Sprintf("巡检完成：发现 %d 项端口漂移（自动吹哨 %d 条）", len(rep.Drifts), rep.AutoFlaggedCount), rep)
 }
-
-// ==================== 移动端 / 浏览器书签随手记快捷入口 ====================
-
-func vaultQuickCaptureInboxHandler(w http.ResponseWriter, r *http.Request) {
-	recordAccess(r)
-	if !vaultRequireStore(w) {
-		return
-	}
-	var req struct {
-		Project string `json:"project"`
-		Title   string `json:"title"`
-		URL     string `json:"url"`
-		Summary string `json:"summary"`
-	}
-	if !vaultDecodeJSON(w, r, &req) {
-		return
-	}
-	var parts []string
-	if t := strings.TrimSpace(req.Title); t != "" {
-		parts = append(parts, "标题："+t)
-	}
-	if u := strings.TrimSpace(req.URL); u != "" {
-		parts = append(parts, "来源："+u)
-	}
-	if s := strings.TrimSpace(req.Summary); s != "" {
-		parts = append(parts, s)
-	}
-	body := strings.Join(parts, "\n")
-	if strings.TrimSpace(body) == "" {
-		writeJSONError(w, http.StatusBadRequest, "请填写随手记内容或标题")
-		return
-	}
-	user, ip := vaultWebActor(r)
-	item, err := vaultStore.CreateCaptureInboxItem(VaultCaptureInboxItem{
-		SourceAgent: "quick-capture:" + user,
-		Project:     strings.TrimSpace(req.Project),
-		HookEvent:   "QuickCapture",
-		Summary:     body,
-	})
-	if err != nil {
-		vaultWriteStoreError(w, err)
-		return
-	}
-	vaultStore.RecordAccessLog("web_user", user, ip, "inbox.quick_capture", "inbox", item.Project, "allow", item.ID, false)
-	writeJSON(w, http.StatusOK, "已收进待提炼收件箱", item)
-}
-
-func vaultQuickCapturePageHandler(w http.ResponseWriter, r *http.Request) {
-	recordAccess(r)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write([]byte(vaultQuickCaptureHTML))
-}
-
-const vaultQuickCaptureHTML = `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-<title>Home-Vault 随手记</title>
-<style>
-  :root { --bg:#f8fafc; --card:#ffffff; --fg:#0f172a; --muted:#64748b; --bd:#e2e8f0; --accent:#2563eb; --ok:#16a34a; --err:#dc2626; }
-  @media (prefers-color-scheme: dark) {
-    :root { --bg:#0b1120; --card:#111827; --fg:#f1f5f9; --muted:#94a3b8; --bd:#1e293b; --accent:#3b82f6; --ok:#22c55e; --err:#f87171; }
-  }
-  * { box-sizing: border-box; }
-  body { margin:0; padding:16px; background:var(--bg); color:var(--fg); font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
-  .wrap { max-width:560px; margin:0 auto; background:var(--card); border:1px solid var(--bd); border-radius:8px; padding:18px; }
-  .hd { display:flex; align-items:center; justify-content:space-between; margin-bottom:14px; }
-  .hd h1 { margin:0; font-size:16px; font-weight:600; }
-  .hd a { color:var(--accent); text-decoration:none; font-size:12px; }
-  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
-  input, textarea { width:100%; padding:9px 10px; border:1px solid var(--bd); border-radius:6px; background:transparent; color:var(--fg); font:inherit; }
-  textarea { min-height:140px; resize:vertical; }
-  .row { display:flex; gap:8px; margin-top:14px; align-items:center; }
-  button { padding:9px 16px; border:none; border-radius:6px; background:var(--accent); color:#fff; font:inherit; font-weight:500; cursor:pointer; }
-  button:disabled { opacity:.6; cursor:not-allowed; }
-  #msg { font-size:12px; margin-left:4px; }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <div class="hd">
-    <h1>Home-Vault 随手记 → 收件箱</h1>
-    <a href="/vault.html#inbox">打开知识库</a>
-  </div>
-  <form id="f">
-    <label for="project">关联项目 / 分类（可选）</label>
-    <input id="project" placeholder="如 server-status / vps / 灵感">
-    <label for="title">标题（可选）</label>
-    <input id="title" placeholder="一句话概括">
-    <label for="url">来源链接（可选）</label>
-    <input id="url" placeholder="https://...">
-    <label for="summary">内容 / 线索（必填）</label>
-    <textarea id="summary" placeholder="粘贴踩坑记录、VPS 续费信息、文章摘录或想法，晚上让 Agent 一键提炼进记忆库..." required></textarea>
-    <div class="row">
-      <button id="btn" type="submit">收入收件箱</button>
-      <span id="msg"></span>
-    </div>
-  </form>
-</div>
-<script>
-(function(){
-  var p = new URLSearchParams(location.search);
-  if (p.get('project')) document.getElementById('project').value = p.get('project');
-  if (p.get('title')) document.getElementById('title').value = p.get('title');
-  if (p.get('url')) document.getElementById('url').value = p.get('url');
-  if (p.get('text')) document.getElementById('summary').value = p.get('text');
-  function csrf(){ var m = document.cookie.match(/(?:^|; )csrf_token=([^;]*)/); return m ? decodeURIComponent(m[1]) : ''; }
-  document.getElementById('f').addEventListener('submit', function(e){
-    e.preventDefault();
-    var btn = document.getElementById('btn'), msg = document.getElementById('msg');
-    btn.disabled = true; msg.textContent = '提交中...'; msg.style.color = 'var(--muted)';
-    var hdr = { 'Content-Type': 'application/json' };
-    var tok = csrf(); if (tok) hdr['X-CSRF-Token'] = tok;
-    fetch('/api/vault/inbox/quick', {
-      method: 'POST', credentials: 'include', headers: hdr,
-      body: JSON.stringify({
-        project: document.getElementById('project').value,
-        title: document.getElementById('title').value,
-        url: document.getElementById('url').value,
-        summary: document.getElementById('summary').value
-      })
-    }).then(function(r){ return r.json().then(function(d){ return {ok:r.ok, d:d}; }); })
-      .then(function(res){
-        if (!res.ok || !res.d || res.d.code !== 200) throw new Error((res.d && res.d.message) || '提交失败');
-        msg.textContent = '已收入收件箱 ✓'; msg.style.color = 'var(--ok)';
-        document.getElementById('title').value = '';
-        document.getElementById('url').value = '';
-        document.getElementById('summary').value = '';
-      })
-      .catch(function(err){ msg.textContent = err.message || '提交失败'; msg.style.color = 'var(--err)'; })
-      .finally(function(){ btn.disabled = false; });
-  });
-})();
-</script>
-</body>
-</html>`

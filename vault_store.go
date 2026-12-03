@@ -4490,19 +4490,149 @@ type VaultTopMemory struct {
 	NeedsReview bool   `json:"needs_review,omitempty"`
 }
 
-// VaultAgentActivity 多 Agent 实时协作活动项（含单 Agent 检索质量与鉴权异常下钻）
+// VaultAgentActivity 多 Agent 实时协作活动项（含单 Agent 检索质量、最近 5 分钟活跃状态与鉴权异常下钻）
 type VaultAgentActivity struct {
-	AgentName     string              `json:"agent_name"`
-	CallsCount    int                 `json:"calls_count"`
-	LastAt        string              `json:"last_at"`
-	LastAction    string              `json:"last_action"`
-	LastTarget    string              `json:"last_target,omitempty"`
-	LastProject   string              `json:"last_project,omitempty"`
-	SearchTotal   int                 `json:"search_total"`
-	SearchZeroHit int                 `json:"search_zero_hit"`
-	SearchHitRate float64             `json:"search_hit_rate"`
-	AuthFailCount int                 `json:"auth_fail_count"`
-	TopZeroHits   []VaultZeroHitQuery `json:"top_zero_hits,omitempty"`
+	AgentName      string              `json:"agent_name"`
+	CallsCount     int                 `json:"calls_count"`
+	LastAt         string              `json:"last_at"`
+	LastAction     string              `json:"last_action"`
+	LastTarget     string              `json:"last_target,omitempty"`
+	LastProject    string              `json:"last_project,omitempty"`
+	ActiveNow      bool                `json:"active_now"`
+	IdleSeconds    int                 `json:"idle_seconds,omitempty"`
+	CurrentAction  string              `json:"current_action,omitempty"`
+	CurrentTarget  string              `json:"current_target,omitempty"`
+	CurrentSummary string              `json:"current_summary,omitempty"`
+	RecentTargets  []string            `json:"recent_targets,omitempty"`
+	SearchTotal    int                 `json:"search_total"`
+	SearchZeroHit  int                 `json:"search_zero_hit"`
+	SearchHitRate  float64             `json:"search_hit_rate"`
+	AuthFailCount  int                 `json:"auth_fail_count"`
+	TopZeroHits    []VaultZeroHitQuery `json:"top_zero_hits,omitempty"`
+}
+
+// VaultCollisionInfo 多 Agent 在时间窗内并发读写同一条记忆时的软碰撞预警
+type VaultCollisionInfo struct {
+	Slug          string `json:"slug"`
+	Title         string `json:"title,omitempty"`
+	MemoryID      string `json:"memory_id,omitempty"`
+	OtherAgent    string `json:"other_agent"`
+	OtherAction   string `json:"other_action"` // update | read
+	SecondsAgo    int    `json:"seconds_ago"`
+	CurrentAgent  string `json:"current_agent"`
+	CurrentAction string `json:"current_action"` // update | read
+	Message       string `json:"message"`
+	At            string `json:"at"`
+}
+
+func vaultParseAuditTime(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return ts, true
+	}
+	if ts, err := time.Parse(time.RFC3339, raw); err == nil {
+		return ts, true
+	}
+	return time.Time{}, false
+}
+
+func vaultDescribeAgentActivity(action, target string) string {
+	t := strings.TrimSpace(target)
+	if t == "*" {
+		t = ""
+	}
+	if t != "" {
+		t = vaultTruncateRunes(t, 44)
+	}
+	switch action {
+	case "mcp.upsert_memory":
+		if t != "" {
+			return "正在改 " + t
+		}
+		return "正在写入共享记忆"
+	case "mcp.get_memory":
+		if t != "" {
+			return "正在读 " + t
+		}
+		return "正在读取共享记忆"
+	case "mcp.search":
+		if t != "" {
+			return "正在搜 " + t
+		}
+		return "正在检索知识库"
+	case "mcp.save_handoff":
+		if t != "" {
+			return "正在交接 " + t
+		}
+		return "正在更新任务接力棒"
+	case "mcp.get_handoff":
+		if t != "" {
+			return "正在接手 " + t
+		}
+		return "正在读取任务接力棒"
+	case "mcp.session_bootstrap":
+		if t != "" {
+			return "正在开工 " + t
+		}
+		return "正在拉取开工上下文"
+	case "mcp.get_server":
+		if t != "" {
+			return "正在查服务器 " + t
+		}
+		return "正在查阅服务器档案"
+	case "mcp.flag_memory":
+		if t != "" {
+			return "正在标疑 " + t
+		}
+		return "正在标记存疑记忆"
+	case "mcp.get_secret":
+		if t != "" {
+			return "正在取密钥 " + t
+		}
+		return "正在读取授权密钥"
+	case "mcp.prompts_get", "mcp.get_prompt":
+		if t != "" {
+			return "正在用模板 " + t
+		}
+		return "正在调用 Prompt 模板"
+	case "inbox.capture", "inbox.quick_ingest":
+		if t != "" {
+			return "正在采集 " + t
+		}
+		return "正在投递收件箱线索"
+	case "mcp.prompts_list", "mcp.list_prompts":
+		return "正在拉取 Prompt 模板"
+	case "mcp.list_memories":
+		return "正在浏览记忆清单"
+	case "mcp.list_servers":
+		return "正在查看服务器清单"
+	case "mcp.list_handoffs":
+		return "正在查看接力棒清单"
+	default:
+		short := strings.TrimPrefix(action, "mcp.")
+		if t != "" {
+			return "正在执行 " + short + " · " + t
+		}
+		return "正在执行 " + short
+	}
+}
+
+func vaultIsConcreteAgentAction(action, target string) bool {
+	t := strings.TrimSpace(target)
+	if t == "" || t == "*" {
+		return false
+	}
+	switch action {
+	case "mcp.upsert_memory", "mcp.get_memory", "mcp.search", "mcp.save_handoff", "mcp.get_handoff",
+		"mcp.session_bootstrap", "mcp.get_server", "mcp.flag_memory", "mcp.get_secret",
+		"mcp.prompts_get", "mcp.get_prompt", "inbox.capture", "inbox.quick_ingest":
+		return true
+	default:
+		return false
+	}
 }
 
 // VaultInsightsReport 知识库检索命中率、0 命中词、高频记忆与多 Agent 活跃度报告
@@ -4737,6 +4867,8 @@ func (s *VaultStore) GetVaultInsights(days int) (*VaultInsightsReport, error) {
 		return nil, err
 	}
 	agentMap := make(map[string]*VaultAgentActivity)
+	agentRecentTargets := make(map[string]map[string]bool)
+	agentHasConcreteCurrent := make(map[string]bool)
 	type getEvent struct {
 		actor string
 		at    time.Time
@@ -4752,15 +4884,49 @@ func (s *VaultStore) GetVaultInsights(days int) (*VaultInsightsReport, error) {
 		if actor == "" {
 			continue
 		}
+		ts, tsOK := vaultParseAuditTime(createdAt)
+		idleSec := -1
+		if tsOK {
+			idleSec = int(nowUTC.Sub(ts).Seconds())
+			if idleSec < 0 {
+				idleSec = 0
+			}
+		}
 		cur, ok := agentMap[actor]
 		if !ok {
 			cur = &VaultAgentActivity{
-				AgentName:  actor,
-				LastAt:     createdAt,
-				LastAction: action,
-				LastTarget: target,
+				AgentName:      actor,
+				LastAt:         createdAt,
+				LastAction:     action,
+				LastTarget:     target,
+				CurrentAction:  action,
+				CurrentTarget:  target,
+				CurrentSummary: vaultDescribeAgentActivity(action, target),
+			}
+			if idleSec >= 0 {
+				cur.IdleSeconds = idleSec
+				cur.ActiveNow = idleSec <= 300
 			}
 			agentMap[actor] = cur
+			agentRecentTargets[actor] = make(map[string]bool)
+			if decision == "allow" && vaultIsConcreteAgentAction(action, target) {
+				agentHasConcreteCurrent[actor] = true
+			}
+		} else if !agentHasConcreteCurrent[actor] && decision == "allow" && vaultIsConcreteAgentAction(action, target) {
+			// 若最近一条只是 prompts_list 等探活/列举，且 5 分钟内有更具体的读写/搜索目标，优先展示正在忙的具体对象
+			if idleSec >= 0 && idleSec <= 300 {
+				cur.CurrentAction = action
+				cur.CurrentTarget = target
+				cur.CurrentSummary = vaultDescribeAgentActivity(action, target)
+				agentHasConcreteCurrent[actor] = true
+			}
+		}
+		if decision == "allow" && vaultIsConcreteAgentAction(action, target) && len(cur.RecentTargets) < 3 {
+			cleanT := strings.TrimSpace(target)
+			if cleanT != "" && !agentRecentTargets[actor][cleanT] {
+				agentRecentTargets[actor][cleanT] = true
+				cur.RecentTargets = append(cur.RecentTargets, cleanT)
+			}
 		}
 		cur.CallsCount++
 		if action == "mcp.search" {
@@ -4773,7 +4939,7 @@ func (s *VaultStore) GetVaultInsights(days int) (*VaultInsightsReport, error) {
 			cur.AuthFailCount++
 		}
 		if decision == "allow" && (action == "mcp.get_memory" || action == "mcp.get_server" || action == "mcp.get_handoff" || action == "mcp.get_prompt" || action == "mcp.get_secret" || action == "mcp.prompts_get") {
-			if ts, perr := time.Parse(time.RFC3339Nano, createdAt); perr == nil {
+			if tsOK {
 				getEvents = append(getEvents, getEvent{actor: actor, at: ts})
 			}
 		}
@@ -4835,6 +5001,104 @@ func (s *VaultStore) GetVaultInsights(days int) (*VaultInsightsReport, error) {
 	})
 
 	return rep, nil
+}
+
+// DetectRecentMemoryCollision 检测时间窗（默认 180 秒）内是否有其他 Agent 读写过同一条记忆。
+// 规则：仅当至少一方涉及写入（写-读、写-写、读-写）时触发软提醒，避免两个 Agent 并发只读公共规范产生无意义噪点。
+func (s *VaultStore) DetectRecentMemoryCollision(slug, memoryID, title, currentAgent, currentAction string, windowSec int) *VaultCollisionInfo {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	slug = strings.TrimSpace(slug)
+	currentAgent = strings.TrimSpace(currentAgent)
+	if slug == "" || currentAgent == "" {
+		return nil
+	}
+	if windowSec <= 0 {
+		windowSec = 180
+	}
+	nowUTC := time.Now().UTC()
+	since := nowUTC.Add(-time.Duration(windowSec) * time.Second).Format(time.RFC3339)
+
+	var query string
+	if currentAction == "read" {
+		// 当前为读操作：仅当另一 Agent 刚更新过本条记忆时提醒核对最新版
+		query = `
+			SELECT actor_name, action, created_at
+			FROM vault_access_logs
+			WHERE actor_type = 'agent_token'
+			  AND decision = 'allow'
+			  AND target_type = 'memory'
+			  AND lower(target_name) = lower(?)
+			  AND actor_name != ?
+			  AND created_at >= ?
+			  AND action = 'mcp.upsert_memory'
+			ORDER BY created_at DESC, rowid DESC
+			LIMIT 1`
+	} else {
+		// 当前为写操作：优先匹配另一 Agent 的写入，其次匹配另一 Agent 的读取
+		query = `
+			SELECT actor_name, action, created_at
+			FROM vault_access_logs
+			WHERE actor_type = 'agent_token'
+			  AND decision = 'allow'
+			  AND target_type = 'memory'
+			  AND lower(target_name) = lower(?)
+			  AND actor_name != ?
+			  AND created_at >= ?
+			  AND action IN ('mcp.upsert_memory', 'mcp.get_memory')
+			ORDER BY CASE WHEN action = 'mcp.upsert_memory' THEN 0 ELSE 1 END, created_at DESC, rowid DESC
+			LIMIT 1`
+	}
+
+	var otherAgent, otherRawAction, createdAt string
+	err := s.db.QueryRow(query, slug, currentAgent, since).Scan(&otherAgent, &otherRawAction, &createdAt)
+	if err != nil {
+		return nil
+	}
+	otherAgent = strings.TrimSpace(otherAgent)
+	if otherAgent == "" || otherAgent == currentAgent {
+		return nil
+	}
+	ts, ok := vaultParseAuditTime(createdAt)
+	if !ok {
+		return nil
+	}
+	sec := int(nowUTC.Sub(ts).Seconds())
+	if sec < 0 {
+		sec = 0
+	}
+	if sec > windowSec {
+		return nil
+	}
+
+	otherAction := "read"
+	if otherRawAction == "mcp.upsert_memory" {
+		otherAction = "update"
+	}
+
+	var msg string
+	switch {
+	case otherAction == "update" && currentAction == "update":
+		msg = fmt.Sprintf("%s %d 秒前刚更新过本条记忆（%s），建议先核对最新版避免互相覆盖", otherAgent, sec, slug)
+	case otherAction == "update" && currentAction == "read":
+		msg = fmt.Sprintf("%s %d 秒前刚更新过本条记忆（%s），建议先核对最新版再改动", otherAgent, sec, slug)
+	default:
+		msg = fmt.Sprintf("%s %d 秒前刚读取过本条记忆（%s），你刚写入的新版可能与对方上下文存在并发差异", otherAgent, sec, slug)
+	}
+
+	return &VaultCollisionInfo{
+		Slug:          slug,
+		Title:         strings.TrimSpace(title),
+		MemoryID:      strings.TrimSpace(memoryID),
+		OtherAgent:    otherAgent,
+		OtherAction:   otherAction,
+		SecondsAgo:    sec,
+		CurrentAgent:  currentAgent,
+		CurrentAction: currentAction,
+		Message:       msg,
+		At:            nowUTC.Format(time.RFC3339),
+	}
 }
 
 // ==================== 功能 4：[[slug]] 双向链接与一跳图谱 ====================

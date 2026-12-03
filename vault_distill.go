@@ -360,6 +360,10 @@ func parseDistillLLMItems(rawContent string) ([]distillLLMRawItem, error) {
 }
 
 func (s *VaultStore) callDistillLLM(ctx context.Context, cfg VaultDistillConfig, systemPrompt, userPrompt string) (string, error) {
+	return s.callDistillLLMWithImages(ctx, cfg, systemPrompt, userPrompt, nil)
+}
+
+func (s *VaultStore) callDistillLLMWithImages(ctx context.Context, cfg VaultDistillConfig, systemPrompt, userPrompt string, imageDataURLs []string) (string, error) {
 	base, err := validateEmbeddingAPIBase(cfg.APIBase)
 	if err != nil || base == "" {
 		return "", fmt.Errorf("%w: 自动蒸馏 api_base 未配置或无效", vaultErrInvalidArg)
@@ -369,12 +373,34 @@ func (s *VaultStore) callDistillLLM(ctx context.Context, cfg VaultDistillConfig,
 		endpoint = base
 	}
 
+	var userContent interface{} = userPrompt
+	if len(imageDataURLs) > 0 {
+		parts := make([]map[string]interface{}, 0, len(imageDataURLs)+1)
+		parts = append(parts, map[string]interface{}{
+			"type": "text",
+			"text": userPrompt,
+		})
+		for _, du := range imageDataURLs {
+			du = strings.TrimSpace(du)
+			if du == "" {
+				continue
+			}
+			parts = append(parts, map[string]interface{}{
+				"type": "image_url",
+				"image_url": map[string]string{
+					"url": du,
+				},
+			})
+		}
+		userContent = parts
+	}
+
 	reqBody := map[string]interface{}{
 		"model":       cfg.Model,
 		"temperature": 0.2,
-		"messages": []map[string]string{
+		"messages": []map[string]interface{}{
 			{"role": "system", "content": systemPrompt},
-			{"role": "user", "content": userPrompt},
+			{"role": "user", "content": userContent},
 		},
 	}
 	payload, err := json.Marshal(reqBody)
@@ -385,6 +411,10 @@ func (s *VaultStore) callDistillLLM(ctx context.Context, cfg VaultDistillConfig,
 	timeout := time.Duration(cfg.TimeoutMS) * time.Millisecond
 	if timeout <= 0 {
 		timeout = vaultDistillDefaultTimeoutMS * time.Millisecond
+	}
+	// 多模态截图识别耗时略长，保底放宽到 45 秒避免刚解读一半超时
+	if len(imageDataURLs) > 0 && timeout < 45*time.Second {
+		timeout = 45 * time.Second
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -529,9 +559,10 @@ func (s *VaultStore) RunDistillation(ctx context.Context, source, actorName stri
 要求：
 1. 丢弃无信息量的噪声（如单纯完成通知、临时调试废话）。如果全部为噪声，返回 {"proposals": []}。
 2. 严禁包含任何明文密码、API Key、Token 或私钥。
-3. 优先对照「已有记忆索引」：若属于已有项目/服务器/规范的增量经验，operation 用 "append" 并复用对应 target_slug；全新独立主题用 "create" 并给规范英文小写短横线 slug。
-4. 仅输出严格 JSON，格式如下：
-{"proposals":[{"target_slug":"project-xxx","operation":"create|append|update","title":"简洁中文标题","category":"project|server|network|command|preference|note","tags":["标签1"],"aliases":["中文别名","english-alias"],"summary":"一句话检索摘要","content":"精炼 Markdown 正文（含背景、结论、可执行命令或规避方案）","rationale":"为什么值得入库的一句话理由","source_ids":["inb_xxx"]}]}`
+3. 优先对照「已有记忆索引」：若属于已有项目/服务器/规范的增量经验，operation 用 "append" 并复用对应 target_slug；全新独立主题用 "create" 并给规范英文小写短横线 slug；正文涉及相关已有条目时请自然插入 [[slug]] 双向链接。
+4. 为每条提案补齐 2-4 个中英文检索别名（aliases），提升后续跨 Agent 检索命中率。
+5. 仅输出严格 JSON，格式如下：
+{"proposals":[{"target_slug":"project-xxx","operation":"create|append|update","title":"简洁中文标题","category":"project|server|network|command|preference|note","tags":["标签1"],"aliases":["中文别名","english-alias"],"summary":"一句话检索摘要","content":"精炼 Markdown 正文（含背景、结论、可执行命令或规避方案，相关条目用 [[slug]] 互链）","rationale":"为什么值得入库的一句话理由","source_ids":["inb_xxx"]}]}`
 
 	userPrompt := fmt.Sprintf("【已有活跃记忆索引】\n%s\n\n【待蒸馏原始素材（共 %d 条）】\n%s",
 		strings.Join(existingIndex, "\n"), inputCount, strings.Join(inputBlocks, "\n\n---\n\n"))

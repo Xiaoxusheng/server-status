@@ -1487,6 +1487,10 @@
             const [hotReadHits, setHotReadHits] = useState({});
             const [freshZeroQueries, setFreshZeroQueries] = useState({});
             const [kpiFlash, setKpiFlash] = useState({});
+            const [liveAgentPresence, setLiveAgentPresence] = useState({});
+            const [presenceTick, setPresenceTick] = useState(0);
+            const [collisionAlerts, setCollisionAlerts] = useState([]);
+            const [quickGuideTab, setQuickGuideTab] = useState('ios');
             const gwTimersRef = useRef([]);
             const prevKpiRef = useRef({ init: false, memories: null, searches: null, hitRate: null, todo: null });
             const prevInsightsSnapRef = useRef({ init: false, topCounts: {}, zeroCounts: {} });
@@ -2048,6 +2052,89 @@
                 return 'read';
             };
 
+            const isConcreteLiveAction = (action, target) => {
+                const t = String(target || '').trim();
+                if (!t || t === '*') return false;
+                return [
+                    'mcp.upsert_memory', 'mcp.get_memory', 'mcp.search',
+                    'mcp.save_handoff', 'mcp.get_handoff', 'mcp.session_bootstrap',
+                    'mcp.get_server', 'mcp.flag_memory', 'mcp.get_secret',
+                    'mcp.prompts_get', 'mcp.get_prompt', 'inbox.capture', 'inbox.quick_ingest'
+                ].includes(action);
+            };
+
+            const describeAgentLiveSummary = (action, target) => {
+                const raw = String(target || '').trim();
+                const t = raw === '*' ? '' : (raw.length > 36 ? raw.slice(0, 36) + '…' : raw);
+                switch (action) {
+                    case 'mcp.upsert_memory': return t ? `正在改 ${t}` : '正在写入共享记忆';
+                    case 'mcp.get_memory': return t ? `正在读 ${t}` : '正在读取共享记忆';
+                    case 'mcp.search': return t ? `正在搜 ${t}` : '正在检索知识库';
+                    case 'mcp.save_handoff': return t ? `正在交接 ${t}` : '正在更新任务接力棒';
+                    case 'mcp.get_handoff': return t ? `正在接手 ${t}` : '正在读取任务接力棒';
+                    case 'mcp.session_bootstrap': return t ? `正在开工 ${t}` : '正在拉取开工上下文';
+                    case 'mcp.get_server': return t ? `正在查服务器 ${t}` : '正在查阅服务器档案';
+                    case 'mcp.flag_memory': return t ? `正在标疑 ${t}` : '正在标记存疑记忆';
+                    case 'mcp.get_secret': return t ? `正在取密钥 ${t}` : '正在读取授权密钥';
+                    case 'mcp.prompts_get':
+                    case 'mcp.get_prompt': return t ? `正在用模板 ${t}` : '正在调用 Prompt 模板';
+                    case 'inbox.capture':
+                    case 'inbox.quick_ingest': return t ? `正在采集 ${t}` : '正在投递收件箱线索';
+                    case 'mcp.prompts_list':
+                    case 'mcp.list_prompts': return '正在拉取 Prompt 模板';
+                    case 'mcp.list_memories': return '正在浏览记忆清单';
+                    default: {
+                        const short = String(action || '').replace(/^mcp\./, '');
+                        return t ? `正在执行 ${short} · ${t}` : `正在执行 ${short || 'MCP'}`;
+                    }
+                }
+            };
+
+            const fmtRelativeAgo = (tsMs, nowMs) => {
+                if (!tsMs || !Number.isFinite(tsMs)) return '';
+                const sec = Math.max(0, Math.floor((nowMs - tsMs) / 1000));
+                if (sec < 5) return '刚刚';
+                if (sec < 60) return `${sec}s前`;
+                const min = Math.floor(sec / 60);
+                if (min < 60) return `${min}m前`;
+                return `${Math.floor(min / 60)}h前`;
+            };
+
+            const buildAgentHandoffPrompt = (agentObj, liveInfo) => {
+                if (!agentObj) return '';
+                const name = agentObj.agent_name || '前序 Agent';
+                const proj = String(agentObj.last_project || '').trim();
+                const recentList = Array.isArray(agentObj.recent_targets) ? agentObj.recent_targets.filter(Boolean) : [];
+                const target = String((liveInfo && liveInfo.target) || agentObj.current_target || recentList[0] || agentObj.last_target || '').trim();
+                const cleanTarget = target && target !== '*' ? target : '';
+                const summary = String((liveInfo && liveInfo.summary) || agentObj.current_summary || '').trim();
+                if (proj && cleanTarget && cleanTarget !== proj) {
+                    return `请先调用 home-vault 的 session_bootstrap(project="${proj}") 与 get_memory("${cleanTarget}") 接手上下文。刚刚 ${name} ${summary || ('处理了 ' + cleanTarget)}，请核对最新接力棒与记忆改动后无缝继续推进。`;
+                }
+                if (proj) {
+                    return `请先调用 home-vault 的 session_bootstrap(project="${proj}") 与 get_handoff(project="${proj}") 接手上下文。刚刚 ${name} 正在推进项目 ${proj}（${summary || agentObj.last_action || '近期活跃'}），请核对最新状态后无缝继续。`;
+                }
+                if (cleanTarget) {
+                    return `请先调用 home-vault 的 list_handoffs() 与 get_memory("${cleanTarget}") 接手上下文。刚刚 ${name} ${summary || ('操作了 ' + cleanTarget)}，请核对最新记忆与接力棒后无缝继续推进。`;
+                }
+                return `请先调用 home-vault 的 list_handoffs() 与 list_memories() 接手上下文。刚刚 ${name} 活跃于知识库（最近操作：${agentObj.last_action || 'MCP'}），请确认最新任务接力棒后无缝继续。`;
+            };
+
+            const pushCollisionAlert = useCallback((col) => {
+                if (!col || !col.slug) return;
+                const nowMs = Date.now();
+                const uid = `${col.slug}|${col.other_agent}|${col.current_agent}|${nowMs}`;
+                setCollisionAlerts(prev => {
+                    const deduped = prev.filter(item =>
+                        !(item.slug === col.slug && item.other_agent === col.other_agent && item.current_agent === col.current_agent && (nowMs - item.receivedAt) < 8000)
+                    );
+                    return [{ ...col, uid, receivedAt: nowMs }, ...deduped].slice(0, 3);
+                });
+                setTimeout(() => {
+                    setCollisionAlerts(prev => prev.filter(item => item.uid !== uid));
+                }, 35000);
+            }, []);
+
             const recordCockpitLiveActivity = useCallback((entry, isChangeOnly) => {
                 const isDeny = !!(entry && entry.decision === 'deny');
                 setWsBeatSeq(s => s + 1);
@@ -2061,6 +2148,32 @@
                     return next;
                 });
                 if (isChangeOnly || !entry) return;
+
+                // 0. 立即刷新左栏「接入端」该 Agent 的实时 5 分钟活跃状态（不用等 4 秒聚合回查）
+                if (entry.actor_type === 'agent_token' && entry.actor_name && !isDeny) {
+                    const atMs = entry.created_at ? (Date.parse(entry.created_at) || Date.now()) : Date.now();
+                    const act = String(entry.action || '');
+                    const tgt = String(entry.target_name || '');
+                    const concrete = isConcreteLiveAction(act, tgt);
+                    setLiveAgentPresence(prev => {
+                        const old = prev[entry.actor_name];
+                        // 若本次只是列表探活且 5 分钟内已有更具体的读写目标，保留具体摘要只刷新活跃时间戳
+                        if (!concrete && old && old.concrete && (atMs - old.atMs) <= 300000) {
+                            return { ...prev, [entry.actor_name]: { ...old, atMs } };
+                        }
+                        return {
+                            ...prev,
+                            [entry.actor_name]: {
+                                action: act,
+                                target: tgt,
+                                summary: describeAgentLiveSummary(act, tgt),
+                                isWrite: act === 'mcp.upsert_memory' || act === 'mcp.save_handoff' || act === 'mcp.flag_memory',
+                                concrete,
+                                atMs
+                            }
+                        };
+                    });
+                }
 
                 const nowSeq = Date.now() + Math.random();
                 // 1. 底部事件流新行滑入 + 扫光 + NEW 微标（6 秒后自然退场）
@@ -2739,6 +2852,14 @@
                         rtLastSeqRef.current = ev.seq;
                     }
 
+                    if (ev.type === 'collision' && ev.collision) {
+                        if (st.pushCollisionAlert) st.pushCollisionAlert(ev.collision);
+                        if (st.viewMode !== 'cockpit') {
+                            message.warning({ content: '并发碰撞提醒：' + ev.collision.message, duration: 6 });
+                        }
+                        return;
+                    }
+
                     if (ev.type === 'audit' && ev.audit && ev.audit.id) {
                         const entry = ev.audit;
                         if (ev.preview && entry.id) {
@@ -3093,7 +3214,7 @@
             // 否则渲染期解构会命中 const 的暂时性死区（TDZ），导致整页白屏。
             rtStateRef.current = {
                 viewMode, tab, memoryDetail, handoffDetail, inboxDetail, revDrawer, insightsDrawer,
-                liveToastsEnabled, pushLiveToast, enqueueVaultStage,
+                liveToastsEnabled, pushLiveToast, enqueueVaultStage, pushCollisionAlert,
                 triggerFlowPulse, recordCockpitLiveActivity, loadSummary, loadServers, loadMemories, loadHandoffs,
                 loadPrompts, loadSecrets, loadTokensAndAudit, loadInbox, loadBackup, loadDistill
             };
@@ -3111,6 +3232,13 @@
                 }, 2000);
                 return () => clearInterval(iv);
             }, [viewMode, auditLive]);
+
+            // 主驾驶舱每 10 秒刷新一次「最近 5 分钟活跃时间（28s前）」相对耗时
+            useEffect(() => {
+                if (viewMode !== 'cockpit') return;
+                const iv = setInterval(() => setPresenceTick(t => t + 1), 10000);
+                return () => clearInterval(iv);
+            }, [viewMode]);
 
             // 监听 KPI 数值真实变化（跳过首次加载），触发增量浮标与进度条扫光
             useEffect(() => {
@@ -5516,18 +5644,42 @@
                                     };
 
                                     // 左栏最多展示 4 个活跃 Agent + 1 个 Web/CLI 固定节点（共最多 5 个槽位，与 SVG 曲线精准对齐）
+                                    const nowMs = Date.now() + (presenceTick * 0);
                                     const srcNodes = [
-                                        ...agents.slice(0, 4).map(a => ({
-                                            key: 'agent:' + a.agent_name,
-                                            name: a.agent_name,
-                                            isWeb: false,
-                                            badge: `${a.calls_count} 次`,
-                                            subLeft: a.search_total > 0
-                                                ? `命中 ${(Number(a.search_hit_rate) || 0).toFixed(0)}%${a.auth_fail_count > 0 ? ` · 鉴权拒 ${a.auth_fail_count}` : ''}`
-                                                : (a.last_project ? a.last_project : (a.last_action || 'MCP 客户端')),
-                                            subRight: fmtShortTime(a.last_at),
-                                            onClick: () => openAgentDrilldown(a)
-                                        })),
+                                        ...agents.slice(0, 4).map(a => {
+                                            const wsRec = liveAgentPresence[a.agent_name];
+                                            const backendMs = a.last_at ? (Date.parse(a.last_at) || 0) : 0;
+                                            const useWS = !!(wsRec && wsRec.atMs >= backendMs);
+                                            const latestMs = useWS ? wsRec.atMs : backendMs;
+                                            const idleSec = latestMs > 0 ? Math.max(0, Math.floor((nowMs - latestMs) / 1000)) : 999999;
+                                            const isBusyNow = idleSec <= 300;
+                                            const liveSummary = useWS
+                                                ? wsRec.summary
+                                                : (a.current_summary || describeAgentLiveSummary(a.last_action, a.last_target));
+                                            const liveIsWrite = useWS
+                                                ? wsRec.isWrite
+                                                : (a.current_action === 'mcp.upsert_memory' || a.current_action === 'mcp.save_handoff');
+                                            return {
+                                                key: 'agent:' + a.agent_name,
+                                                name: a.agent_name,
+                                                isWeb: false,
+                                                badge: `${a.calls_count} 次`,
+                                                subLeft: a.search_total > 0
+                                                    ? `命中 ${(Number(a.search_hit_rate) || 0).toFixed(0)}%${a.auth_fail_count > 0 ? ` · 鉴权拒 ${a.auth_fail_count}` : ''}`
+                                                    : (a.last_project ? a.last_project : (a.last_action || 'MCP 客户端')),
+                                                subRight: fmtShortTime(useWS ? new Date(wsRec.atMs).toISOString() : a.last_at),
+                                                livePresence: isBusyNow ? {
+                                                    summary: liveSummary,
+                                                    ageText: fmtRelativeAgo(latestMs, nowMs),
+                                                    isWrite: liveIsWrite
+                                                } : null,
+                                                onCopyHandoff: (ev) => {
+                                                    ev.stopPropagation();
+                                                    copyText(buildAgentHandoffPrompt(a, useWS ? wsRec : null), `${a.agent_name} 交接口令`);
+                                                },
+                                                onClick: () => openAgentDrilldown(a)
+                                            };
+                                        }),
                                         {
                                             key: 'web_cli',
                                             name: 'Web 面板 & 本机 CLI',
@@ -5742,6 +5894,49 @@
                                                     </Space>
                                                 </div>
 
+                                                {/* 多 Agent 3 分钟并发碰撞软提醒横幅 */}
+                                                {collisionAlerts.length > 0 && (
+                                                    <div className="ck-collision-stack" role="status" aria-live="polite">
+                                                        {collisionAlerts.map(col => (
+                                                            <div key={col.uid} className="ck-collision-card">
+                                                                <div className="ck-collision-main">
+                                                                    <span className="ck-collision-dot" />
+                                                                    <span className="ck-collision-tag">并发碰撞提醒</span>
+                                                                    <span className="mono" style={{ fontSize: 11.5, fontWeight: 600 }}>
+                                                                        {col.other_agent} ↔ {col.current_agent}
+                                                                    </span>
+                                                                    <span className="code-pill">{col.slug}</span>
+                                                                    <span className="ck-collision-msg">{col.message}</span>
+                                                                </div>
+                                                                <Space size={4} style={{ flexShrink: 0 }}>
+                                                                    <Button
+                                                                        size="small"
+                                                                        onClick={() => openMemoryDetail({ id: col.memory_id, slug: col.slug, title: col.title || col.slug })}
+                                                                    >
+                                                                        查看记忆
+                                                                    </Button>
+                                                                    {col.memory_id && (
+                                                                        <Button
+                                                                            size="small"
+                                                                            icon={<UIIcon name="HistoryOutlined" />}
+                                                                            onClick={() => openMemoryRevisions({ id: col.memory_id, slug: col.slug, title: col.title || col.slug })}
+                                                                        >
+                                                                            版本对比
+                                                                        </Button>
+                                                                    )}
+                                                                    <Button
+                                                                        size="small"
+                                                                        type="text"
+                                                                        onClick={() => setCollisionAlerts(prev => prev.filter(x => x.uid !== col.uid))}
+                                                                    >
+                                                                        忽略
+                                                                    </Button>
+                                                                </Space>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                )}
+
                                                 <div className="ck-topology" ref={topologyRef}>
                                                     {/* 左栏：接入端节点 */}
                                                     <div className="ck-col-stack">
@@ -5757,18 +5952,41 @@
                                                                     className={
                                                                         'ck-node' +
                                                                         (isSrcActive(node) ? ' ' + pulseStateCls : '') +
-                                                                        (isSrcPreview(node) ? ' is-preview' : '')
+                                                                        (isSrcPreview(node) ? ' is-preview' : '') +
+                                                                        (node.livePresence ? ' is-busy-now' : '')
                                                                     }
                                                                     onClick={node.onClick}
                                                                 >
                                                                     <div className="ck-node-head">
                                                                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{node.name}</span>
-                                                                        <span className={'ck-num-pill' + (bumped ? ' is-bump' : '')}>{node.badge}</span>
+                                                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                                                                            {!node.isWeb && node.onCopyHandoff && (
+                                                                                <Tooltip title="一键复制跨 Agent 交接口令（直接贴进另一 AI 客户端无缝续做）">
+                                                                                    <button
+                                                                                        type="button"
+                                                                                        className="ck-handoff-btn"
+                                                                                        onClick={node.onCopyHandoff}
+                                                                                        aria-label={`复制 ${node.name} 交接口令`}
+                                                                                    >
+                                                                                        <UIIcon name="SwapOutlined" style={{ fontSize: 10 }} />
+                                                                                        <span>交接</span>
+                                                                                    </button>
+                                                                                </Tooltip>
+                                                                            )}
+                                                                            <span className={'ck-num-pill' + (bumped ? ' is-bump' : '')}>{node.badge}</span>
+                                                                        </span>
                                                                     </div>
                                                                     <div className="ck-node-meta">
                                                                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{node.subLeft}</span>
                                                                         <span style={{ flexShrink: 0 }}>{node.subRight}</span>
                                                                     </div>
+                                                                    {node.livePresence && (
+                                                                        <div className={'ck-node-presence' + (node.livePresence.isWrite ? ' is-write' : '')} title={`${node.livePresence.summary} · ${node.livePresence.ageText}`}>
+                                                                            <span className="ck-presence-dot" />
+                                                                            <span className="ck-presence-text">{node.livePresence.summary}</span>
+                                                                            <span className="ck-presence-age">{node.livePresence.ageText}</span>
+                                                                        </div>
+                                                                    )}
                                                                 </div>
                                                             );
                                                         })}
@@ -6741,7 +6959,7 @@
                                                                 >
                                                                     AI 批量提炼口令
                                                                 </Button>
-                                                                <Button icon={<UIIcon name="LinkOutlined" />} onClick={() => setQuickCaptureGuideOpen(true)}>随手记 / 书签</Button>
+                                                                <Button icon={<UIIcon name="LinkOutlined" />} onClick={() => setQuickCaptureGuideOpen(true)}>随手记 / 快捷指令</Button>
                                                                 <Button icon={<UIIcon name="ReloadOutlined" />} onClick={loadInbox}>刷新</Button>
                                                                 <Button icon={<UIIcon name="SettingOutlined" />} onClick={() => setHookGuideOpen(true)}>Hook 接入</Button>
                                                             </Space>
@@ -8996,33 +9214,59 @@
                         onClose={() => setAgentDrawer(prev => ({ ...prev, open: false }))}
                         width={isMobile ? '100vw' : 680}
                     >
-                        {agentDrawer.agent && (
+                        {agentDrawer.agent && (() => {
+                            const ag = agentDrawer.agent;
+                            const wsRec = liveAgentPresence[ag.agent_name];
+                            const handoffText = buildAgentHandoffPrompt(ag, wsRec);
+                            const liveTxt = (wsRec && (Date.now() - wsRec.atMs) <= 300000)
+                                ? `${wsRec.summary} · ${fmtRelativeAgo(wsRec.atMs, Date.now())}`
+                                : (ag.active_now && ag.current_summary ? `${ag.current_summary} · ${fmtRelativeAgo(Date.parse(ag.last_at), Date.now())}` : '');
+                            return (
                             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                                <div style={{ padding: '10px 12px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 8 }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
+                                        <Space size={6} wrap>
+                                            <span style={{ fontSize: 12.5, fontWeight: 600 }}>一键跨 Agent 交接口令</span>
+                                            {liveTxt && <Tag color="green" style={{ margin: 0 }}>{liveTxt}</Tag>}
+                                        </Space>
+                                        <Button
+                                            size="small"
+                                            type="primary"
+                                            icon={<UIIcon name="CopyOutlined" />}
+                                            onClick={() => copyText(handoffText, `${ag.agent_name} 交接口令`)}
+                                        >
+                                            复制交接口令
+                                        </Button>
+                                    </div>
+                                    <div className="mono" style={{ fontSize: 12, lineHeight: 1.55, color: 'var(--color-text-secondary)', wordBreak: 'break-word' }}>
+                                        {handoffText}
+                                    </div>
+                                </div>
                                 <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr 1fr' : 'repeat(4, 1fr)', gap: 8 }}>
                                     <div style={{ padding: '8px 10px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
                                         <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>累计调用</div>
-                                        <div style={{ fontSize: 16, fontWeight: 600 }}>{agentDrawer.agent.calls_count}</div>
+                                        <div style={{ fontSize: 16, fontWeight: 600 }}>{ag.calls_count}</div>
                                     </div>
                                     <div style={{ padding: '8px 10px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
                                         <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>检索命中率</div>
                                         <div style={{ fontSize: 16, fontWeight: 600 }}>
-                                            {agentDrawer.agent.search_total > 0 ? `${(Number(agentDrawer.agent.search_hit_rate) || 0).toFixed(1)}%` : '-'}
+                                            {ag.search_total > 0 ? `${(Number(ag.search_hit_rate) || 0).toFixed(1)}%` : '-'}
                                         </div>
                                     </div>
                                     <div style={{ padding: '8px 10px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
                                         <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>0 命中次数</div>
-                                        <div style={{ fontSize: 16, fontWeight: 600 }}>{agentDrawer.agent.search_zero_hit || 0}</div>
+                                        <div style={{ fontSize: 16, fontWeight: 600 }}>{ag.search_zero_hit || 0}</div>
                                     </div>
                                     <div style={{ padding: '8px 10px', background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
                                         <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>鉴权拦截</div>
-                                        <div style={{ fontSize: 16, fontWeight: 600, color: agentDrawer.agent.auth_fail_count > 0 ? 'var(--color-danger)' : undefined }}>{agentDrawer.agent.auth_fail_count || 0}</div>
+                                        <div style={{ fontSize: 16, fontWeight: 600, color: ag.auth_fail_count > 0 ? 'var(--color-danger)' : undefined }}>{ag.auth_fail_count || 0}</div>
                                     </div>
                                 </div>
-                                {Array.isArray(agentDrawer.agent.top_zero_hits) && agentDrawer.agent.top_zero_hits.length > 0 && (
+                                {Array.isArray(ag.top_zero_hits) && ag.top_zero_hits.length > 0 && (
                                     <div>
                                         <Divider orientation="left" style={{ margin: '4px 0 8px' }}>该端高频 0 命中搜索词</Divider>
                                         <Space size={[6, 6]} wrap>
-                                            {agentDrawer.agent.top_zero_hits.map((z, idx) => (
+                                            {ag.top_zero_hits.map((z, idx) => (
                                                 <Tag key={idx} color="warning" style={{ cursor: canManage ? 'pointer' : 'default' }} onClick={() => canManage && setBindAliasModal({ open: true, query: z.query, memoryId: undefined, saving: false })}>
                                                     {z.query} ({z.count})
                                                 </Tag>
@@ -9055,7 +9299,8 @@
                                     )}
                                 </div>
                             </div>
-                        )}
+                            );
+                        })()}
                     </Drawer>
 
                     {/* 0 命中词一键绑定记忆别名弹窗 */}
@@ -9178,39 +9423,129 @@
                         />
                     </Modal>
 
-                    {/* 移动端 / 浏览器书签随手记入口弹窗 */}
+                    {/* 移动端随手记 / iOS 快捷指令 / 浏览器书签引导弹窗 */}
                     <Modal
-                        title="随手记快捷入口（手机 / 浏览器书签 → 收件箱）"
+                        title="随手记 · iOS 快捷指令与浏览器书签（文章 / 长图 → AI 自动蒸馏）"
                         open={quickCaptureGuideOpen}
                         onCancel={() => setQuickCaptureGuideOpen(false)}
                         footer={<Button type="primary" onClick={() => setQuickCaptureGuideOpen(false)}>关闭</Button>}
-                        width={isMobile ? '96vw' : 620}
+                        width={isMobile ? '96vw' : 700}
                     >
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                            <Alert type="info" showIcon message="浏览技术文章、收到 VPS 续费邮件或突发灵感时，一键丢进收件箱，晚上让 Agent 统一提炼入库。" />
-                            <div>
-                                <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginBottom: 4 }}>① 手机 / 桌面快捷页面（可添加到主屏幕）</div>
-                                <Space size={8} wrap>
-                                    <span className="code-pill">{baseUrl}/vault-quick</span>
-                                    <Button size="small" onClick={() => window.open(baseUrl + '/vault-quick', '_blank')}>立即打开</Button>
-                                    <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(baseUrl + '/vault-quick', '随手记链接')}>复制链接</Button>
-                                </Space>
-                            </div>
-                            <div>
-                                <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginBottom: 4 }}>② 浏览器一键收藏书签（Bookmarklet：新建书签将下方代码粘贴为网址，在任意网页选中文字点击即可采集）</div>
-                                <div className="mem-raw-box" style={{ maxHeight: 110, fontSize: 11 }}>
-                                    {`javascript:void(window.open('${baseUrl}/vault-quick?title='+encodeURIComponent(document.title)+'&url='+encodeURIComponent(location.href)+'&text='+encodeURIComponent((window.getSelection?String(window.getSelection()):'').slice(0,1500)),'_blank','width=560,height=620'))`}
+                        {(() => {
+                            const ingestEndpoint = `${baseUrl}/api/vault/inbox/quick-ingest`;
+                            const bookmarkletCode = `javascript:void(window.open('${baseUrl}/vault-quick?title='+encodeURIComponent(document.title)+'&url='+encodeURIComponent(location.href)+'&text='+encodeURIComponent((window.getSelection?String(window.getSelection()):'').slice(0,1500)),'_blank','width=600,height=720'))`;
+                            const iosUrlJson = JSON.stringify({ url: '<快捷指令输入>', fetch_url: true, auto_distill: true }, null, 2);
+                            const iosImgJson = JSON.stringify({ image_base64: '<Base64 编码结果>', title: '手机截图速记', auto_distill: true }, null, 2);
+                            return (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                                    <Alert
+                                        type="info"
+                                        showIcon
+                                        message="手机刷到好文章或技术长图，点「共享 → 存入 Home-Vault」即可自动抓正文 / 多模态读图并丢进 AI 蒸馏待审队列（自动拟 slug、中英文别名与 [[互链]]）；回电脑点一下「批准入库」，全线 Agent 瞬间可搜。"
+                                    />
+                                    <Tabs
+                                        activeKey={quickGuideTab}
+                                        onChange={setQuickGuideTab}
+                                        items={[
+                                            {
+                                                key: 'ios',
+                                                label: 'iOS 快捷指令（共享链接 / 截图）',
+                                                children: (
+                                                    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                                                        <div>
+                                                            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>第 1 步：准备专用 Agent 令牌（勾选 memory:write）</div>
+                                                            <Space size={8} wrap>
+                                                                <span style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>推荐新建名为 <span className="code-pill">ios-shortcut</span>、仅含 <span className="code-pill">memory:write</span> 权限的令牌</span>
+                                                                <Button size="small" icon={<UIIcon name="KeyOutlined" />} onClick={() => { setQuickCaptureGuideOpen(false); switchViewMode('manage'); switchTab('tokens'); }}>前往访问令牌</Button>
+                                                            </Space>
+                                                        </div>
+                                                        <div>
+                                                            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>第 2 步：快捷指令接口与请求头（POST JSON）</div>
+                                                            <Space size={6} wrap style={{ marginBottom: 6 }}>
+                                                                <span className="code-pill">{ingestEndpoint}</span>
+                                                                <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(ingestEndpoint, '快捷指令接口地址')}>复制地址</Button>
+                                                            </Space>
+                                                            <div className="mem-raw-box" style={{ fontSize: 11.5 }}>
+                                                                {`Header 1: Authorization = Bearer <你的_memory_write_Token>\nHeader 2: Content-Type  = application/json`}
+                                                            </div>
+                                                        </div>
+                                                        <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 10 }}>
+                                                            <div style={{ padding: 10, background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 8 }}>
+                                                                <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>场景 A：共享网页链接（自动抓正文）</div>
+                                                                <ol style={{ margin: '0 0 8px', paddingLeft: 16, fontSize: 12, color: 'var(--color-text-secondary)', lineHeight: 1.7 }}>
+                                                                    <li>新建快捷指令「存入 Home-Vault」，开启「在共享表单中显示」并勾选 <strong>URL / 文本</strong></li>
+                                                                    <li>添加操作「获取 URL 内容」→ 方法选 <strong>POST</strong>，填上方地址与请求头</li>
+                                                                    <li>请求体选 <strong>JSON</strong>，字段如下：</li>
+                                                                </ol>
+                                                                <pre className="snippet-pre" style={{ margin: '0 0 6px', fontSize: 11 }}>{iosUrlJson}</pre>
+                                                                <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(iosUrlJson, '链接模板 JSON')}>复制模板</Button>
+                                                            </div>
+                                                            <div style={{ padding: 10, background: 'var(--color-bg-subtle)', border: '1px solid var(--color-border)', borderRadius: 8 }}>
+                                                                <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>场景 B：共享长截图（多模态视觉解读）</div>
+                                                                <ol style={{ margin: '0 0 8px', paddingLeft: 16, fontSize: 12, color: 'var(--color-text-secondary)', lineHeight: 1.7 }}>
+                                                                    <li>共享表单勾选 <strong>图像</strong>（单图上限 5MB）</li>
+                                                                    <li>添加操作「Base64 编码」→ 编码「快捷指令输入」，换行选 <strong>无</strong></li>
+                                                                    <li>添加「获取 URL 内容」POST JSON：</li>
+                                                                </ol>
+                                                                <pre className="snippet-pre" style={{ margin: '0 0 6px', fontSize: 11 }}>{iosImgJson}</pre>
+                                                                <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(iosImgJson, '截图模板 JSON')}>复制模板</Button>
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                )
+                                            },
+                                            {
+                                                key: 'bookmarklet',
+                                                label: '浏览器一键书签',
+                                                children: (
+                                                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                                                        <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>
+                                                            将下方按钮直接拖到浏览器书签栏（或新建书签把代码粘进网址栏）；看技术文章时点一下，自动带上标题、链接与选中段落打开随手记并自动抓正文蒸馏。
+                                                        </div>
+                                                        <Space size={8} wrap>
+                                                            <a
+                                                                href={bookmarkletCode}
+                                                                onClick={(e) => { e.preventDefault(); message.info('请按住此按钮拖到浏览器书签栏，或点击右侧「复制书签代码」手动添加'); }}
+                                                                style={{
+                                                                    display: 'inline-flex', alignItems: 'center', gap: 6,
+                                                                    padding: '5px 12px', borderRadius: 6, fontSize: 12.5, fontWeight: 600,
+                                                                    background: 'var(--color-primary)', color: '#fff', textDecoration: 'none', cursor: 'grab'
+                                                                }}
+                                                            >
+                                                                拖到书签栏：存入 Home-Vault
+                                                            </a>
+                                                            <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(bookmarkletCode, '浏览器书签代码')}>
+                                                                复制书签代码
+                                                            </Button>
+                                                        </Space>
+                                                        <div className="mem-raw-box" style={{ maxHeight: 105, fontSize: 11 }}>{bookmarkletCode}</div>
+                                                    </div>
+                                                )
+                                            },
+                                            {
+                                                key: 'mobile',
+                                                label: '手机 / 桌面随手记页',
+                                                children: (
+                                                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                                                        <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>
+                                                            手机 Safari / Chrome 打开后可「添加到主屏幕」，像原生 App 一样随手丢链接或选相册长图；电脑端打开可直接 <span className="code-pill">Ctrl+V</span> 粘贴截图！
+                                                        </div>
+                                                        <Space size={8} wrap>
+                                                            <span className="code-pill">{baseUrl}/vault-quick</span>
+                                                            <Button size="small" type="primary" onClick={() => window.open(baseUrl + '/vault-quick', '_blank')}>立即打开</Button>
+                                                            <Button size="small" icon={<UIIcon name="CopyOutlined" />} onClick={() => copyText(baseUrl + '/vault-quick', '随手记链接')}>复制链接</Button>
+                                                        </Space>
+                                                        <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>
+                                                            同时兼容短路径别名：<span className="code-pill">{baseUrl}/vault/quick</span>
+                                                        </div>
+                                                    </div>
+                                                )
+                                            }
+                                        ]}
+                                    />
                                 </div>
-                                <Button
-                                    size="small"
-                                    style={{ marginTop: 6 }}
-                                    icon={<UIIcon name="CopyOutlined" />}
-                                    onClick={() => copyText(`javascript:void(window.open('${baseUrl}/vault-quick?title='+encodeURIComponent(document.title)+'&url='+encodeURIComponent(location.href)+'&text='+encodeURIComponent((window.getSelection?String(window.getSelection()):'').slice(0,1500)),'_blank','width=560,height=620'))`, '浏览器书签代码')}
-                                >
-                                    复制书签代码
-                                </Button>
-                            </div>
-                        </div>
+                            );
+                        })()}
                     </Modal>
 
                     {/* 任务接力棒新增/编辑抽屉 */}

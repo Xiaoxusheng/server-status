@@ -73,17 +73,18 @@ type VaultLivePreview struct {
 
 // VaultRealtimeEvent 知识库全量实时推送统一帧结构
 type VaultRealtimeEvent struct {
-	Seq       uint64            `json:"seq"`
-	Type      string            `json:"type"`                 // "hello" | "change" | "audit"
-	Resource  string            `json:"resource,omitempty"`   // memory / flag / handoff / inbox / server / prompt / secret / token / backup / digest / audit
-	Action    string            `json:"action,omitempty"`     // create / update / delete / lock / status / toggle / revoke / resolve / promote / dismiss / archive / run / config / log
-	ID        string            `json:"id,omitempty"`         // 受影响资源 ID（flag 事件时为 memory_id，便于联动刷新记忆详情）
-	Slug      string            `json:"slug,omitempty"`       // 可选 slug / project / name 标识
-	ActorType string            `json:"actor_type,omitempty"` // web_user / agent_token / system
-	ActorName string            `json:"actor_name,omitempty"`
-	Timestamp string            `json:"timestamp"`
-	Audit     *VaultAccessLog   `json:"audit,omitempty"`   // type == "audit" 时携带完整审计行
-	Preview   *VaultLivePreview `json:"preview,omitempty"` // 可选：随审计帧附带的实时动画预览（零密钥明文）
+	Seq       uint64              `json:"seq"`
+	Type      string              `json:"type"`                 // "hello" | "change" | "audit" | "collision"
+	Resource  string              `json:"resource,omitempty"`   // memory / flag / handoff / inbox / server / prompt / secret / token / backup / digest / distill / audit
+	Action    string              `json:"action,omitempty"`     // create / update / delete / lock / status / toggle / revoke / resolve / promote / dismiss / archive / run / config / log / collision
+	ID        string              `json:"id,omitempty"`         // 受影响资源 ID（flag 事件时为 memory_id，便于联动刷新记忆详情）
+	Slug      string              `json:"slug,omitempty"`       // 可选 slug / project / name 标识
+	ActorType string              `json:"actor_type,omitempty"` // web_user / agent_token / system
+	ActorName string              `json:"actor_name,omitempty"`
+	Timestamp string              `json:"timestamp"`
+	Audit     *VaultAccessLog     `json:"audit,omitempty"`     // type == "audit" 时携带完整审计行
+	Preview   *VaultLivePreview   `json:"preview,omitempty"`   // 可选：随审计帧附带的实时动画预览（零密钥明文）
+	Collision *VaultCollisionInfo `json:"collision,omitempty"` // type == "collision" 时携带多 Agent 并发碰撞提醒
 }
 
 type vaultEventsClient struct {
@@ -236,6 +237,28 @@ func (h *vaultEventsStreamHub) broadcastAuditWithPreview(entry VaultAccessLog, p
 		Timestamp: entry.CreatedAt,
 		Audit:     &cp,
 		Preview:   preview,
+	})
+}
+
+// publishCollision 广播多 Agent 并发读写同一记忆的软碰撞预警（非阻塞）
+func (h *vaultEventsStreamHub) publishCollision(col *VaultCollisionInfo) {
+	if h == nil || col == nil {
+		return
+	}
+	cp := *col
+	if cp.At == "" {
+		cp.At = vaultNowUTC()
+	}
+	h.broadcast(VaultRealtimeEvent{
+		Type:      "collision",
+		Resource:  "memory",
+		Action:    "collision",
+		ID:        cp.MemoryID,
+		Slug:      cp.Slug,
+		ActorType: "agent_token",
+		ActorName: cp.CurrentAgent,
+		Timestamp: cp.At,
+		Collision: &cp,
 	})
 }
 

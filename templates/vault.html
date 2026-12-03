@@ -2916,6 +2916,146 @@
             animation: ckZeroPop 0.65s cubic-bezier(0.22, 1, 0.36, 1);
         }
 
+        /* 5. 左栏「接入端」5 分钟活跃状态徽章 + 一键跨 Agent 交接按钮 */
+        .ck-node.is-busy-now {
+            border-color: rgba(34, 197, 94, 0.35);
+        }
+        .ck-handoff-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 3px;
+            padding: 1px 6px;
+            height: 20px;
+            border-radius: 4px;
+            border: 1px solid var(--color-border);
+            background: var(--color-bg-subtle);
+            color: var(--color-text-secondary);
+            font-size: 10.5px;
+            font-weight: 500;
+            line-height: 1;
+            cursor: pointer;
+            transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+        }
+        .ck-handoff-btn:hover {
+            border-color: var(--color-primary);
+            color: var(--color-primary);
+            background: rgba(22, 119, 255, 0.06);
+        }
+        .ck-node-presence {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            margin-top: 5px;
+            padding: 3px 7px;
+            border-radius: 5px;
+            font-size: 11px;
+            line-height: 1.3;
+            background: rgba(34, 197, 94, 0.08);
+            border: 1px solid rgba(34, 197, 94, 0.24);
+            color: #15803d;
+        }
+        .ck-node-presence.is-write {
+            background: rgba(22, 119, 255, 0.08);
+            border-color: rgba(22, 119, 255, 0.26);
+            color: #1d4ed8;
+        }
+        html.dark .ck-node-presence {
+            background: rgba(34, 197, 94, 0.12);
+            border-color: rgba(34, 197, 94, 0.3);
+            color: #4ade80;
+        }
+        html.dark .ck-node-presence.is-write {
+            background: rgba(59, 130, 246, 0.14);
+            border-color: rgba(59, 130, 246, 0.32);
+            color: #60a5fa;
+        }
+        .ck-presence-dot {
+            width: 6px;
+            height: 6px;
+            border-radius: 50%;
+            background: currentColor;
+            flex-shrink: 0;
+            animation: ckPresencePulse 2s ease-in-out infinite;
+        }
+        @keyframes ckPresencePulse {
+            0%, 100% { opacity: 1; transform: scale(1); }
+            50% { opacity: 0.45; transform: scale(0.82); }
+        }
+        .ck-presence-text {
+            flex: 1;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            font-weight: 500;
+        }
+        .ck-presence-age {
+            flex-shrink: 0;
+            opacity: 0.8;
+            font-family: Consolas, Menlo, Monaco, monospace;
+            font-size: 10.5px;
+        }
+
+        /* 6. 多 Agent 并发碰撞软提醒横幅 */
+        .ck-collision-stack {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            margin-bottom: 12px;
+        }
+        .ck-collision-card {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+            padding: 9px 12px;
+            border-radius: 8px;
+            background: rgba(245, 158, 11, 0.09);
+            border: 1px solid rgba(245, 158, 11, 0.42);
+            box-shadow: 0 2px 10px rgba(245, 158, 11, 0.08);
+            animation: ckCollisionIn 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        html.dark .ck-collision-card {
+            background: rgba(245, 158, 11, 0.14);
+            border-color: rgba(251, 191, 36, 0.45);
+        }
+        @keyframes ckCollisionIn {
+            from { opacity: 0; transform: translateY(-6px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+        .ck-collision-main {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            flex-wrap: wrap;
+            flex: 1;
+            min-width: 0;
+            font-size: 12.5px;
+            color: var(--color-text);
+        }
+        .ck-collision-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #f59e0b;
+            flex-shrink: 0;
+            box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.2);
+        }
+        .ck-collision-tag {
+            font-size: 11px;
+            font-weight: 700;
+            padding: 2px 6px;
+            border-radius: 4px;
+            background: #f59e0b;
+            color: #ffffff;
+            line-height: 1.2;
+        }
+        .ck-collision-msg {
+            color: var(--color-text-secondary);
+            font-size: 12px;
+        }
+
         @media (prefers-reduced-motion: reduce) {
             .vault-stage,
             .ck-node.is-absorbed,
@@ -2936,7 +3076,9 @@
             .ck-hub-step.is-step-active,
             .ck-hub-step.is-step-deny,
             .ck-kpi.is-updated,
-            .ck-stream-dot.is-beat {
+            .ck-stream-dot.is-beat,
+            .ck-presence-dot,
+            .ck-collision-card {
                 animation: none !important;
                 transition: none !important;
             }
@@ -4825,6 +4967,10 @@ function App() {
   const [hotReadHits, setHotReadHits] = useState({});
   const [freshZeroQueries, setFreshZeroQueries] = useState({});
   const [kpiFlash, setKpiFlash] = useState({});
+  const [liveAgentPresence, setLiveAgentPresence] = useState({});
+  const [presenceTick, setPresenceTick] = useState(0);
+  const [collisionAlerts, setCollisionAlerts] = useState([]);
+  const [quickGuideTab, setQuickGuideTab] = useState('ios');
   const gwTimersRef = useRef([]);
   const prevKpiRef = useRef({
     init: false,
@@ -5435,6 +5581,95 @@ function App() {
     }
     return 'read';
   };
+  const isConcreteLiveAction = (action, target) => {
+    const t = String(target || '').trim();
+    if (!t || t === '*') return false;
+    return ['mcp.upsert_memory', 'mcp.get_memory', 'mcp.search', 'mcp.save_handoff', 'mcp.get_handoff', 'mcp.session_bootstrap', 'mcp.get_server', 'mcp.flag_memory', 'mcp.get_secret', 'mcp.prompts_get', 'mcp.get_prompt', 'inbox.capture', 'inbox.quick_ingest'].includes(action);
+  };
+  const describeAgentLiveSummary = (action, target) => {
+    const raw = String(target || '').trim();
+    const t = raw === '*' ? '' : raw.length > 36 ? raw.slice(0, 36) + '…' : raw;
+    switch (action) {
+      case 'mcp.upsert_memory':
+        return t ? `正在改 ${t}` : '正在写入共享记忆';
+      case 'mcp.get_memory':
+        return t ? `正在读 ${t}` : '正在读取共享记忆';
+      case 'mcp.search':
+        return t ? `正在搜 ${t}` : '正在检索知识库';
+      case 'mcp.save_handoff':
+        return t ? `正在交接 ${t}` : '正在更新任务接力棒';
+      case 'mcp.get_handoff':
+        return t ? `正在接手 ${t}` : '正在读取任务接力棒';
+      case 'mcp.session_bootstrap':
+        return t ? `正在开工 ${t}` : '正在拉取开工上下文';
+      case 'mcp.get_server':
+        return t ? `正在查服务器 ${t}` : '正在查阅服务器档案';
+      case 'mcp.flag_memory':
+        return t ? `正在标疑 ${t}` : '正在标记存疑记忆';
+      case 'mcp.get_secret':
+        return t ? `正在取密钥 ${t}` : '正在读取授权密钥';
+      case 'mcp.prompts_get':
+      case 'mcp.get_prompt':
+        return t ? `正在用模板 ${t}` : '正在调用 Prompt 模板';
+      case 'inbox.capture':
+      case 'inbox.quick_ingest':
+        return t ? `正在采集 ${t}` : '正在投递收件箱线索';
+      case 'mcp.prompts_list':
+      case 'mcp.list_prompts':
+        return '正在拉取 Prompt 模板';
+      case 'mcp.list_memories':
+        return '正在浏览记忆清单';
+      default:
+        {
+          const short = String(action || '').replace(/^mcp\./, '');
+          return t ? `正在执行 ${short} · ${t}` : `正在执行 ${short || 'MCP'}`;
+        }
+    }
+  };
+  const fmtRelativeAgo = (tsMs, nowMs) => {
+    if (!tsMs || !Number.isFinite(tsMs)) return '';
+    const sec = Math.max(0, Math.floor((nowMs - tsMs) / 1000));
+    if (sec < 5) return '刚刚';
+    if (sec < 60) return `${sec}s前`;
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min}m前`;
+    return `${Math.floor(min / 60)}h前`;
+  };
+  const buildAgentHandoffPrompt = (agentObj, liveInfo) => {
+    if (!agentObj) return '';
+    const name = agentObj.agent_name || '前序 Agent';
+    const proj = String(agentObj.last_project || '').trim();
+    const recentList = Array.isArray(agentObj.recent_targets) ? agentObj.recent_targets.filter(Boolean) : [];
+    const target = String(liveInfo && liveInfo.target || agentObj.current_target || recentList[0] || agentObj.last_target || '').trim();
+    const cleanTarget = target && target !== '*' ? target : '';
+    const summary = String(liveInfo && liveInfo.summary || agentObj.current_summary || '').trim();
+    if (proj && cleanTarget && cleanTarget !== proj) {
+      return `请先调用 home-vault 的 session_bootstrap(project="${proj}") 与 get_memory("${cleanTarget}") 接手上下文。刚刚 ${name} ${summary || '处理了 ' + cleanTarget}，请核对最新接力棒与记忆改动后无缝继续推进。`;
+    }
+    if (proj) {
+      return `请先调用 home-vault 的 session_bootstrap(project="${proj}") 与 get_handoff(project="${proj}") 接手上下文。刚刚 ${name} 正在推进项目 ${proj}（${summary || agentObj.last_action || '近期活跃'}），请核对最新状态后无缝继续。`;
+    }
+    if (cleanTarget) {
+      return `请先调用 home-vault 的 list_handoffs() 与 get_memory("${cleanTarget}") 接手上下文。刚刚 ${name} ${summary || '操作了 ' + cleanTarget}，请核对最新记忆与接力棒后无缝继续推进。`;
+    }
+    return `请先调用 home-vault 的 list_handoffs() 与 list_memories() 接手上下文。刚刚 ${name} 活跃于知识库（最近操作：${agentObj.last_action || 'MCP'}），请确认最新任务接力棒后无缝继续。`;
+  };
+  const pushCollisionAlert = useCallback(col => {
+    if (!col || !col.slug) return;
+    const nowMs = Date.now();
+    const uid = `${col.slug}|${col.other_agent}|${col.current_agent}|${nowMs}`;
+    setCollisionAlerts(prev => {
+      const deduped = prev.filter(item => !(item.slug === col.slug && item.other_agent === col.other_agent && item.current_agent === col.current_agent && nowMs - item.receivedAt < 8000));
+      return [{
+        ...col,
+        uid,
+        receivedAt: nowMs
+      }, ...deduped].slice(0, 3);
+    });
+    setTimeout(() => {
+      setCollisionAlerts(prev => prev.filter(item => item.uid !== uid));
+    }, 35000);
+  }, []);
   const recordCockpitLiveActivity = useCallback((entry, isChangeOnly) => {
     const isDeny = !!(entry && entry.decision === 'deny');
     setWsBeatSeq(s => s + 1);
@@ -5456,6 +5691,35 @@ function App() {
       return next;
     });
     if (isChangeOnly || !entry) return;
+    if (entry.actor_type === 'agent_token' && entry.actor_name && !isDeny) {
+      const atMs = entry.created_at ? Date.parse(entry.created_at) || Date.now() : Date.now();
+      const act = String(entry.action || '');
+      const tgt = String(entry.target_name || '');
+      const concrete = isConcreteLiveAction(act, tgt);
+      setLiveAgentPresence(prev => {
+        const old = prev[entry.actor_name];
+        if (!concrete && old && old.concrete && atMs - old.atMs <= 300000) {
+          return {
+            ...prev,
+            [entry.actor_name]: {
+              ...old,
+              atMs
+            }
+          };
+        }
+        return {
+          ...prev,
+          [entry.actor_name]: {
+            action: act,
+            target: tgt,
+            summary: describeAgentLiveSummary(act, tgt),
+            isWrite: act === 'mcp.upsert_memory' || act === 'mcp.save_handoff' || act === 'mcp.flag_memory',
+            concrete,
+            atMs
+          }
+        };
+      });
+    }
     const nowSeq = Date.now() + Math.random();
     if (entry.id) {
       const tone = classifyFeedTone(entry);
@@ -6200,6 +6464,16 @@ function App() {
       if (typeof ev.seq === 'number' && (rtLastSeqRef.current === null || ev.seq > rtLastSeqRef.current)) {
         rtLastSeqRef.current = ev.seq;
       }
+      if (ev.type === 'collision' && ev.collision) {
+        if (st.pushCollisionAlert) st.pushCollisionAlert(ev.collision);
+        if (st.viewMode !== 'cockpit') {
+          message.warning({
+            content: '并发碰撞提醒：' + ev.collision.message,
+            duration: 6
+          });
+        }
+        return;
+      }
       if (ev.type === 'audit' && ev.audit && ev.audit.id) {
         const entry = ev.audit;
         if (ev.preview && entry.id) {
@@ -6618,6 +6892,7 @@ function App() {
     liveToastsEnabled,
     pushLiveToast,
     enqueueVaultStage,
+    pushCollisionAlert,
     triggerFlowPulse,
     recordCockpitLiveActivity,
     loadSummary,
@@ -6656,6 +6931,11 @@ function App() {
     }, 2000);
     return () => clearInterval(iv);
   }, [viewMode, auditLive]);
+  useEffect(() => {
+    if (viewMode !== 'cockpit') return;
+    const iv = setInterval(() => setPresenceTick(t => t + 1), 10000);
+    return () => clearInterval(iv);
+  }, [viewMode]);
   useEffect(() => {
     if (!summary && !cockpitInsights) return;
     const ins = cockpitInsights || {};
@@ -9813,15 +10093,35 @@ function App() {
       switchTab(targetTab);
       if (extraFn) extraFn();
     };
-    const srcNodes = [...agents.slice(0, 4).map(a => ({
-      key: 'agent:' + a.agent_name,
-      name: a.agent_name,
-      isWeb: false,
-      badge: `${a.calls_count} 次`,
-      subLeft: a.search_total > 0 ? `命中 ${(Number(a.search_hit_rate) || 0).toFixed(0)}%${a.auth_fail_count > 0 ? ` · 鉴权拒 ${a.auth_fail_count}` : ''}` : a.last_project ? a.last_project : a.last_action || 'MCP 客户端',
-      subRight: fmtShortTime(a.last_at),
-      onClick: () => openAgentDrilldown(a)
-    })), {
+    const nowMs = Date.now() + presenceTick * 0;
+    const srcNodes = [...agents.slice(0, 4).map(a => {
+      const wsRec = liveAgentPresence[a.agent_name];
+      const backendMs = a.last_at ? Date.parse(a.last_at) || 0 : 0;
+      const useWS = !!(wsRec && wsRec.atMs >= backendMs);
+      const latestMs = useWS ? wsRec.atMs : backendMs;
+      const idleSec = latestMs > 0 ? Math.max(0, Math.floor((nowMs - latestMs) / 1000)) : 999999;
+      const isBusyNow = idleSec <= 300;
+      const liveSummary = useWS ? wsRec.summary : a.current_summary || describeAgentLiveSummary(a.last_action, a.last_target);
+      const liveIsWrite = useWS ? wsRec.isWrite : a.current_action === 'mcp.upsert_memory' || a.current_action === 'mcp.save_handoff';
+      return {
+        key: 'agent:' + a.agent_name,
+        name: a.agent_name,
+        isWeb: false,
+        badge: `${a.calls_count} 次`,
+        subLeft: a.search_total > 0 ? `命中 ${(Number(a.search_hit_rate) || 0).toFixed(0)}%${a.auth_fail_count > 0 ? ` · 鉴权拒 ${a.auth_fail_count}` : ''}` : a.last_project ? a.last_project : a.last_action || 'MCP 客户端',
+        subRight: fmtShortTime(useWS ? new Date(wsRec.atMs).toISOString() : a.last_at),
+        livePresence: isBusyNow ? {
+          summary: liveSummary,
+          ageText: fmtRelativeAgo(latestMs, nowMs),
+          isWrite: liveIsWrite
+        } : null,
+        onCopyHandoff: ev => {
+          ev.stopPropagation();
+          copyText(buildAgentHandoffPrompt(a, useWS ? wsRec : null), `${a.agent_name} 交接口令`);
+        },
+        onClick: () => openAgentDrilldown(a)
+      };
+    }), {
       key: 'web_cli',
       name: 'Web 面板 & 本机 CLI',
       isWeb: true,
@@ -10083,7 +10383,56 @@ function App() {
     }, "\u77E5\u8BC6\u6D1E\u5BDF"), React.createElement(Button, {
       size: "small",
       onClick: () => switchViewMode('manage')
-    }, "\u5207\u5230\u7BA1\u7406\u89C6\u56FE"))), React.createElement("div", {
+    }, "\u5207\u5230\u7BA1\u7406\u89C6\u56FE"))), collisionAlerts.length > 0 && React.createElement("div", {
+      className: "ck-collision-stack",
+      role: "status",
+      "aria-live": "polite"
+    }, collisionAlerts.map(col => React.createElement("div", {
+      key: col.uid,
+      className: "ck-collision-card"
+    }, React.createElement("div", {
+      className: "ck-collision-main"
+    }, React.createElement("span", {
+      className: "ck-collision-dot"
+    }), React.createElement("span", {
+      className: "ck-collision-tag"
+    }, "\u5E76\u53D1\u78B0\u649E\u63D0\u9192"), React.createElement("span", {
+      className: "mono",
+      style: {
+        fontSize: 11.5,
+        fontWeight: 600
+      }
+    }, col.other_agent, " \u2194 ", col.current_agent), React.createElement("span", {
+      className: "code-pill"
+    }, col.slug), React.createElement("span", {
+      className: "ck-collision-msg"
+    }, col.message)), React.createElement(Space, {
+      size: 4,
+      style: {
+        flexShrink: 0
+      }
+    }, React.createElement(Button, {
+      size: "small",
+      onClick: () => openMemoryDetail({
+        id: col.memory_id,
+        slug: col.slug,
+        title: col.title || col.slug
+      })
+    }, "\u67E5\u770B\u8BB0\u5FC6"), col.memory_id && React.createElement(Button, {
+      size: "small",
+      icon: React.createElement(UIIcon, {
+        name: "HistoryOutlined"
+      }),
+      onClick: () => openMemoryRevisions({
+        id: col.memory_id,
+        slug: col.slug,
+        title: col.title || col.slug
+      })
+    }, "\u7248\u672C\u5BF9\u6BD4"), React.createElement(Button, {
+      size: "small",
+      type: "text",
+      onClick: () => setCollisionAlerts(prev => prev.filter(x => x.uid !== col.uid))
+    }, "\u5FFD\u7565"))))), React.createElement("div", {
       className: "ck-topology",
       ref: topologyRef
     }, React.createElement("div", {
@@ -10094,7 +10443,7 @@ function App() {
       const bumped = !!nodeBumpMap[node.key];
       return React.createElement("div", {
         key: node.key,
-        className: 'ck-node' + (isSrcActive(node) ? ' ' + pulseStateCls : '') + (isSrcPreview(node) ? ' is-preview' : ''),
+        className: 'ck-node' + (isSrcActive(node) ? ' ' + pulseStateCls : '') + (isSrcPreview(node) ? ' is-preview' : '') + (node.livePresence ? ' is-busy-now' : ''),
         onClick: node.onClick
       }, React.createElement("div", {
         className: "ck-node-head"
@@ -10105,8 +10454,27 @@ function App() {
           whiteSpace: 'nowrap'
         }
       }, node.name), React.createElement("span", {
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 4,
+          flexShrink: 0
+        }
+      }, !node.isWeb && node.onCopyHandoff && React.createElement(Tooltip, {
+        title: "\u4E00\u952E\u590D\u5236\u8DE8 Agent \u4EA4\u63A5\u53E3\u4EE4\uFF08\u76F4\u63A5\u8D34\u8FDB\u53E6\u4E00 AI \u5BA2\u6237\u7AEF\u65E0\u7F1D\u7EED\u505A\uFF09"
+      }, React.createElement("button", {
+        type: "button",
+        className: "ck-handoff-btn",
+        onClick: node.onCopyHandoff,
+        "aria-label": `复制 ${node.name} 交接口令`
+      }, React.createElement(UIIcon, {
+        name: "SwapOutlined",
+        style: {
+          fontSize: 10
+        }
+      }), React.createElement("span", null, "\u4EA4\u63A5"))), React.createElement("span", {
         className: 'ck-num-pill' + (bumped ? ' is-bump' : '')
-      }, node.badge)), React.createElement("div", {
+      }, node.badge))), React.createElement("div", {
         className: "ck-node-meta"
       }, React.createElement("span", {
         style: {
@@ -10118,7 +10486,16 @@ function App() {
         style: {
           flexShrink: 0
         }
-      }, node.subRight)));
+      }, node.subRight)), node.livePresence && React.createElement("div", {
+        className: 'ck-node-presence' + (node.livePresence.isWrite ? ' is-write' : ''),
+        title: `${node.livePresence.summary} · ${node.livePresence.ageText}`
+      }, React.createElement("span", {
+        className: "ck-presence-dot"
+      }), React.createElement("span", {
+        className: "ck-presence-text"
+      }, node.livePresence.summary), React.createElement("span", {
+        className: "ck-presence-age"
+      }, node.livePresence.ageText)));
     })), React.createElement("svg", {
       className: "ck-svg-bridge",
       viewBox: "0 0 72 340",
@@ -11397,7 +11774,7 @@ function App() {
           name: "LinkOutlined"
         }),
         onClick: () => setQuickCaptureGuideOpen(true)
-      }, "\u968F\u624B\u8BB0 / \u4E66\u7B7E"), React.createElement(Button, {
+      }, "\u968F\u624B\u8BB0 / \u5FEB\u6377\u6307\u4EE4"), React.createElement(Button, {
         icon: React.createElement(UIIcon, {
           name: "ReloadOutlined"
         }),
@@ -15181,161 +15558,211 @@ function App() {
       open: false
     })),
     width: isMobile ? '100vw' : 680
-  }, agentDrawer.agent && React.createElement("div", {
-    style: {
-      display: 'flex',
-      flexDirection: 'column',
-      gap: 12
-    }
-  }, React.createElement("div", {
-    style: {
-      display: 'grid',
-      gridTemplateColumns: isMobile ? '1fr 1fr' : 'repeat(4, 1fr)',
-      gap: 8
-    }
-  }, React.createElement("div", {
-    style: {
-      padding: '8px 10px',
-      background: 'var(--color-bg-subtle)',
-      border: '1px solid var(--color-border)',
-      borderRadius: 6
-    }
-  }, React.createElement("div", {
-    style: {
-      fontSize: 11,
-      color: 'var(--color-text-tertiary)'
-    }
-  }, "\u7D2F\u8BA1\u8C03\u7528"), React.createElement("div", {
-    style: {
-      fontSize: 16,
-      fontWeight: 600
-    }
-  }, agentDrawer.agent.calls_count)), React.createElement("div", {
-    style: {
-      padding: '8px 10px',
-      background: 'var(--color-bg-subtle)',
-      border: '1px solid var(--color-border)',
-      borderRadius: 6
-    }
-  }, React.createElement("div", {
-    style: {
-      fontSize: 11,
-      color: 'var(--color-text-tertiary)'
-    }
-  }, "\u68C0\u7D22\u547D\u4E2D\u7387"), React.createElement("div", {
-    style: {
-      fontSize: 16,
-      fontWeight: 600
-    }
-  }, agentDrawer.agent.search_total > 0 ? `${(Number(agentDrawer.agent.search_hit_rate) || 0).toFixed(1)}%` : '-')), React.createElement("div", {
-    style: {
-      padding: '8px 10px',
-      background: 'var(--color-bg-subtle)',
-      border: '1px solid var(--color-border)',
-      borderRadius: 6
-    }
-  }, React.createElement("div", {
-    style: {
-      fontSize: 11,
-      color: 'var(--color-text-tertiary)'
-    }
-  }, "0 \u547D\u4E2D\u6B21\u6570"), React.createElement("div", {
-    style: {
-      fontSize: 16,
-      fontWeight: 600
-    }
-  }, agentDrawer.agent.search_zero_hit || 0)), React.createElement("div", {
-    style: {
-      padding: '8px 10px',
-      background: 'var(--color-bg-subtle)',
-      border: '1px solid var(--color-border)',
-      borderRadius: 6
-    }
-  }, React.createElement("div", {
-    style: {
-      fontSize: 11,
-      color: 'var(--color-text-tertiary)'
-    }
-  }, "\u9274\u6743\u62E6\u622A"), React.createElement("div", {
-    style: {
-      fontSize: 16,
-      fontWeight: 600,
-      color: agentDrawer.agent.auth_fail_count > 0 ? 'var(--color-danger)' : undefined
-    }
-  }, agentDrawer.agent.auth_fail_count || 0))), Array.isArray(agentDrawer.agent.top_zero_hits) && agentDrawer.agent.top_zero_hits.length > 0 && React.createElement("div", null, React.createElement(Divider, {
-    orientation: "left",
-    style: {
-      margin: '4px 0 8px'
-    }
-  }, "\u8BE5\u7AEF\u9AD8\u9891 0 \u547D\u4E2D\u641C\u7D22\u8BCD"), React.createElement(Space, {
-    size: [6, 6],
-    wrap: true
-  }, agentDrawer.agent.top_zero_hits.map((z, idx) => React.createElement(Tag, {
-    key: idx,
-    color: "warning",
-    style: {
-      cursor: canManage ? 'pointer' : 'default'
-    },
-    onClick: () => canManage && setBindAliasModal({
-      open: true,
-      query: z.query,
-      memoryId: undefined,
-      saving: false
-    })
-  }, z.query, " (", z.count, ")")))), React.createElement("div", null, React.createElement(Divider, {
-    orientation: "left",
-    style: {
-      margin: '4px 0 8px'
-    }
-  }, "\u6700\u8FD1\u5BA1\u8BA1\u8C03\u7528\u660E\u7EC6"), agentDrawer.loading ? React.createElement("div", {
-    style: {
-      textAlign: 'center',
-      padding: 24
-    }
-  }, React.createElement(Spin, null)) : agentDrawer.logs.length === 0 ? React.createElement(Empty, {
-    image: Empty.PRESENTED_IMAGE_SIMPLE,
-    description: "\u6682\u65E0\u6700\u8FD1\u8C03\u7528\u660E\u7EC6"
-  }) : React.createElement("div", {
-    style: {
-      display: 'flex',
-      flexDirection: 'column',
-      gap: 6
-    }
-  }, agentDrawer.logs.map(ev => React.createElement("div", {
-    key: ev.id,
-    style: {
-      padding: '6px 10px',
-      background: 'var(--color-bg-subtle)',
-      border: '1px solid var(--color-border)',
-      borderRadius: 6,
-      fontSize: 12
-    }
-  }, React.createElement("div", {
-    style: {
-      display: 'flex',
-      justifyContent: 'space-between',
-      gap: 8,
-      flexWrap: 'wrap'
-    }
-  }, React.createElement(Space, {
-    size: 6,
-    wrap: true
-  }, React.createElement(Tag, {
-    color: ev.decision === 'allow' ? 'green' : 'red'
-  }, ev.decision === 'allow' ? '放行' : '拦截'), React.createElement("span", {
-    className: "mono"
-  }, ev.action), ev.target_name && React.createElement("span", {
-    className: "code-pill"
-  }, ev.target_name)), React.createElement("span", {
-    style: {
-      color: 'var(--color-text-tertiary)'
-    }
-  }, fmtTime(ev.created_at))), React.createElement("div", {
-    style: {
-      color: 'var(--color-text-tertiary)',
-      marginTop: 3
-    }
-  }, "IP: ", ev.client_ip || '-', ev.reason ? ` · ${ev.reason}` : ''))))))), React.createElement(Modal, {
+  }, agentDrawer.agent && (() => {
+    const ag = agentDrawer.agent;
+    const wsRec = liveAgentPresence[ag.agent_name];
+    const handoffText = buildAgentHandoffPrompt(ag, wsRec);
+    const liveTxt = wsRec && Date.now() - wsRec.atMs <= 300000 ? `${wsRec.summary} · ${fmtRelativeAgo(wsRec.atMs, Date.now())}` : ag.active_now && ag.current_summary ? `${ag.current_summary} · ${fmtRelativeAgo(Date.parse(ag.last_at), Date.now())}` : '';
+    return React.createElement("div", {
+      style: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 12
+      }
+    }, React.createElement("div", {
+      style: {
+        padding: '10px 12px',
+        background: 'var(--color-bg-subtle)',
+        border: '1px solid var(--color-border)',
+        borderRadius: 8
+      }
+    }, React.createElement("div", {
+      style: {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 8,
+        flexWrap: 'wrap',
+        marginBottom: 6
+      }
+    }, React.createElement(Space, {
+      size: 6,
+      wrap: true
+    }, React.createElement("span", {
+      style: {
+        fontSize: 12.5,
+        fontWeight: 600
+      }
+    }, "\u4E00\u952E\u8DE8 Agent \u4EA4\u63A5\u53E3\u4EE4"), liveTxt && React.createElement(Tag, {
+      color: "green",
+      style: {
+        margin: 0
+      }
+    }, liveTxt)), React.createElement(Button, {
+      size: "small",
+      type: "primary",
+      icon: React.createElement(UIIcon, {
+        name: "CopyOutlined"
+      }),
+      onClick: () => copyText(handoffText, `${ag.agent_name} 交接口令`)
+    }, "\u590D\u5236\u4EA4\u63A5\u53E3\u4EE4")), React.createElement("div", {
+      className: "mono",
+      style: {
+        fontSize: 12,
+        lineHeight: 1.55,
+        color: 'var(--color-text-secondary)',
+        wordBreak: 'break-word'
+      }
+    }, handoffText)), React.createElement("div", {
+      style: {
+        display: 'grid',
+        gridTemplateColumns: isMobile ? '1fr 1fr' : 'repeat(4, 1fr)',
+        gap: 8
+      }
+    }, React.createElement("div", {
+      style: {
+        padding: '8px 10px',
+        background: 'var(--color-bg-subtle)',
+        border: '1px solid var(--color-border)',
+        borderRadius: 6
+      }
+    }, React.createElement("div", {
+      style: {
+        fontSize: 11,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, "\u7D2F\u8BA1\u8C03\u7528"), React.createElement("div", {
+      style: {
+        fontSize: 16,
+        fontWeight: 600
+      }
+    }, ag.calls_count)), React.createElement("div", {
+      style: {
+        padding: '8px 10px',
+        background: 'var(--color-bg-subtle)',
+        border: '1px solid var(--color-border)',
+        borderRadius: 6
+      }
+    }, React.createElement("div", {
+      style: {
+        fontSize: 11,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, "\u68C0\u7D22\u547D\u4E2D\u7387"), React.createElement("div", {
+      style: {
+        fontSize: 16,
+        fontWeight: 600
+      }
+    }, ag.search_total > 0 ? `${(Number(ag.search_hit_rate) || 0).toFixed(1)}%` : '-')), React.createElement("div", {
+      style: {
+        padding: '8px 10px',
+        background: 'var(--color-bg-subtle)',
+        border: '1px solid var(--color-border)',
+        borderRadius: 6
+      }
+    }, React.createElement("div", {
+      style: {
+        fontSize: 11,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, "0 \u547D\u4E2D\u6B21\u6570"), React.createElement("div", {
+      style: {
+        fontSize: 16,
+        fontWeight: 600
+      }
+    }, ag.search_zero_hit || 0)), React.createElement("div", {
+      style: {
+        padding: '8px 10px',
+        background: 'var(--color-bg-subtle)',
+        border: '1px solid var(--color-border)',
+        borderRadius: 6
+      }
+    }, React.createElement("div", {
+      style: {
+        fontSize: 11,
+        color: 'var(--color-text-tertiary)'
+      }
+    }, "\u9274\u6743\u62E6\u622A"), React.createElement("div", {
+      style: {
+        fontSize: 16,
+        fontWeight: 600,
+        color: ag.auth_fail_count > 0 ? 'var(--color-danger)' : undefined
+      }
+    }, ag.auth_fail_count || 0))), Array.isArray(ag.top_zero_hits) && ag.top_zero_hits.length > 0 && React.createElement("div", null, React.createElement(Divider, {
+      orientation: "left",
+      style: {
+        margin: '4px 0 8px'
+      }
+    }, "\u8BE5\u7AEF\u9AD8\u9891 0 \u547D\u4E2D\u641C\u7D22\u8BCD"), React.createElement(Space, {
+      size: [6, 6],
+      wrap: true
+    }, ag.top_zero_hits.map((z, idx) => React.createElement(Tag, {
+      key: idx,
+      color: "warning",
+      style: {
+        cursor: canManage ? 'pointer' : 'default'
+      },
+      onClick: () => canManage && setBindAliasModal({
+        open: true,
+        query: z.query,
+        memoryId: undefined,
+        saving: false
+      })
+    }, z.query, " (", z.count, ")")))), React.createElement("div", null, React.createElement(Divider, {
+      orientation: "left",
+      style: {
+        margin: '4px 0 8px'
+      }
+    }, "\u6700\u8FD1\u5BA1\u8BA1\u8C03\u7528\u660E\u7EC6"), agentDrawer.loading ? React.createElement("div", {
+      style: {
+        textAlign: 'center',
+        padding: 24
+      }
+    }, React.createElement(Spin, null)) : agentDrawer.logs.length === 0 ? React.createElement(Empty, {
+      image: Empty.PRESENTED_IMAGE_SIMPLE,
+      description: "\u6682\u65E0\u6700\u8FD1\u8C03\u7528\u660E\u7EC6"
+    }) : React.createElement("div", {
+      style: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 6
+      }
+    }, agentDrawer.logs.map(ev => React.createElement("div", {
+      key: ev.id,
+      style: {
+        padding: '6px 10px',
+        background: 'var(--color-bg-subtle)',
+        border: '1px solid var(--color-border)',
+        borderRadius: 6,
+        fontSize: 12
+      }
+    }, React.createElement("div", {
+      style: {
+        display: 'flex',
+        justifyContent: 'space-between',
+        gap: 8,
+        flexWrap: 'wrap'
+      }
+    }, React.createElement(Space, {
+      size: 6,
+      wrap: true
+    }, React.createElement(Tag, {
+      color: ev.decision === 'allow' ? 'green' : 'red'
+    }, ev.decision === 'allow' ? '放行' : '拦截'), React.createElement("span", {
+      className: "mono"
+    }, ev.action), ev.target_name && React.createElement("span", {
+      className: "code-pill"
+    }, ev.target_name)), React.createElement("span", {
+      style: {
+        color: 'var(--color-text-tertiary)'
+      }
+    }, fmtTime(ev.created_at))), React.createElement("div", {
+      style: {
+        color: 'var(--color-text-tertiary)',
+        marginTop: 3
+      }
+    }, "IP: ", ev.client_ip || '-', ev.reason ? ` · ${ev.reason}` : ''))))));
+  })()), React.createElement(Modal, {
     title: `将「${bindAliasModal.query}」绑定到记忆别名`,
     open: bindAliasModal.open,
     onCancel: () => setBindAliasModal({
@@ -15527,66 +15954,266 @@ function App() {
     })),
     onPressEnter: () => runBatchMemories('add_tag', batchTagModal.tag)
   })), React.createElement(Modal, {
-    title: "\u968F\u624B\u8BB0\u5FEB\u6377\u5165\u53E3\uFF08\u624B\u673A / \u6D4F\u89C8\u5668\u4E66\u7B7E \u2192 \u6536\u4EF6\u7BB1\uFF09",
+    title: "\u968F\u624B\u8BB0 \xB7 iOS \u5FEB\u6377\u6307\u4EE4\u4E0E\u6D4F\u89C8\u5668\u4E66\u7B7E\uFF08\u6587\u7AE0 / \u957F\u56FE \u2192 AI \u81EA\u52A8\u84B8\u998F\uFF09",
     open: quickCaptureGuideOpen,
     onCancel: () => setQuickCaptureGuideOpen(false),
     footer: React.createElement(Button, {
       type: "primary",
       onClick: () => setQuickCaptureGuideOpen(false)
     }, "\u5173\u95ED"),
-    width: isMobile ? '96vw' : 620
-  }, React.createElement("div", {
-    style: {
-      display: 'flex',
-      flexDirection: 'column',
-      gap: 12
-    }
-  }, React.createElement(Alert, {
-    type: "info",
-    showIcon: true,
-    message: "\u6D4F\u89C8\u6280\u672F\u6587\u7AE0\u3001\u6536\u5230 VPS \u7EED\u8D39\u90AE\u4EF6\u6216\u7A81\u53D1\u7075\u611F\u65F6\uFF0C\u4E00\u952E\u4E22\u8FDB\u6536\u4EF6\u7BB1\uFF0C\u665A\u4E0A\u8BA9 Agent \u7EDF\u4E00\u63D0\u70BC\u5165\u5E93\u3002"
-  }), React.createElement("div", null, React.createElement("div", {
-    style: {
-      fontSize: 12,
-      color: 'var(--color-text-tertiary)',
-      marginBottom: 4
-    }
-  }, "\u2460 \u624B\u673A / \u684C\u9762\u5FEB\u6377\u9875\u9762\uFF08\u53EF\u6DFB\u52A0\u5230\u4E3B\u5C4F\u5E55\uFF09"), React.createElement(Space, {
-    size: 8,
-    wrap: true
-  }, React.createElement("span", {
-    className: "code-pill"
-  }, baseUrl, "/vault-quick"), React.createElement(Button, {
-    size: "small",
-    onClick: () => window.open(baseUrl + '/vault-quick', '_blank')
-  }, "\u7ACB\u5373\u6253\u5F00"), React.createElement(Button, {
-    size: "small",
-    icon: React.createElement(UIIcon, {
-      name: "CopyOutlined"
-    }),
-    onClick: () => copyText(baseUrl + '/vault-quick', '随手记链接')
-  }, "\u590D\u5236\u94FE\u63A5"))), React.createElement("div", null, React.createElement("div", {
-    style: {
-      fontSize: 12,
-      color: 'var(--color-text-tertiary)',
-      marginBottom: 4
-    }
-  }, "\u2461 \u6D4F\u89C8\u5668\u4E00\u952E\u6536\u85CF\u4E66\u7B7E\uFF08Bookmarklet\uFF1A\u65B0\u5EFA\u4E66\u7B7E\u5C06\u4E0B\u65B9\u4EE3\u7801\u7C98\u8D34\u4E3A\u7F51\u5740\uFF0C\u5728\u4EFB\u610F\u7F51\u9875\u9009\u4E2D\u6587\u5B57\u70B9\u51FB\u5373\u53EF\u91C7\u96C6\uFF09"), React.createElement("div", {
-    className: "mem-raw-box",
-    style: {
-      maxHeight: 110,
-      fontSize: 11
-    }
-  }, `javascript:void(window.open('${baseUrl}/vault-quick?title='+encodeURIComponent(document.title)+'&url='+encodeURIComponent(location.href)+'&text='+encodeURIComponent((window.getSelection?String(window.getSelection()):'').slice(0,1500)),'_blank','width=560,height=620'))`), React.createElement(Button, {
-    size: "small",
-    style: {
-      marginTop: 6
-    },
-    icon: React.createElement(UIIcon, {
-      name: "CopyOutlined"
-    }),
-    onClick: () => copyText(`javascript:void(window.open('${baseUrl}/vault-quick?title='+encodeURIComponent(document.title)+'&url='+encodeURIComponent(location.href)+'&text='+encodeURIComponent((window.getSelection?String(window.getSelection()):'').slice(0,1500)),'_blank','width=560,height=620'))`, '浏览器书签代码')
-  }, "\u590D\u5236\u4E66\u7B7E\u4EE3\u7801")))), React.createElement(Drawer, {
+    width: isMobile ? '96vw' : 700
+  }, (() => {
+    const ingestEndpoint = `${baseUrl}/api/vault/inbox/quick-ingest`;
+    const bookmarkletCode = `javascript:void(window.open('${baseUrl}/vault-quick?title='+encodeURIComponent(document.title)+'&url='+encodeURIComponent(location.href)+'&text='+encodeURIComponent((window.getSelection?String(window.getSelection()):'').slice(0,1500)),'_blank','width=600,height=720'))`;
+    const iosUrlJson = JSON.stringify({
+      url: '<快捷指令输入>',
+      fetch_url: true,
+      auto_distill: true
+    }, null, 2);
+    const iosImgJson = JSON.stringify({
+      image_base64: '<Base64 编码结果>',
+      title: '手机截图速记',
+      auto_distill: true
+    }, null, 2);
+    return React.createElement("div", {
+      style: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 10
+      }
+    }, React.createElement(Alert, {
+      type: "info",
+      showIcon: true,
+      message: "\u624B\u673A\u5237\u5230\u597D\u6587\u7AE0\u6216\u6280\u672F\u957F\u56FE\uFF0C\u70B9\u300C\u5171\u4EAB \u2192 \u5B58\u5165 Home-Vault\u300D\u5373\u53EF\u81EA\u52A8\u6293\u6B63\u6587 / \u591A\u6A21\u6001\u8BFB\u56FE\u5E76\u4E22\u8FDB AI \u84B8\u998F\u5F85\u5BA1\u961F\u5217\uFF08\u81EA\u52A8\u62DF slug\u3001\u4E2D\u82F1\u6587\u522B\u540D\u4E0E [[\u4E92\u94FE]]\uFF09\uFF1B\u56DE\u7535\u8111\u70B9\u4E00\u4E0B\u300C\u6279\u51C6\u5165\u5E93\u300D\uFF0C\u5168\u7EBF Agent \u77AC\u95F4\u53EF\u641C\u3002"
+    }), React.createElement(Tabs, {
+      activeKey: quickGuideTab,
+      onChange: setQuickGuideTab,
+      items: [{
+        key: 'ios',
+        label: 'iOS 快捷指令（共享链接 / 截图）',
+        children: React.createElement("div", {
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 12
+          }
+        }, React.createElement("div", null, React.createElement("div", {
+          style: {
+            fontSize: 12,
+            fontWeight: 600,
+            marginBottom: 4
+          }
+        }, "\u7B2C 1 \u6B65\uFF1A\u51C6\u5907\u4E13\u7528 Agent \u4EE4\u724C\uFF08\u52FE\u9009 memory:write\uFF09"), React.createElement(Space, {
+          size: 8,
+          wrap: true
+        }, React.createElement("span", {
+          style: {
+            fontSize: 12,
+            color: 'var(--color-text-secondary)'
+          }
+        }, "\u63A8\u8350\u65B0\u5EFA\u540D\u4E3A ", React.createElement("span", {
+          className: "code-pill"
+        }, "ios-shortcut"), "\u3001\u4EC5\u542B ", React.createElement("span", {
+          className: "code-pill"
+        }, "memory:write"), " \u6743\u9650\u7684\u4EE4\u724C"), React.createElement(Button, {
+          size: "small",
+          icon: React.createElement(UIIcon, {
+            name: "KeyOutlined"
+          }),
+          onClick: () => {
+            setQuickCaptureGuideOpen(false);
+            switchViewMode('manage');
+            switchTab('tokens');
+          }
+        }, "\u524D\u5F80\u8BBF\u95EE\u4EE4\u724C"))), React.createElement("div", null, React.createElement("div", {
+          style: {
+            fontSize: 12,
+            fontWeight: 600,
+            marginBottom: 4
+          }
+        }, "\u7B2C 2 \u6B65\uFF1A\u5FEB\u6377\u6307\u4EE4\u63A5\u53E3\u4E0E\u8BF7\u6C42\u5934\uFF08POST JSON\uFF09"), React.createElement(Space, {
+          size: 6,
+          wrap: true,
+          style: {
+            marginBottom: 6
+          }
+        }, React.createElement("span", {
+          className: "code-pill"
+        }, ingestEndpoint), React.createElement(Button, {
+          size: "small",
+          icon: React.createElement(UIIcon, {
+            name: "CopyOutlined"
+          }),
+          onClick: () => copyText(ingestEndpoint, '快捷指令接口地址')
+        }, "\u590D\u5236\u5730\u5740")), React.createElement("div", {
+          className: "mem-raw-box",
+          style: {
+            fontSize: 11.5
+          }
+        }, `Header 1: Authorization = Bearer <你的_memory_write_Token>\nHeader 2: Content-Type  = application/json`)), React.createElement("div", {
+          style: {
+            display: 'grid',
+            gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr',
+            gap: 10
+          }
+        }, React.createElement("div", {
+          style: {
+            padding: 10,
+            background: 'var(--color-bg-subtle)',
+            border: '1px solid var(--color-border)',
+            borderRadius: 8
+          }
+        }, React.createElement("div", {
+          style: {
+            fontSize: 12,
+            fontWeight: 600,
+            marginBottom: 6
+          }
+        }, "\u573A\u666F A\uFF1A\u5171\u4EAB\u7F51\u9875\u94FE\u63A5\uFF08\u81EA\u52A8\u6293\u6B63\u6587\uFF09"), React.createElement("ol", {
+          style: {
+            margin: '0 0 8px',
+            paddingLeft: 16,
+            fontSize: 12,
+            color: 'var(--color-text-secondary)',
+            lineHeight: 1.7
+          }
+        }, React.createElement("li", null, "\u65B0\u5EFA\u5FEB\u6377\u6307\u4EE4\u300C\u5B58\u5165 Home-Vault\u300D\uFF0C\u5F00\u542F\u300C\u5728\u5171\u4EAB\u8868\u5355\u4E2D\u663E\u793A\u300D\u5E76\u52FE\u9009 ", React.createElement("strong", null, "URL / \u6587\u672C")), React.createElement("li", null, "\u6DFB\u52A0\u64CD\u4F5C\u300C\u83B7\u53D6 URL \u5185\u5BB9\u300D\u2192 \u65B9\u6CD5\u9009 ", React.createElement("strong", null, "POST"), "\uFF0C\u586B\u4E0A\u65B9\u5730\u5740\u4E0E\u8BF7\u6C42\u5934"), React.createElement("li", null, "\u8BF7\u6C42\u4F53\u9009 ", React.createElement("strong", null, "JSON"), "\uFF0C\u5B57\u6BB5\u5982\u4E0B\uFF1A")), React.createElement("pre", {
+          className: "snippet-pre",
+          style: {
+            margin: '0 0 6px',
+            fontSize: 11
+          }
+        }, iosUrlJson), React.createElement(Button, {
+          size: "small",
+          icon: React.createElement(UIIcon, {
+            name: "CopyOutlined"
+          }),
+          onClick: () => copyText(iosUrlJson, '链接模板 JSON')
+        }, "\u590D\u5236\u6A21\u677F")), React.createElement("div", {
+          style: {
+            padding: 10,
+            background: 'var(--color-bg-subtle)',
+            border: '1px solid var(--color-border)',
+            borderRadius: 8
+          }
+        }, React.createElement("div", {
+          style: {
+            fontSize: 12,
+            fontWeight: 600,
+            marginBottom: 6
+          }
+        }, "\u573A\u666F B\uFF1A\u5171\u4EAB\u957F\u622A\u56FE\uFF08\u591A\u6A21\u6001\u89C6\u89C9\u89E3\u8BFB\uFF09"), React.createElement("ol", {
+          style: {
+            margin: '0 0 8px',
+            paddingLeft: 16,
+            fontSize: 12,
+            color: 'var(--color-text-secondary)',
+            lineHeight: 1.7
+          }
+        }, React.createElement("li", null, "\u5171\u4EAB\u8868\u5355\u52FE\u9009 ", React.createElement("strong", null, "\u56FE\u50CF"), "\uFF08\u5355\u56FE\u4E0A\u9650 5MB\uFF09"), React.createElement("li", null, "\u6DFB\u52A0\u64CD\u4F5C\u300CBase64 \u7F16\u7801\u300D\u2192 \u7F16\u7801\u300C\u5FEB\u6377\u6307\u4EE4\u8F93\u5165\u300D\uFF0C\u6362\u884C\u9009 ", React.createElement("strong", null, "\u65E0")), React.createElement("li", null, "\u6DFB\u52A0\u300C\u83B7\u53D6 URL \u5185\u5BB9\u300DPOST JSON\uFF1A")), React.createElement("pre", {
+          className: "snippet-pre",
+          style: {
+            margin: '0 0 6px',
+            fontSize: 11
+          }
+        }, iosImgJson), React.createElement(Button, {
+          size: "small",
+          icon: React.createElement(UIIcon, {
+            name: "CopyOutlined"
+          }),
+          onClick: () => copyText(iosImgJson, '截图模板 JSON')
+        }, "\u590D\u5236\u6A21\u677F"))))
+      }, {
+        key: 'bookmarklet',
+        label: '浏览器一键书签',
+        children: React.createElement("div", {
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10
+          }
+        }, React.createElement("div", {
+          style: {
+            fontSize: 12,
+            color: 'var(--color-text-secondary)'
+          }
+        }, "\u5C06\u4E0B\u65B9\u6309\u94AE\u76F4\u63A5\u62D6\u5230\u6D4F\u89C8\u5668\u4E66\u7B7E\u680F\uFF08\u6216\u65B0\u5EFA\u4E66\u7B7E\u628A\u4EE3\u7801\u7C98\u8FDB\u7F51\u5740\u680F\uFF09\uFF1B\u770B\u6280\u672F\u6587\u7AE0\u65F6\u70B9\u4E00\u4E0B\uFF0C\u81EA\u52A8\u5E26\u4E0A\u6807\u9898\u3001\u94FE\u63A5\u4E0E\u9009\u4E2D\u6BB5\u843D\u6253\u5F00\u968F\u624B\u8BB0\u5E76\u81EA\u52A8\u6293\u6B63\u6587\u84B8\u998F\u3002"), React.createElement(Space, {
+          size: 8,
+          wrap: true
+        }, React.createElement("a", {
+          href: bookmarkletCode,
+          onClick: e => {
+            e.preventDefault();
+            message.info('请按住此按钮拖到浏览器书签栏，或点击右侧「复制书签代码」手动添加');
+          },
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: '5px 12px',
+            borderRadius: 6,
+            fontSize: 12.5,
+            fontWeight: 600,
+            background: 'var(--color-primary)',
+            color: '#fff',
+            textDecoration: 'none',
+            cursor: 'grab'
+          }
+        }, "\u62D6\u5230\u4E66\u7B7E\u680F\uFF1A\u5B58\u5165 Home-Vault"), React.createElement(Button, {
+          size: "small",
+          icon: React.createElement(UIIcon, {
+            name: "CopyOutlined"
+          }),
+          onClick: () => copyText(bookmarkletCode, '浏览器书签代码')
+        }, "\u590D\u5236\u4E66\u7B7E\u4EE3\u7801")), React.createElement("div", {
+          className: "mem-raw-box",
+          style: {
+            maxHeight: 105,
+            fontSize: 11
+          }
+        }, bookmarkletCode))
+      }, {
+        key: 'mobile',
+        label: '手机 / 桌面随手记页',
+        children: React.createElement("div", {
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10
+          }
+        }, React.createElement("div", {
+          style: {
+            fontSize: 12,
+            color: 'var(--color-text-secondary)'
+          }
+        }, "\u624B\u673A Safari / Chrome \u6253\u5F00\u540E\u53EF\u300C\u6DFB\u52A0\u5230\u4E3B\u5C4F\u5E55\u300D\uFF0C\u50CF\u539F\u751F App \u4E00\u6837\u968F\u624B\u4E22\u94FE\u63A5\u6216\u9009\u76F8\u518C\u957F\u56FE\uFF1B\u7535\u8111\u7AEF\u6253\u5F00\u53EF\u76F4\u63A5 ", React.createElement("span", {
+          className: "code-pill"
+        }, "Ctrl+V"), " \u7C98\u8D34\u622A\u56FE\uFF01"), React.createElement(Space, {
+          size: 8,
+          wrap: true
+        }, React.createElement("span", {
+          className: "code-pill"
+        }, baseUrl, "/vault-quick"), React.createElement(Button, {
+          size: "small",
+          type: "primary",
+          onClick: () => window.open(baseUrl + '/vault-quick', '_blank')
+        }, "\u7ACB\u5373\u6253\u5F00"), React.createElement(Button, {
+          size: "small",
+          icon: React.createElement(UIIcon, {
+            name: "CopyOutlined"
+          }),
+          onClick: () => copyText(baseUrl + '/vault-quick', '随手记链接')
+        }, "\u590D\u5236\u94FE\u63A5")), React.createElement("div", {
+          style: {
+            fontSize: 12,
+            color: 'var(--color-text-tertiary)'
+          }
+        }, "\u540C\u65F6\u517C\u5BB9\u77ED\u8DEF\u5F84\u522B\u540D\uFF1A", React.createElement("span", {
+          className: "code-pill"
+        }, baseUrl, "/vault/quick")))
+      }]
+    }));
+  })()), React.createElement(Drawer, {
     title: handoffModal?.mode === 'edit' ? '编辑任务接力棒' : '新建任务接力棒',
     open: !!handoffModal,
     onClose: () => setHandoffModal(null),
