@@ -1369,6 +1369,99 @@
             );
         }
 
+        // 轻量数字平滑滚变组件（纯 RAF 380ms 缓出，支持小数位、静音直出与无障碍降级）
+        function AnimatedNumber({ value, decimals = 0, suffix = '', enabled = true }) {
+            const num = (value === null || value === undefined || value === '' || Number.isNaN(Number(value))) ? null : Number(value);
+            const [display, setDisplay] = useState(num);
+            const prevRef = useRef(num);
+            const rafRef = useRef(null);
+
+            useEffect(() => {
+                if (rafRef.current) {
+                    cancelAnimationFrame(rafRef.current);
+                    rafRef.current = null;
+                }
+                if (num === null) {
+                    prevRef.current = null;
+                    setDisplay(null);
+                    return;
+                }
+                const from = prevRef.current;
+                prevRef.current = num;
+                const reduced = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+                if (!enabled || reduced || from === null || from === num) {
+                    setDisplay(num);
+                    return;
+                }
+                const start = performance.now();
+                const duration = 380;
+                const tick = (now) => {
+                    const p = Math.min(1, (now - start) / duration);
+                    const eased = 1 - Math.pow(1 - p, 3);
+                    const cur = from + (num - from) * eased;
+                    setDisplay(cur);
+                    if (p < 1) {
+                        rafRef.current = requestAnimationFrame(tick);
+                    } else {
+                        setDisplay(num);
+                        rafRef.current = null;
+                    }
+                };
+                rafRef.current = requestAnimationFrame(tick);
+                return () => {
+                    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+                };
+            }, [num, enabled]);
+
+            if (display === null) return '-';
+            return (decimals > 0 ? display.toFixed(decimals) : String(Math.round(display))) + suffix;
+        }
+
+        // 顶部 KPI 1 实时心电脉冲条（纯 SVG 16 槽 × 2 秒 = 近 32 秒 WebSocket 实时节拍）
+        function LivePulseSparkline({ buckets, live, enabled }) {
+            const list = Array.isArray(buckets) && buckets.length > 0 ? buckets : [];
+            const maxVal = Math.max(2, ...list.map(b => (b && b.total) || 0));
+            const sum30s = list.reduce((acc, b) => acc + ((b && b.total) || 0), 0);
+            const barW = 5;
+            const gap = 3;
+            const totalW = list.length * (barW + gap) - gap;
+            return (
+                <div className="ck-spark-wrap" title="近 32 秒 WebSocket 实时事件节拍（每格 2 秒）">
+                    <svg className="ck-spark-svg" viewBox={`0 0 ${Math.max(60, totalW)} 18`} preserveAspectRatio="none">
+                        {list.map((b, i) => {
+                            const cnt = (b && b.total) || 0;
+                            const hasDeny = (b && b.deny) > 0;
+                            const isLatest = i === list.length - 1;
+                            const h = cnt > 0 ? Math.max(4, Math.min(17, Math.round((cnt / maxVal) * 16) + 2)) : (live && enabled && isLatest ? 3 : 2);
+                            const y = 18 - h;
+                            const fill = hasDeny
+                                ? '#ef4444'
+                                : (cnt > 0
+                                    ? (isLatest ? '#22c55e' : 'var(--color-primary)')
+                                    : (live && isLatest ? 'rgba(34, 197, 94, 0.45)' : 'var(--color-border-strong)'));
+                            const opacity = cnt > 0 ? (isLatest ? 1 : 0.78) : (live ? 0.5 : 0.25);
+                            return (
+                                <rect
+                                    key={i}
+                                    className="ck-spark-bar"
+                                    x={i * (barW + gap)}
+                                    y={y}
+                                    width={barW}
+                                    height={h}
+                                    rx={1.5}
+                                    fill={fill}
+                                    opacity={opacity}
+                                />
+                            );
+                        })}
+                    </svg>
+                    <span className="ck-spark-rate">
+                        {!live ? '离线' : (sum30s > 0 ? `30s ${sum30s}帧` : '待机监听')}
+                    </span>
+                </div>
+            );
+        }
+
         function App() {
             const [auth, setAuth] = useState({ loading: true, ok: false, user: null });
             const [isDark, setIsDark] = useState(() => localStorage.getItem('theme') === 'dark');
@@ -1383,6 +1476,20 @@
             const [cockpitEventModal, setCockpitEventModal] = useState(null);
             const cockpitRefreshTimerRef = useRef(null);
             const pulseClearTimerRef = useRef(null);
+
+            // 全驾驶舱实时联动状态（心电脉冲条 / 网关四步流水灯 / 事件流滑入 NEW 标 / 热点+1 跃动 / KPI 增量）
+            const [sparkBuckets, setSparkBuckets] = useState(() => Array.from({ length: 16 }, () => ({ total: 0, deny: 0 })));
+            const [wsBeatSeq, setWsBeatSeq] = useState(0);
+            const [freshFeedMap, setFreshFeedMap] = useState({});
+            const [hoverFeedPreview, setHoverFeedPreview] = useState(null);
+            const [gatewayStage, setGatewayStage] = useState({ step: 0, deny: false, uid: 0 });
+            const [nodeBumpMap, setNodeBumpMap] = useState({});
+            const [hotReadHits, setHotReadHits] = useState({});
+            const [freshZeroQueries, setFreshZeroQueries] = useState({});
+            const [kpiFlash, setKpiFlash] = useState({});
+            const gwTimersRef = useRef([]);
+            const prevKpiRef = useRef({ init: false, memories: null, searches: null, hitRate: null, todo: null });
+            const prevInsightsSnapRef = useRef({ init: false, topCounts: {}, zeroCounts: {} });
 
             // 实时 Agent 操作动画浮窗（右下角纵深堆叠遥测面板，全视图生效，悬停自动暂停）
             const [liveToastsEnabled, setLiveToastsEnabled] = useState(() => {
@@ -1894,8 +2001,15 @@
                 return 'memory';
             };
 
+            const clearGatewayTimers = useCallback(() => {
+                (gwTimersRef.current || []).forEach(id => clearTimeout(id));
+                gwTimersRef.current = [];
+            }, []);
+
             const triggerFlowPulse = useCallback((entry, durationMs) => {
                 if (!entry) return;
+                const isDeny = entry.decision === 'deny';
+                const uid = Date.now() + Math.random();
                 setLiveFlowPulse({
                     id: entry.id || String(Date.now()),
                     actorType: entry.actor_type || '',
@@ -1904,13 +2018,112 @@
                     targetType: entry.target_type || '',
                     targetName: entry.target_name || '',
                     pool: mapAuditTargetPool(entry),
-                    decision: entry.decision === 'deny' ? 'deny' : 'allow',
+                    decision: isDeny ? 'deny' : 'allow',
                     reason: entry.reason || '',
                     at: entry.created_at || ''
                 });
+                // 网关四步流水灯：01 Token -> 02 RBAC/闸门（拦截则红灯停在02并微震）-> 03 检索/路由 -> 04 审计广播
+                clearGatewayTimers();
+                setGatewayStage({ step: 1, deny: false, uid });
+                gwTimersRef.current.push(setTimeout(() => setGatewayStage({ step: 2, deny: isDeny, uid }), 140));
+                if (!isDeny) {
+                    gwTimersRef.current.push(setTimeout(() => setGatewayStage({ step: 3, deny: false, uid }), 300));
+                    gwTimersRef.current.push(setTimeout(() => setGatewayStage({ step: 4, deny: false, uid }), 470));
+                }
                 if (pulseClearTimerRef.current) clearTimeout(pulseClearTimerRef.current);
-                pulseClearTimerRef.current = setTimeout(() => setLiveFlowPulse(null), durationMs || 4000);
+                pulseClearTimerRef.current = setTimeout(() => {
+                    setLiveFlowPulse(null);
+                    setGatewayStage({ step: 0, deny: false, uid: 0 });
+                }, durationMs || 4000);
+            }, [clearGatewayTimers]);
+
+            const classifyFeedTone = (entry) => {
+                if (!entry) return 'read';
+                if (entry.decision === 'deny') return 'deny';
+                const act = String(entry.action || '');
+                if (act.includes('search')) return 'search';
+                if (act.includes('upsert') || act.includes('save') || act.includes('create') || act.includes('update') || act.includes('delete') || act.includes('batch') || act.includes('lock') || act.includes('resolve') || act.includes('archive') || act.includes('flag') || act.includes('reindex') || act.includes('distill')) {
+                    return 'write';
+                }
+                return 'read';
+            };
+
+            const recordCockpitLiveActivity = useCallback((entry, isChangeOnly) => {
+                const isDeny = !!(entry && entry.decision === 'deny');
+                setWsBeatSeq(s => s + 1);
+                setSparkBuckets(prev => {
+                    const next = prev.length === 16 ? prev.slice() : Array.from({ length: 16 }, () => ({ total: 0, deny: 0 }));
+                    const last = next[next.length - 1] || { total: 0, deny: 0 };
+                    next[next.length - 1] = {
+                        total: last.total + 1,
+                        deny: last.deny + (isDeny ? 1 : 0)
+                    };
+                    return next;
+                });
+                if (isChangeOnly || !entry) return;
+
+                const nowSeq = Date.now() + Math.random();
+                // 1. 底部事件流新行滑入 + 扫光 + NEW 微标（6 秒后自然退场）
+                if (entry.id) {
+                    const tone = classifyFeedTone(entry);
+                    setFreshFeedMap(prev => ({ ...prev, [entry.id]: { tone, seq: nowSeq } }));
+                    setTimeout(() => {
+                        setFreshFeedMap(prev => {
+                            if (!prev[entry.id] || prev[entry.id].seq !== nowSeq) return prev;
+                            const cp = { ...prev };
+                            delete cp[entry.id];
+                            return cp;
+                        });
+                    }, 6000);
+                }
+
+                // 2. 拓扑左右节点数字轻弹反馈
+                const srcKey = entry.actor_type === 'agent_token' ? ('agent:' + (entry.actor_name || '')) : 'web_cli';
+                const poolKey = 'pool:' + mapAuditTargetPool(entry);
+                setNodeBumpMap(prev => ({ ...prev, [srcKey]: nowSeq, [poolKey]: nowSeq }));
+                setTimeout(() => {
+                    setNodeBumpMap(prev => {
+                        const cp = { ...prev };
+                        if (cp[srcKey] === nowSeq) delete cp[srcKey];
+                        if (cp[poolKey] === nowSeq) delete cp[poolKey];
+                        return cp;
+                    });
+                }, 460);
+
+                // 3. 热点读取即时 +1 跃动（命中 TOP 5 时不等 4 秒聚合刷新，立刻闪光 + 飘 +1）
+                if (entry.action === 'mcp.get_memory' && !isDeny && entry.target_name) {
+                    const slugKey = String(entry.target_name).toLowerCase();
+                    setHotReadHits(prev => ({ ...prev, [slugKey]: { delta: '+1', seq: nowSeq } }));
+                    setTimeout(() => {
+                        setHotReadHits(prev => {
+                            if (!prev[slugKey] || prev[slugKey].seq !== nowSeq) return prev;
+                            const cp = { ...prev };
+                            delete cp[slugKey];
+                            return cp;
+                        });
+                    }, 2100);
+                }
+
+                // 4. 0 命中搜索词即时弹出脉冲
+                if (entry.action === 'mcp.search' && !isDeny && entry.target_name && /(?:^|\s)hits=0(?:\s|$)/.test(entry.reason || '')) {
+                    const qKey = String(entry.target_name).trim().toLowerCase();
+                    if (qKey) {
+                        setFreshZeroQueries(prev => ({ ...prev, [qKey]: nowSeq }));
+                        setTimeout(() => {
+                            setFreshZeroQueries(prev => {
+                                if (prev[qKey] !== nowSeq) return prev;
+                                const cp = { ...prev };
+                                delete cp[qKey];
+                                return cp;
+                            });
+                        }, 2600);
+                    }
+                }
             }, []);
+
+            useEffect(() => () => {
+                clearGatewayTimers();
+            }, [clearGatewayTimers]);
             const isMobile = useIsMobile();
 
             // 概览
@@ -2532,6 +2745,7 @@
                             livePreviewCacheRef.current[entry.id] = ev.preview;
                         }
                         if (st.viewMode === 'cockpit') {
+                            if (st.recordCockpitLiveActivity) st.recordCockpitLiveActivity(entry, false);
                             if (st.liveToastsEnabled && shouldAutoPopLiveEvent(entry)) {
                                 st.enqueueVaultStage(entry, ev.preview || null);
                             } else {
@@ -2561,6 +2775,9 @@
                     }
 
                     if (ev.type !== 'change') return;
+                    if (st.viewMode === 'cockpit' && st.recordCockpitLiveActivity) {
+                        st.recordCockpitLiveActivity(null, true);
+                    }
                     const res = ev.resource;
 
                     // 概览统计始终轻量防抖更新（徽标计数、待复核数等）
@@ -2877,10 +3094,131 @@
             rtStateRef.current = {
                 viewMode, tab, memoryDetail, handoffDetail, inboxDetail, revDrawer, insightsDrawer,
                 liveToastsEnabled, pushLiveToast, enqueueVaultStage,
-                triggerFlowPulse, loadSummary, loadServers, loadMemories, loadHandoffs,
+                triggerFlowPulse, recordCockpitLiveActivity, loadSummary, loadServers, loadMemories, loadHandoffs,
                 loadPrompts, loadSecrets, loadTokensAndAudit, loadInbox, loadBackup, loadDistill
             };
             liveCatalogRef.current = { memories, handoffs, servers, prompts };
+
+            // 主驾驶舱在线时每 2 秒滚动推进一次心电脉冲条（切到管理视图或离线时自动停表零开销）
+            useEffect(() => {
+                if (viewMode !== 'cockpit' || !auditLive) return;
+                const iv = setInterval(() => {
+                    setSparkBuckets(prev => {
+                        const next = prev.length === 16 ? prev.slice(1) : Array.from({ length: 15 }, () => ({ total: 0, deny: 0 }));
+                        next.push({ total: 0, deny: 0 });
+                        return next;
+                    });
+                }, 2000);
+                return () => clearInterval(iv);
+            }, [viewMode, auditLive]);
+
+            // 监听 KPI 数值真实变化（跳过首次加载），触发增量浮标与进度条扫光
+            useEffect(() => {
+                if (!summary && !cockpitInsights) return;
+                const ins = cockpitInsights || {};
+                const memCnt = summary ? Number(summary.memories_count) : null;
+                const todoCnt = summary ? ((Number(summary.needs_review_memories_count) || 0) + (Number(summary.open_flags_count) || 0) + (Number(summary.recent_deny_count) || 0)) : null;
+                const searchCnt = cockpitInsights ? (Number(ins.search_total) || 0) : null;
+                const hitRate = (cockpitInsights && ins.search_total > 0) ? (Number(ins.search_hit_rate) || 0) : null;
+
+                const prev = prevKpiRef.current;
+                if (!prev.init) {
+                    if (summary && cockpitInsights) {
+                        prevKpiRef.current = { init: true, memories: memCnt, searches: searchCnt, hitRate, todo: todoCnt };
+                    }
+                    return;
+                }
+                const updates = {};
+                const seq = Date.now() + Math.random();
+                if (memCnt !== null && prev.memories !== null && memCnt !== prev.memories) {
+                    const d = memCnt - prev.memories;
+                    updates.memories = { text: (d > 0 ? '+' : '') + d, neg: d < 0, seq };
+                }
+                if (searchCnt !== null && prev.searches !== null && searchCnt !== prev.searches) {
+                    const d = searchCnt - prev.searches;
+                    updates.searches = { text: (d > 0 ? '+' : '') + d, neg: false, seq };
+                }
+                if (hitRate !== null && prev.hitRate !== null && Math.abs(hitRate - prev.hitRate) >= 0.05) {
+                    const d = hitRate - prev.hitRate;
+                    updates.hitRate = { text: (d > 0 ? '+' : '') + d.toFixed(1) + '%', neg: d < 0, seq };
+                }
+                if (todoCnt !== null && prev.todo !== null && todoCnt !== prev.todo) {
+                    const d = todoCnt - prev.todo;
+                    updates.todo = { text: (d > 0 ? '+' : '') + d, neg: d > 0, seq };
+                }
+                prevKpiRef.current = {
+                    init: true,
+                    memories: memCnt !== null ? memCnt : prev.memories,
+                    searches: searchCnt !== null ? searchCnt : prev.searches,
+                    hitRate: hitRate !== null ? hitRate : prev.hitRate,
+                    todo: todoCnt !== null ? todoCnt : prev.todo
+                };
+                const keys = Object.keys(updates);
+                if (keys.length > 0) {
+                    setKpiFlash(p => ({ ...p, ...updates }));
+                    setTimeout(() => {
+                        setKpiFlash(p => {
+                            const cp = { ...p };
+                            keys.forEach(k => { if (cp[k] && cp[k].seq === seq) delete cp[k]; });
+                            return cp;
+                        });
+                    }, 2100);
+                }
+            }, [summary, cockpitInsights]);
+
+            // 监听热点读取 TOP 5 次数上涨与 0 命中盲区新词，触发跃动与弹性入场
+            useEffect(() => {
+                if (!cockpitInsights) return;
+                const tops = Array.isArray(cockpitInsights.top_read_memories) ? cockpitInsights.top_read_memories : [];
+                const zeros = Array.isArray(cockpitInsights.zero_hit_queries) ? cockpitInsights.zero_hit_queries : [];
+                const nextTops = {};
+                tops.forEach(m => { if (m && m.slug) nextTops[String(m.slug).toLowerCase()] = Number(m.read_count) || 0; });
+                const nextZeros = {};
+                zeros.forEach(z => { if (z && z.query) nextZeros[String(z.query).trim().toLowerCase()] = Number(z.count) || 0; });
+
+                const snap = prevInsightsSnapRef.current;
+                if (!snap.init) {
+                    prevInsightsSnapRef.current = { init: true, topCounts: nextTops, zeroCounts: nextZeros };
+                    return;
+                }
+                const seq = Date.now() + Math.random();
+                const hitUpdates = {};
+                Object.keys(nextTops).forEach(sl => {
+                    const oldC = snap.topCounts[sl];
+                    if (oldC !== undefined && nextTops[sl] > oldC) {
+                        hitUpdates[sl] = { delta: '+' + (nextTops[sl] - oldC), seq };
+                    }
+                });
+                const zeroUpdates = {};
+                Object.keys(nextZeros).forEach(q => {
+                    const oldC = snap.zeroCounts[q];
+                    if (oldC === undefined || nextZeros[q] > oldC) {
+                        zeroUpdates[q] = seq;
+                    }
+                });
+                prevInsightsSnapRef.current = { init: true, topCounts: nextTops, zeroCounts: nextZeros };
+
+                if (Object.keys(hitUpdates).length > 0) {
+                    setHotReadHits(p => ({ ...p, ...hitUpdates }));
+                    setTimeout(() => {
+                        setHotReadHits(p => {
+                            const cp = { ...p };
+                            Object.keys(hitUpdates).forEach(k => { if (cp[k] && cp[k].seq === seq) delete cp[k]; });
+                            return cp;
+                        });
+                    }, 2100);
+                }
+                if (Object.keys(zeroUpdates).length > 0) {
+                    setFreshZeroQueries(p => ({ ...p, ...zeroUpdates }));
+                    setTimeout(() => {
+                        setFreshZeroQueries(p => {
+                            const cp = { ...p };
+                            Object.keys(zeroUpdates).forEach(k => { if (cp[k] === seq) delete cp[k]; });
+                            return cp;
+                        });
+                    }, 2600);
+                }
+            }, [cockpitInsights]);
 
             useEffect(() => {
                 if (tab === 'tokens' && canView) loadBackup();
@@ -5148,10 +5486,28 @@
                                     const hitRateNum = ins.search_total > 0 ? Math.min(100, Math.max(0, Number(ins.search_hit_rate) || 0)) : 0;
                                     const hitRateStr = ins.search_total > 0 ? hitRateNum.toFixed(1) + '%' : '-';
                                     const pulse = liveFlowPulse;
-                                    const isDeny = pulse && pulse.decision === 'deny';
+                                    const previewPulse = (!pulse && hoverFeedPreview) ? {
+                                        actorType: hoverFeedPreview.actor_type || '',
+                                        actorName: hoverFeedPreview.actor_name || 'unknown',
+                                        action: hoverFeedPreview.action || '',
+                                        pool: mapAuditTargetPool(hoverFeedPreview),
+                                        decision: hoverFeedPreview.decision === 'deny' ? 'deny' : 'allow',
+                                        isPreview: true
+                                    } : null;
+                                    const isDeny = !!(pulse && pulse.decision === 'deny');
                                     const pulseStateCls = pulse ? (isDeny ? 'is-deny' : 'is-allow') : '';
                                     const pathActiveCls = pulse ? (isDeny ? 'ck-path-active-deny' : 'ck-path-active-allow') : '';
                                     const particleColor = isDeny ? '#ef4444' : '#22c55e';
+                                    const motionOn = !!liveToastsEnabled;
+                                    const ambientOn = motionOn && !!auditLive;
+                                    const gwStepCls = (stepIdx) => {
+                                        if (!pulse || !gatewayStage || !gatewayStage.step) return '';
+                                        if (gatewayStage.deny && stepIdx === 2) return ' is-step-deny';
+                                        if (gatewayStage.deny && stepIdx > 2) return '';
+                                        if (gatewayStage.step === stepIdx) return ' is-step-active';
+                                        if (gatewayStage.step > stepIdx) return ' is-step-pass';
+                                        return '';
+                                    };
 
                                     const jumpManage = (targetTab, extraFn) => {
                                         switchViewMode('manage');
@@ -5231,6 +5587,11 @@
                                         if (node.isWeb) return pulse.actorType !== 'agent_token';
                                         return pulse.actorType === 'agent_token' && pulse.actorName === node.name;
                                     };
+                                    const isSrcPreview = (node) => {
+                                        if (!previewPulse) return false;
+                                        if (node.isWeb) return previewPulse.actorType !== 'agent_token';
+                                        return previewPulse.actorType === 'agent_token' && previewPulse.actorName === node.name;
+                                    };
                                     const yForSlot = (idx, total) => {
                                         if (total <= 1) return 170;
                                         const top = 38;
@@ -5247,7 +5608,7 @@
                                     const todoTotal = summary ? ((summary.needs_review_memories_count || 0) + (summary.open_flags_count || 0) + (summary.recent_deny_count || 0)) : 0;
 
                                     return (
-                                        <div className="ck-wrap">
+                                        <div className={'ck-wrap' + (motionOn ? ' ck-motion-on' : '')}>
                                             {/* 顶层 4 联精炼态势 KPI 卡 */}
                                             <div className="ck-kpi-grid">
                                                 <div className="ck-kpi">
@@ -5259,19 +5620,32 @@
                                                         <span className={'ck-dot ' + (auditLive ? 'live' : 'warn')} />
                                                         <span>{auditLive ? '实时在线' : '重连中'}</span>
                                                     </div>
+                                                    <LivePulseSparkline buckets={sparkBuckets} live={auditLive} enabled={motionOn} />
                                                     <div className="ck-kpi-sub">
                                                         <span>令牌 {summary ? summary.active_tokens_count : '-'}</span>
                                                         <span>Agent {agents.length}</span>
                                                     </div>
                                                 </div>
 
-                                                <div className="ck-kpi" style={{ cursor: 'pointer' }} onClick={() => openInsightsDrawer(30, 'overview')}>
+                                                <div className={'ck-kpi' + ((kpiFlash.hitRate || kpiFlash.searches) ? ' is-updated' : '')} style={{ cursor: 'pointer' }} onClick={() => openInsightsDrawer(30, 'overview')}>
                                                     <div className="ck-kpi-label">
                                                         <span>{isMobile ? '30天命中率' : '近 30 天检索命中率'}</span>
-                                                        <span>{ins.search_total || 0} 次</span>
+                                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                                            <AnimatedNumber value={ins.search_total || 0} enabled={motionOn} /> 次
+                                                            {kpiFlash.searches && (
+                                                                <span key={kpiFlash.searches.seq} className="ck-delta-pill">{kpiFlash.searches.text}</span>
+                                                            )}
+                                                        </span>
                                                     </div>
                                                     <div className="ck-kpi-val" style={{ display: 'flex', alignItems: 'baseline', gap: '2px 8px', flexWrap: 'wrap' }}>
-                                                        <span>{hitRateStr}</span>
+                                                        <span>
+                                                            {ins.search_total > 0 ? <AnimatedNumber value={hitRateNum} decimals={1} suffix="%" enabled={motionOn} /> : '-'}
+                                                        </span>
+                                                        {kpiFlash.hitRate && (
+                                                            <span key={kpiFlash.hitRate.seq} className={'ck-delta-pill' + (kpiFlash.hitRate.neg ? ' is-neg' : '')}>
+                                                                {kpiFlash.hitRate.text}
+                                                            </span>
+                                                        )}
                                                         {ins.search_total_7d > 0 && (
                                                             <span style={{ fontSize: 11.5, fontWeight: 400, color: 'var(--color-text-tertiary)', whiteSpace: 'nowrap' }}>
                                                                 7天 {(Number(ins.search_hit_rate_7d) || 0).toFixed(1)}%
@@ -5279,7 +5653,7 @@
                                                         )}
                                                     </div>
                                                     <div className="ck-bar-track">
-                                                        <div className="ck-bar-fill" style={{ width: hitRateNum + '%' }} />
+                                                        <div className={'ck-bar-fill' + ((kpiFlash.hitRate || kpiFlash.searches) ? ' is-shimmer' : '')} style={{ width: hitRateNum + '%' }} />
                                                     </div>
                                                     <div className="ck-kpi-sub">
                                                         <span>有效 {ins.search_total > 0 ? (Number(ins.effective_hit_rate) || 0).toFixed(0) + '%' : '-'}</span>
@@ -5288,12 +5662,20 @@
                                                     </div>
                                                 </div>
 
-                                                <div className="ck-kpi" style={{ cursor: 'pointer' }} onClick={() => jumpManage('memories')}>
+                                                <div className={'ck-kpi' + (kpiFlash.memories ? ' is-updated' : '')} style={{ cursor: 'pointer' }} onClick={() => jumpManage('memories')}>
                                                     <div className="ck-kpi-label">
                                                         <span>知识库资产规模</span>
                                                         <span className="ck-hide-m">SQLite · FTS5 v3</span>
                                                     </div>
-                                                    <div className="ck-kpi-val">{summary ? summary.memories_count : '-'} <span style={{ fontSize: 13, fontWeight: 400, color: 'var(--color-text-tertiary)' }}>条记忆</span></div>
+                                                    <div className="ck-kpi-val" style={{ display: 'flex', alignItems: 'baseline', gap: 6, flexWrap: 'wrap' }}>
+                                                        <span><AnimatedNumber value={summary ? summary.memories_count : null} enabled={motionOn} /></span>
+                                                        <span style={{ fontSize: 13, fontWeight: 400, color: 'var(--color-text-tertiary)' }}>条记忆</span>
+                                                        {kpiFlash.memories && (
+                                                            <span key={kpiFlash.memories.seq} className={'ck-delta-pill' + (kpiFlash.memories.neg ? ' is-neg' : '')}>
+                                                                {kpiFlash.memories.text}
+                                                            </span>
+                                                        )}
+                                                    </div>
                                                     <div className="ck-kpi-sub">
                                                         <span>服务器 {summary ? summary.servers_count : '-'}</span>
                                                         <span>模板 {summary ? summary.prompts_count : '-'}</span>
@@ -5301,14 +5683,21 @@
                                                     </div>
                                                 </div>
 
-                                                <div className="ck-kpi">
+                                                <div className={'ck-kpi' + (kpiFlash.todo ? ' is-updated' : '')}>
                                                     <div className="ck-kpi-label">
                                                         <span>治理与安全待办</span>
                                                         <span className="ck-hide-m">{todoTotal === 0 ? '状态健康' : `${todoTotal} 项待关注`}</span>
                                                     </div>
                                                     <div className="ck-kpi-val" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                                                         <span className={'ck-dot ' + (todoTotal === 0 ? '' : (summary && summary.recent_deny_count > 0 ? 'err' : 'warn'))} />
-                                                        <span>{todoTotal === 0 ? '全部清零' : `${todoTotal} 项`}</span>
+                                                        <span>
+                                                            {todoTotal === 0 ? '全部清零' : <><AnimatedNumber value={todoTotal} enabled={motionOn} /> 项</>}
+                                                        </span>
+                                                        {kpiFlash.todo && (
+                                                            <span key={kpiFlash.todo.seq} className={'ck-delta-pill' + (kpiFlash.todo.neg ? ' is-neg' : '')}>
+                                                                {kpiFlash.todo.text}
+                                                            </span>
+                                                        )}
                                                     </div>
                                                     <div className="ck-kpi-sub">
                                                         <a onClick={() => canManage ? openReviewQueue() : jumpManage('memories', () => setMemoryQuickFilter('needs_review'))}>待复核 {summary ? (summary.needs_review_memories_count || 0) : 0}</a>
@@ -5360,44 +5749,61 @@
                                                             <span>01 · 接入端</span>
                                                             <span>{agents.length} Agent</span>
                                                         </div>
-                                                        {srcNodes.map(node => (
-                                                            <div
-                                                                key={node.key}
-                                                                className={'ck-node' + (isSrcActive(node) ? ' ' + pulseStateCls : '')}
-                                                                onClick={node.onClick}
-                                                            >
-                                                                <div className="ck-node-head">
-                                                                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{node.name}</span>
-                                                                    <span className="ck-num-pill">{node.badge}</span>
+                                                        {srcNodes.map(node => {
+                                                            const bumped = !!nodeBumpMap[node.key];
+                                                            return (
+                                                                <div
+                                                                    key={node.key}
+                                                                    className={
+                                                                        'ck-node' +
+                                                                        (isSrcActive(node) ? ' ' + pulseStateCls : '') +
+                                                                        (isSrcPreview(node) ? ' is-preview' : '')
+                                                                    }
+                                                                    onClick={node.onClick}
+                                                                >
+                                                                    <div className="ck-node-head">
+                                                                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{node.name}</span>
+                                                                        <span className={'ck-num-pill' + (bumped ? ' is-bump' : '')}>{node.badge}</span>
+                                                                    </div>
+                                                                    <div className="ck-node-meta">
+                                                                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{node.subLeft}</span>
+                                                                        <span style={{ flexShrink: 0 }}>{node.subRight}</span>
+                                                                    </div>
                                                                 </div>
-                                                                <div className="ck-node-meta">
-                                                                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{node.subLeft}</span>
-                                                                    <span style={{ flexShrink: 0 }}>{node.subRight}</span>
-                                                                </div>
-                                                            </div>
-                                                        ))}
+                                                            );
+                                                        })}
                                                     </div>
 
-                                                    {/* 左贝塞尔 SVG 流向桥 */}
+                                                    {/* 左贝塞尔 SVG 流向桥（待机微流 / 悬停预览 / 活跃双粒子拖尾） */}
                                                     <svg className="ck-svg-bridge" viewBox="0 0 72 340" preserveAspectRatio="none">
                                                         {srcNodes.map((node, idx) => {
                                                             const y1 = yForSlot(idx, srcNodes.length);
                                                             const d = `M 0 ${y1} C 36 ${y1}, 36 170, 72 170`;
                                                             const active = isSrcActive(node);
+                                                            const preview = isSrcPreview(node);
                                                             return (
                                                                 <g key={node.key}>
-                                                                    <path d={d} className={active ? pathActiveCls : 'ck-path-base'} />
-                                                                    {active && (
-                                                                        <circle r="3.5" fill={particleColor}>
-                                                                            <animateMotion dur="1.1s" repeatCount="indefinite" path={d} />
-                                                                        </circle>
+                                                                    <path
+                                                                        d={d}
+                                                                        className={active ? pathActiveCls : (preview ? 'ck-path-preview' : (ambientOn ? 'ck-path-ambient' : 'ck-path-base'))}
+                                                                    />
+                                                                    {active && motionOn && (
+                                                                        <>
+                                                                            <path d={d} className="ck-path-flow-overlay" stroke={particleColor} />
+                                                                            <circle r="3.6" fill={particleColor}>
+                                                                                <animateMotion dur="1.05s" repeatCount="indefinite" path={d} />
+                                                                            </circle>
+                                                                            <circle r="2.2" fill={particleColor} opacity="0.48">
+                                                                                <animateMotion dur="1.05s" begin="0.14s" repeatCount="indefinite" path={d} />
+                                                                            </circle>
+                                                                        </>
                                                                     )}
                                                                 </g>
                                                             );
                                                         })}
                                                     </svg>
 
-                                                    {/* 中央：Vault Gateway 治理与路由中枢 */}
+                                                    {/* 中央：Vault Gateway 治理与路由中枢（四步流水灯顺序点亮） */}
                                                     <div className={'ck-hub' + (pulse ? ' ' + pulseStateCls : '')}>
                                                         <div className="ck-hub-title">
                                                             <div>
@@ -5407,56 +5813,70 @@
                                                             <span className="ck-num-pill">{auditLive ? 'LIVE' : 'IDLE'}</span>
                                                         </div>
 
-                                                        <div className="ck-hub-step">
+                                                        <div className={'ck-hub-step' + gwStepCls(1)}>
                                                             <span><span className="ck-hub-step-idx">01</span>Token SHA-256 鉴权 & 滑窗限流</span>
                                                             <span className="ck-num-pill">120/m</span>
                                                         </div>
-                                                        <div className="ck-hub-step">
+                                                        <div className={'ck-hub-step' + gwStepCls(2)}>
                                                             <span><span className="ck-hub-step-idx">02</span>Scope RBAC & 密钥四重闸门</span>
                                                             <span className="ck-num-pill">{summary ? summary.recent_deny_count : 0} 拒</span>
                                                         </div>
-                                                        <div className="ck-hub-step">
+                                                        <div className={'ck-hub-step' + gwStepCls(3)}>
                                                             <span><span className="ck-hub-step-idx">03</span>FTS5 v3 别名检索 & 按节读取</span>
                                                             <span className="ck-num-pill">{hitRateStr}</span>
                                                         </div>
-                                                        <div className="ck-hub-step">
+                                                        <div className={'ck-hub-step' + gwStepCls(4)}>
                                                             <span><span className="ck-hub-step-idx">04</span>一键开工打包 & 审计广播</span>
                                                             <span className="ck-num-pill">WS</span>
                                                         </div>
 
-                                                        <div className="ck-hub-live">
+                                                        <div className={'ck-hub-live' + (pulse ? (isDeny ? ' is-live-deny' : ' is-live-pulse') : '')}>
                                                             <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)', marginBottom: 4, display: 'flex', justifyContent: 'space-between' }}>
-                                                                <span>当前追踪链路</span>
+                                                                <span>{previewPulse ? '悬停链路预览' : '当前追踪链路'}</span>
                                                                 {pulse && <span className="mono">{fmtClockTime(pulse.at)}</span>}
                                                             </div>
-                                                            {pulse ? (
-                                                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
-                                                                    <span style={{ fontSize: 12, color: 'var(--color-text)' }}>
-                                                                        <strong>{pulse.actorName}</strong> → <span className="mono">{pulse.action}</span>
-                                                                    </span>
-                                                                    <span className={'ck-pill ' + (isDeny ? 'deny' : 'allow')}>
-                                                                        {isDeny ? '拦截' : '放行'}
-                                                                    </span>
-                                                                </div>
-                                                            ) : (
-                                                                <div style={{ color: 'var(--color-text-tertiary)' }}>实时监听中 · 点击下方事件可回放路径</div>
+                                                            {(pulse || previewPulse) ? (() => {
+                                                                const curP = pulse || previewPulse;
+                                                                const curDeny = curP.decision === 'deny';
+                                                                return (
+                                                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                                                                        <span style={{ fontSize: 12, color: 'var(--color-text)' }}>
+                                                                            <strong>{curP.actorName}</strong> → <span className="mono">{curP.action}</span>
+                                                                        </span>
+                                                                        <span className={'ck-pill ' + (curDeny ? 'deny' : 'allow')}>
+                                                                            {curDeny ? '拦截' : '放行'}
+                                                                        </span>
+                                                                    </div>
+                                                                );
+                                                            })() : (
+                                                                <div style={{ color: 'var(--color-text-tertiary)' }}>实时监听中 · 悬停或点击下方事件追踪路径</div>
                                                             )}
                                                         </div>
                                                     </div>
 
-                                                    {/* 右贝塞尔 SVG 流向桥 */}
+                                                    {/* 右贝塞尔 SVG 流向桥（拦截时阻断在网关 02 步，不向右侧存储池发射粒子） */}
                                                     <svg className="ck-svg-bridge" viewBox="0 0 72 340" preserveAspectRatio="none">
                                                         {pools.map((pool, idx) => {
                                                             const y2 = yForSlot(idx, pools.length);
                                                             const d = `M 0 170 C 36 170, 36 ${y2}, 72 ${y2}`;
-                                                            const active = !!(pulse && pulse.pool === pool.key);
+                                                            const active = !!(pulse && !isDeny && pulse.pool === pool.key);
+                                                            const preview = !!(previewPulse && previewPulse.decision !== 'deny' && previewPulse.pool === pool.key);
                                                             return (
                                                                 <g key={pool.key}>
-                                                                    <path d={d} className={active ? pathActiveCls : 'ck-path-base'} />
-                                                                    {active && (
-                                                                        <circle r="3.5" fill={particleColor}>
-                                                                            <animateMotion dur="1.1s" repeatCount="indefinite" path={d} />
-                                                                        </circle>
+                                                                    <path
+                                                                        d={d}
+                                                                        className={active ? pathActiveCls : (preview ? 'ck-path-preview' : (ambientOn ? 'ck-path-ambient' : 'ck-path-base'))}
+                                                                    />
+                                                                    {active && motionOn && (
+                                                                        <>
+                                                                            <path d={d} className="ck-path-flow-overlay" stroke={particleColor} />
+                                                                            <circle r="3.6" fill={particleColor}>
+                                                                                <animateMotion dur="1.05s" repeatCount="indefinite" path={d} />
+                                                                            </circle>
+                                                                            <circle r="2.2" fill={particleColor} opacity="0.48">
+                                                                                <animateMotion dur="1.05s" begin="0.14s" repeatCount="indefinite" path={d} />
+                                                                            </circle>
+                                                                        </>
                                                                     )}
                                                                 </g>
                                                             );
@@ -5472,13 +5892,16 @@
                                                         {pools.map(pool => {
                                                             const isStageSource = !!(vaultStage && vaultStage.pool === pool.key && vaultStage.phase !== 'closing');
                                                             const isAbsorbed = absorbedPool === pool.key;
+                                                            const isPoolPreview = !!(previewPulse && previewPulse.decision !== 'deny' && previewPulse.pool === pool.key);
+                                                            const poolBumped = !!nodeBumpMap['pool:' + pool.key];
                                                             return (
                                                                 <div
                                                                     key={pool.key}
                                                                     ref={el => { poolNodeRefs.current[pool.key] = el; }}
                                                                     className={
                                                                         'ck-node' +
-                                                                        (pulse && pulse.pool === pool.key ? ' ' + pulseStateCls : '') +
+                                                                        (pulse && !isDeny && pulse.pool === pool.key ? ' ' + pulseStateCls : '') +
+                                                                        (isPoolPreview ? ' is-preview' : '') +
                                                                         (isStageSource ? ' is-stage-open' : '') +
                                                                         (isAbsorbed ? ' is-absorbed' : '')
                                                                     }
@@ -5486,7 +5909,7 @@
                                                                 >
                                                                     <div className="ck-node-head">
                                                                         <span><UIIcon name={pool.icon} style={{ marginRight: 6, color: 'var(--color-text-secondary)' }} />{pool.name}</span>
-                                                                        <span className="ck-num-pill">{isStageSource ? '展开中' : pool.metric}</span>
+                                                                        <span className={'ck-num-pill' + (poolBumped ? ' is-bump' : '')}>{isStageSource ? '展开中' : pool.metric}</span>
                                                                     </div>
                                                                     <div className="ck-node-meta">
                                                                         <span>{pool.sub}</span>
@@ -5837,8 +6260,15 @@
                                             <div className="ck-bottom">
                                                 <div className="ck-panel">
                                                     <div className="ck-panel-hd">
-                                                        <Space size={8}>
+                                                        <Space size={8} wrap>
                                                             <span style={{ fontSize: 13, fontWeight: 600 }}>实时数据流事件</span>
+                                                            <span className={'ck-stream-badge' + (auditLive ? ' is-online' : '')}>
+                                                                <span
+                                                                    key={wsBeatSeq}
+                                                                    className={'ck-dot ck-stream-dot' + (auditLive ? '' : ' warn') + (wsBeatSeq > 0 ? ' is-beat' : '')}
+                                                                />
+                                                                <span>{auditLive ? '实时流' : '重连中'}</span>
+                                                            </span>
                                                             <Segmented
                                                                 size="small"
                                                                 value={cockpitFeedFilter}
@@ -5856,27 +6286,42 @@
                                                         <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无符合条件的实时记录" />
                                                     ) : (
                                                         <div className="ck-feed-list">
-                                                            {filteredFeed.map(ev => (
-                                                                <div
-                                                                    key={ev.id}
-                                                                    className={'ck-feed-item' + (pulse && pulse.id === ev.id ? ' is-selected' : '')}
-                                                                    onClick={() => enqueueVaultStage(ev, null, { force: true, isReplay: true, immediate: true })}
-                                                                >
-                                                                    <span className="mono" style={{ color: 'var(--color-text-tertiary)' }}>{fmtClockTime(ev.created_at)}</span>
-                                                                    <span className={'ck-pill ' + (ev.actor_type === 'agent_token' ? 'agent' : '')} title={ev.actor_name}>{ev.actor_name || ev.actor_type}</span>
-                                                                    <span className="ck-feed-hide-m" style={{ color: 'var(--color-text-tertiary)', textAlign: 'center' }}>→</span>
-                                                                    <span className="ck-pill ck-feed-hide-m" title={ev.action}>{ev.action}</span>
-                                                                    <span style={{ color: 'var(--color-text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={ev.target_name}>
-                                                                        {ev.target_name || '-'}
-                                                                    </span>
-                                                                    <span className={'ck-pill ' + (ev.decision === 'deny' ? 'deny' : 'allow')}>
-                                                                        {ev.decision === 'deny' ? '拦截' : '放行'}
-                                                                    </span>
-                                                                    <Button size="small" type="link" style={{ padding: 0, height: 'auto' }} onClick={(e) => { e.stopPropagation(); setCockpitEventModal(ev); }}>
-                                                                        详情
-                                                                    </Button>
-                                                                </div>
-                                                            ))}
+                                                            {filteredFeed.map(ev => {
+                                                                const fresh = freshFeedMap[ev.id];
+                                                                const isRowDeny = ev.decision === 'deny';
+                                                                return (
+                                                                    <div
+                                                                        key={ev.id}
+                                                                        className={
+                                                                            'ck-feed-item' +
+                                                                            (pulse && pulse.id === ev.id ? ' is-selected' : '') +
+                                                                            (fresh ? (' is-fresh tone-' + fresh.tone) : '')
+                                                                        }
+                                                                        onMouseEnter={() => setHoverFeedPreview(ev)}
+                                                                        onMouseLeave={() => setHoverFeedPreview(prev => (prev && prev.id === ev.id ? null : prev))}
+                                                                        onClick={() => enqueueVaultStage(ev, null, { force: true, isReplay: true, immediate: true })}
+                                                                    >
+                                                                        <span className="mono" style={{ color: 'var(--color-text-tertiary)', whiteSpace: 'nowrap' }}>
+                                                                            {fmtClockTime(ev.created_at)}
+                                                                            {fresh && (
+                                                                                <span className={'ck-new-tag' + (isRowDeny ? ' is-deny' : '')}>NEW</span>
+                                                                            )}
+                                                                        </span>
+                                                                        <span className={'ck-pill ' + (ev.actor_type === 'agent_token' ? 'agent' : '')} title={ev.actor_name}>{ev.actor_name || ev.actor_type}</span>
+                                                                        <span className="ck-feed-hide-m" style={{ color: 'var(--color-text-tertiary)', textAlign: 'center' }}>→</span>
+                                                                        <span className="ck-pill ck-feed-hide-m" title={ev.action}>{ev.action}</span>
+                                                                        <span style={{ color: 'var(--color-text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={ev.target_name}>
+                                                                            {ev.target_name || '-'}
+                                                                        </span>
+                                                                        <span className={'ck-pill ' + (isRowDeny ? 'deny' : 'allow')}>
+                                                                            {isRowDeny ? '拦截' : '放行'}
+                                                                        </span>
+                                                                        <Button size="small" type="link" style={{ padding: 0, height: 'auto' }} onClick={(e) => { e.stopPropagation(); setCockpitEventModal(ev); }}>
+                                                                            详情
+                                                                        </Button>
+                                                                    </div>
+                                                                );
+                                                            })}
                                                         </div>
                                                     )}
                                                 </div>
@@ -5891,18 +6336,24 @@
                                                         <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>暂无读取记录</div>
                                                     ) : tops.slice(0, 5).map(m => {
                                                         const pct = Math.max(8, Math.round(((Number(m.read_count) || 0) / maxRead) * 100));
+                                                        const hit = m.slug ? hotReadHits[String(m.slug).toLowerCase()] : null;
                                                         return (
                                                             <div
                                                                 key={m.id}
-                                                                className="ck-rank-row"
+                                                                className={'ck-rank-row' + (hit ? ' is-hit' : '')}
                                                                 onClick={() => openMemoryDetail({ id: m.id, slug: m.slug, title: m.title })}
                                                             >
+                                                                {hit && motionOn && (
+                                                                    <span key={hit.seq} className="ck-hit-float">{hit.delta}</span>
+                                                                )}
                                                                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                                                                     <span style={{ fontSize: 12, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.title}</span>
-                                                                    <span className="ck-num-pill">{m.read_count} 次</span>
+                                                                    <span className={'ck-num-pill' + (hit ? ' is-bump' : '')}>
+                                                                        <AnimatedNumber value={Number(m.read_count) || 0} enabled={motionOn} /> 次
+                                                                    </span>
                                                                 </div>
                                                                 <div className="ck-bar-track">
-                                                                    <div className="ck-bar-fill" style={{ width: pct + '%' }} />
+                                                                    <div className={'ck-bar-fill' + (hit ? ' is-shimmer' : '')} style={{ width: pct + '%' }} />
                                                                 </div>
                                                             </div>
                                                         );
@@ -5913,16 +6364,20 @@
                                                         <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>近 30 天无 0 命中搜索盲区</div>
                                                     ) : (
                                                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                                                            {zeros.slice(0, 8).map((z, idx) => (
-                                                                <span
-                                                                    key={idx}
-                                                                    className="ck-zero-chip"
-                                                                    onClick={() => copyText(z.query, '搜索词（可贴入记忆别名）')}
-                                                                >
-                                                                    <span>{z.query}</span>
-                                                                    <span className="mono" style={{ fontSize: 11, color: '#d97706' }}>×{z.count}</span>
-                                                                </span>
-                                                            ))}
+                                                            {zeros.slice(0, 8).map((z, idx) => {
+                                                                const qKey = String(z.query || '').trim().toLowerCase();
+                                                                const isPop = !!freshZeroQueries[qKey];
+                                                                return (
+                                                                    <span
+                                                                        key={z.query || idx}
+                                                                        className={'ck-zero-chip' + (isPop ? ' is-pop' : '')}
+                                                                        onClick={() => copyText(z.query, '搜索词（可贴入记忆别名）')}
+                                                                    >
+                                                                        <span>{z.query}</span>
+                                                                        <span className="mono" style={{ fontSize: 11, color: '#d97706' }}>×{z.count}</span>
+                                                                    </span>
+                                                                );
+                                                            })}
                                                         </div>
                                                     )}
                                                 </div>
