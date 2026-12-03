@@ -59,8 +59,16 @@ func mustParseCIDR(cidr string) *net.IPNet {
 
 // ==================== 1. 严格 SSRF 防护公网文章抓取 ====================
 
-// vaultIsPublicIP 判断 IP 是否严格为可安全外访的公网单播地址（拒绝回环、私网 RFC1918、链路本地、CGNAT、IPv6 ULA、组播等）。
+// vaultIsPublicIP 判断 IP 是否严格为公网单播地址（拒绝回环、私网 RFC1918、链路本地、CGNAT、Fake-IP、IPv6 ULA、组播等）。
+// 用于校验用户直接输入的字面 IP，严禁直接传入 http://198.18.x.x 等内网/保留段地址。
 func vaultIsPublicIP(ip net.IP) bool {
+	return vaultIsDialableArticleIP(ip, false)
+}
+
+// vaultIsDialableArticleIP 判断文章抓取拨号目标 IP 是否安全。
+// 当 fromDomainDNS=true（即用户提交的是已过白名单校验的公网域名）时，允许透明代理标准 Fake-IP 段 198.18.0.0/15，
+// 兼容家庭软路由（Clash / Mihomo / Sing-Box）出站；始终严禁回环、RFC1918 局域网、链路本地/云元数据与 CGNAT。
+func vaultIsDialableArticleIP(ip net.IP, fromDomainDNS bool) bool {
 	if ip == nil {
 		return false
 	}
@@ -72,8 +80,11 @@ func vaultIsPublicIP(ip net.IP) bool {
 		ip.IsMulticast() || !ip.IsGlobalUnicast() {
 		return false
 	}
-	if vaultCGNATCIDR.Contains(ip) || vaultBenchmarkCIDR.Contains(ip) {
+	if vaultCGNATCIDR.Contains(ip) {
 		return false
+	}
+	if vaultBenchmarkCIDR.Contains(ip) {
+		return fromDomainDNS
 	}
 	return true
 }
@@ -130,7 +141,8 @@ func vaultNewSafeArticleHTTPClient() *http.Client {
 			if err != nil {
 				return nil, err
 			}
-			// 先解析目标所有 IP，确保全部为公网地址后直接连接校验通过的 IP，彻底杜绝 DNS 重绑定
+			// 先解析目标所有 IP，校验全部安全后直连已验证 IP，彻底杜绝 DNS 重绑定；
+			// 字面 IP 严格走 vaultIsPublicIP，合法公网域名 DNS 结果额外兼容透明代理 Fake-IP（198.18.0.0/15）
 			if ip := net.ParseIP(host); ip != nil {
 				if !vaultIsPublicIP(ip) {
 					return nil, errors.New("安全拦截：目标 IP 非公网地址")
@@ -143,7 +155,7 @@ func vaultNewSafeArticleHTTPClient() *http.Client {
 			}
 			var chosen net.IP
 			for _, ipa := range ips {
-				if !vaultIsPublicIP(ipa.IP) {
+				if !vaultIsDialableArticleIP(ipa.IP, true) {
 					return nil, fmt.Errorf("安全拦截：域名 %s 解析包含非公网地址", host)
 				}
 				if chosen == nil {
@@ -231,11 +243,203 @@ func vaultExtractReadableHTML(raw []byte) (title, description, text string) {
 	return vaultTruncateRunes(title, 140), vaultTruncateRunes(description, 300), body
 }
 
-// vaultFetchReadableArticle 安全抓取公网文章标题与正文文本。
+var vaultXStatusPathRe = regexp.MustCompile(`^/([A-Za-z0-9_]{1,40}|i/web)/status/([0-9]{5,25})(?:/.*)?$`)
+
+func vaultParseXStatusURL(u *url.URL) (user, statusID string, ok bool) {
+	if u == nil {
+		return "", "", false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	switch host {
+	case "x.com", "www.x.com", "mobile.x.com",
+		"twitter.com", "www.twitter.com", "mobile.twitter.com",
+		"fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com":
+	default:
+		return "", "", false
+	}
+	m := vaultXStatusPathRe.FindStringSubmatch(u.Path)
+	if len(m) != 3 {
+		return "", "", false
+	}
+	usr := m[1]
+	if strings.EqualFold(usr, "i/web") {
+		usr = "i"
+	}
+	return usr, m[2], true
+}
+
+// vaultFetchXStatusArticle 通过 api.fxtwitter.com 提取 X/Twitter 推文正文、引用推文与 X Article 长文内容。
+func vaultFetchXStatusArticle(ctx context.Context, user, statusID string) (title, text string, err error) {
+	endpoint := fmt.Sprintf("https://api.fxtwitter.com/%s/status/%s", user, statusID)
+	reqCtx, cancel := context.WithTimeout(ctx, vaultArticleFetchTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("User-Agent", "HomeVaultBot/2.31 (+https://github.com/Xiaoxusheng/server-status)")
+	req.Header.Set("Accept", "application/json")
+
+	client := vaultNewSafeArticleHTTPClient()
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", fmt.Errorf("抓取 X 帖子失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", "", fmt.Errorf("X 帖子抓取返回 HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, vaultArticleMaxFetchBytes))
+	if err != nil {
+		return "", "", fmt.Errorf("读取 X 帖子响应失败: %w", err)
+	}
+
+	type fxTweet struct {
+		URL       string `json:"url"`
+		Text      string `json:"text"`
+		CreatedAt string `json:"created_at"`
+		Author    struct {
+			Name       string `json:"name"`
+			ScreenName string `json:"screen_name"`
+		} `json:"author"`
+		Article *struct {
+			Title       string `json:"title"`
+			PreviewText string `json:"preview_text"`
+			Content     *struct {
+				Blocks []struct {
+					Text string `json:"text"`
+				} `json:"blocks"`
+			} `json:"content"`
+		} `json:"article"`
+		Quote *struct {
+			URL    string `json:"url"`
+			Text   string `json:"text"`
+			Author struct {
+				Name       string `json:"name"`
+				ScreenName string `json:"screen_name"`
+			} `json:"author"`
+		} `json:"quote"`
+		Media *struct {
+			Photos []struct {
+				URL     string `json:"url"`
+				AltText string `json:"altText"`
+			} `json:"photos"`
+		} `json:"media"`
+	}
+	var payload struct {
+		Code    int      `json:"code"`
+		Message string   `json:"message"`
+		Tweet   *fxTweet `json:"tweet"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return "", "", fmt.Errorf("解析 X 帖子 JSON 失败: %w", err)
+	}
+	if payload.Tweet == nil {
+		return "", "", errors.New("未解析到 X 推文内容")
+	}
+	tw := payload.Tweet
+	authorLabel := strings.TrimSpace(tw.Author.Name)
+	if tw.Author.ScreenName != "" {
+		if authorLabel != "" {
+			authorLabel += " (@" + tw.Author.ScreenName + ")"
+		} else {
+			authorLabel = "@" + tw.Author.ScreenName
+		}
+	}
+
+	var sections []string
+	if authorLabel != "" {
+		meta := "作者：" + authorLabel
+		if strings.TrimSpace(tw.CreatedAt) != "" {
+			meta += " · 发布时间：" + strings.TrimSpace(tw.CreatedAt)
+		}
+		sections = append(sections, meta)
+	}
+	tweetText := strings.TrimSpace(tw.Text)
+	if tweetText != "" {
+		sections = append(sections, tweetText)
+	}
+
+	var artTitle string
+	if tw.Article != nil {
+		artTitle = strings.TrimSpace(tw.Article.Title)
+		var artLines []string
+		if tw.Article.Content != nil {
+			for _, b := range tw.Article.Content.Blocks {
+				if line := strings.TrimSpace(b.Text); line != "" {
+					artLines = append(artLines, line)
+				}
+			}
+		}
+		if len(artLines) > 0 {
+			header := "【X 长文正文】"
+			if artTitle != "" {
+				header = "【X 长文：" + artTitle + "】"
+			}
+			sections = append(sections, header+"\n"+strings.Join(artLines, "\n\n"))
+		} else if p := strings.TrimSpace(tw.Article.PreviewText); p != "" {
+			sections = append(sections, "【X 长文摘要】\n"+p)
+		}
+	}
+
+	if tw.Quote != nil && strings.TrimSpace(tw.Quote.Text) != "" {
+		qAuthor := strings.TrimSpace(tw.Quote.Author.ScreenName)
+		if qAuthor != "" {
+			qAuthor = "@" + qAuthor
+		}
+		sections = append(sections, fmt.Sprintf("【引用推文 %s】\n%s", qAuthor, strings.TrimSpace(tw.Quote.Text)))
+	}
+
+	if tw.Media != nil && len(tw.Media.Photos) > 0 {
+		var photoLines []string
+		for i, ph := range tw.Media.Photos {
+			if i >= 4 {
+				break
+			}
+			line := ph.URL
+			if alt := strings.TrimSpace(ph.AltText); alt != "" {
+				line = alt + " (" + ph.URL + ")"
+			}
+			if line != "" {
+				photoLines = append(photoLines, "- "+line)
+			}
+		}
+		if len(photoLines) > 0 {
+			sections = append(sections, "【附带图片】\n"+strings.Join(photoLines, "\n"))
+		}
+	}
+
+	body := vaultTruncateRunes(strings.TrimSpace(strings.Join(sections, "\n\n")), vaultArticleMaxExtractRunes)
+	if body == "" {
+		return "", "", errors.New("X 推文正文为空")
+	}
+
+	switch {
+	case artTitle != "":
+		title = "X 长文：" + artTitle
+	case tweetText != "":
+		firstLine := strings.TrimSpace(strings.Split(strings.ReplaceAll(tweetText, "\r\n", "\n"), "\n")[0])
+		if tw.Author.ScreenName != "" {
+			title = fmt.Sprintf("X @%s：%s", tw.Author.ScreenName, vaultTruncateRunes(firstLine, 44))
+		} else {
+			title = vaultTruncateRunes(firstLine, 60)
+		}
+	default:
+		title = "X 推文 " + authorLabel
+	}
+	return vaultTruncateRunes(title, 140), body, nil
+}
+
+// vaultFetchReadableArticle 安全抓取公网文章标题与正文文本（自动识别 X/Twitter 帖子与长文）。
 func vaultFetchReadableArticle(ctx context.Context, rawURL string) (title, text string, err error) {
 	u, err := vaultValidatePublicArticleURL(rawURL)
 	if err != nil {
 		return "", "", err
+	}
+	if xUser, xID, isX := vaultParseXStatusURL(u); isX {
+		return vaultFetchXStatusArticle(ctx, xUser, xID)
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, vaultArticleFetchTimeout)
 	defer cancel()

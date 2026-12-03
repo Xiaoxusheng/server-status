@@ -8,8 +8,10 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -471,5 +473,97 @@ func TestVaultAgentQuickIngestHTTPAuth(t *testing.T) {
 	}
 	if resp.Data.InboxItem.SourceAgent != "shortcut:ios-shortcut" {
 		t.Fatalf("expected source_agent=shortcut:ios-shortcut, got %q", resp.Data.InboxItem.SourceAgent)
+	}
+}
+
+func TestVaultFakeIPDNSAndXStatusFetch(t *testing.T) {
+	// 1. 字面 Fake-IP（http://198.18.1.52/）仍必须被拒绝
+	if _, err := vaultValidatePublicArticleURL("http://198.18.1.52/test"); err == nil {
+		t.Fatalf("expected literal Fake-IP URL to be blocked")
+	}
+	if vaultIsDialableArticleIP(net.ParseIP("198.18.1.52"), false) {
+		t.Fatalf("expected literal 198.18.1.52 to be rejected")
+	}
+	// 2. 公网域名经软路由 DNS 解析为 198.18.1.52 应放行；但任何私网/回环/元数据 IP 即使来自 DNS 仍必须严格拒绝
+	if !vaultIsDialableArticleIP(net.ParseIP("198.18.1.52"), true) {
+		t.Fatalf("expected domain-resolved transparent proxy Fake-IP 198.18.1.52 to be allowed")
+	}
+	for _, bad := range []string{"127.0.0.1", "192.168.1.10", "10.0.0.1", "172.16.0.5", "169.254.169.254", "100.64.0.1", "::1", "fc00::1"} {
+		if vaultIsDialableArticleIP(net.ParseIP(bad), true) {
+			t.Errorf("expected private/reserved IP %s to remain blocked even from DNS", bad)
+		}
+	}
+
+	// 3. X/Twitter 链接识别
+	u1, _ := url.Parse("https://x.com/alice_dev/status/123456789012345?s=12")
+	usr, sid, ok := vaultParseXStatusURL(u1)
+	if !ok || usr != "alice_dev" || sid != "123456789012345" {
+		t.Fatalf("vaultParseXStatusURL failed: ok=%v usr=%q sid=%q", ok, usr, sid)
+	}
+	u2, _ := url.Parse("https://twitter.com/i/web/status/987654321098765")
+	usr2, sid2, ok2 := vaultParseXStatusURL(u2)
+	if !ok2 || usr2 != "i" || sid2 != "987654321098765" {
+		t.Fatalf("vaultParseXStatusURL i/web failed: ok=%v usr=%q sid=%q", ok2, usr2, sid2)
+	}
+	u3, _ := url.Parse("https://example.com/alice/status/123456789")
+	if _, _, ok3 := vaultParseXStatusURL(u3); ok3 {
+		t.Fatalf("non-X domain should not match vaultParseXStatusURL")
+	}
+
+	// 4. Mock api.fxtwitter.com 提取推文 + X 长文 + 引用推文
+	var requestedPath string
+	fxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestedPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"code": 200,
+			"message": "OK",
+			"tweet": {
+				"url": "https://x.com/alice_dev/status/123456789012345",
+				"text": "整理了一份实战指南，干货都在长文里。",
+				"created_at": "Wed Dec 02 15:00:00 +0000 2026",
+				"author": {"name": "Alice", "screen_name": "alice_dev"},
+				"article": {
+					"title": "SQLite 并发调优实战",
+					"content": {
+						"blocks": [
+							{"text": "第一步：开启 WAL 模式并设置 busy_timeout。"},
+							{"text": "第二步：避免在 rows.Next 循环内嵌套子查询。"}
+						]
+					}
+				},
+				"quote": {
+					"text": "原帖基准测试对比数据",
+					"author": {"screen_name": "bob_ops"}
+				}
+			}
+		}`))
+	}))
+	defer fxSrv.Close()
+
+	origOverride := vaultArticleHTTPClientOverride
+	vaultArticleHTTPClientOverride = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Hostname() != "api.fxtwitter.com" {
+				t.Errorf("expected request to api.fxtwitter.com, got %s", req.URL.Hostname())
+			}
+			target, _ := http.NewRequestWithContext(req.Context(), req.Method, fxSrv.URL+req.URL.Path, nil)
+			return http.DefaultTransport.RoundTrip(target)
+		}),
+	}
+	defer func() { vaultArticleHTTPClientOverride = origOverride }()
+
+	title, body, err := vaultFetchReadableArticle(context.Background(), "https://x.com/alice_dev/status/123456789012345?s=12")
+	if err != nil {
+		t.Fatalf("vaultFetchReadableArticle for X failed: %v", err)
+	}
+	if requestedPath != "/alice_dev/status/123456789012345" {
+		t.Fatalf("unexpected fxtwitter path: %q", requestedPath)
+	}
+	if title != "X 长文：SQLite 并发调优实战" {
+		t.Fatalf("unexpected X article title: %q", title)
+	}
+	if !strings.Contains(body, "开启 WAL 模式") || !strings.Contains(body, "@bob_ops") || !strings.Contains(body, "整理了一份实战指南") {
+		t.Fatalf("expected article blocks + quote + tweet text in body, got: %q", body)
 	}
 }
