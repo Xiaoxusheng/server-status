@@ -566,4 +566,22 @@ func TestVaultFakeIPDNSAndXStatusFetch(t *testing.T) {
 	if !strings.Contains(body, "开启 WAL 模式") || !strings.Contains(body, "@bob_ops") || !strings.Contains(body, "整理了一份实战指南") {
 		t.Fatalf("expected article blocks + quote + tweet text in body, got: %q", body)
 	}
+
+	// 5. 模拟 iOS 快捷指令单分支「如果」将原 URL 透传进 image_base64 字段时，应自动忽略并正常按 URL 入箱
+	st, _ := setupVaultTestEnv(t)
+	autoDistillOff := false
+	res, err := st.HandleQuickIngest(context.Background(), VaultQuickIngestRequest{
+		URL:         "https://x.com/alice_dev/status/123456789012345?s=12",
+		ImageBase64: "https://x.com/alice_dev/status/123456789012345?s=12",
+		AutoDistill: &autoDistillOff,
+	}, "shortcut:IOS", "agent_token", "IOS")
+	if err != nil {
+		t.Fatalf("expected iOS If-passthrough URL in image_base64 to succeed, got err=%v", err)
+	}
+	if res.HasImage {
+		t.Fatalf("expected HasImage=false when image_base64 was passthrough URL")
+	}
+	if res.FetchedTitle != "X 长文：SQLite 并发调优实战" {
+		t.Fatalf("expected X title fetched, got %q", res.FetchedTitle)
+	}
 }

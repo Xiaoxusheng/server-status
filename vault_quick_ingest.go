@@ -326,6 +326,11 @@ func vaultFetchXStatusArticle(ctx context.Context, user, statusID string) (title
 				URL     string `json:"url"`
 				AltText string `json:"altText"`
 			} `json:"photos"`
+			Videos []struct {
+				URL          string  `json:"url"`
+				ThumbnailURL string  `json:"thumbnail_url"`
+				Duration     float64 `json:"duration"`
+			} `json:"videos"`
 		} `json:"media"`
 	}
 	var payload struct {
@@ -408,6 +413,27 @@ func vaultFetchXStatusArticle(ctx context.Context, user, statusID string) (title
 		}
 		if len(photoLines) > 0 {
 			sections = append(sections, "【附带图片】\n"+strings.Join(photoLines, "\n"))
+		}
+	}
+	if tw.Media != nil && len(tw.Media.Videos) > 0 {
+		var videoLines []string
+		for i, vd := range tw.Media.Videos {
+			if i >= 2 {
+				break
+			}
+			line := strings.TrimSpace(vd.URL)
+			if line == "" {
+				line = strings.TrimSpace(vd.ThumbnailURL)
+			}
+			if line != "" {
+				if vd.Duration > 0 {
+					line = fmt.Sprintf("时长 %.0fs · %s", vd.Duration, line)
+				}
+				videoLines = append(videoLines, "- "+line)
+			}
+		}
+		if len(videoLines) > 0 {
+			sections = append(sections, "【附带视频】\n"+strings.Join(videoLines, "\n"))
 		}
 	}
 
@@ -734,16 +760,26 @@ func (s *VaultStore) HandleQuickIngest(ctx context.Context, in VaultQuickIngestR
 		autoDistill = *in.AutoDistill
 	}
 
+	title := strings.TrimSpace(in.Title)
+	rawURL := strings.TrimSpace(in.URL)
+	userNote := strings.TrimSpace(in.Summary)
+	project := strings.TrimSpace(in.Project)
+
+	// 兼容 iOS 快捷指令单分支「如果」未命中时将原 URL 透传到「如果的结果」的特性：
+	// 当已提供 url 且 image_base64 恰好为同一链接或 http(s):// 网址时，自动忽略而非误判为损坏 Base64
+	if rawURL != "" && len(in.ImageBytes) == 0 {
+		imgTrim := strings.TrimSpace(in.ImageBase64)
+		lowerImg := strings.ToLower(imgTrim)
+		if imgTrim == rawURL || strings.HasPrefix(lowerImg, "http://") || strings.HasPrefix(lowerImg, "https://") {
+			in.ImageBase64 = ""
+		}
+	}
+
 	// 1. 校验截图（如有）
 	imgMime, imgDataURL, imgBytes, err := vaultValidateImageUpload(in.ImageBytes, in.ImageBase64)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", vaultErrInvalidArg, err.Error())
 	}
-
-	title := strings.TrimSpace(in.Title)
-	rawURL := strings.TrimSpace(in.URL)
-	userNote := strings.TrimSpace(in.Summary)
-	project := strings.TrimSpace(in.Project)
 
 	if title == "" && rawURL == "" && userNote == "" && imgDataURL == "" {
 		return nil, fmt.Errorf("%w: 请至少提供网页链接、截图或文字内容之一", vaultErrInvalidArg)
